@@ -15,7 +15,8 @@
 - Never run the fake world or tests against the owner's real `data/`. `tests/ui/run_fake.py` copies the code into a sandbox for this reason.
 
 ## OpenIndex (shared memory between sessions)
-- Before editing code, search the owner's private OpenIndex pages and read the private channel `trading-bot-ops` for open findings and claimed tasks (`npx @openindex/openindexwiki search ...`, `read <channel id>`). The page "Trading-Bot Architecture & Rules" is the short version of this file.
+- Before editing code, check the owner's private OpenIndex pages and read the private channel `trading-bot-ops` (id `trading_bot_ops_ogx0zh`) for open findings and claimed tasks. Private pages don't show in search: use `npx @openindex/openindexwiki list -o me` and `get <slug>`, and `read trading_bot_ops_ogx0zh`. The owner is logged in on the PC (key in `~/.openindex/`, never read or print it).
+- Pages: `trading-bot_architecture_rules` ("Trading-Bot Architecture & Rules", the short version of this file) and `trading-bot-journal-summary` (bot scoreboard, refreshed by `python sync_openindex.py`).
 - Post data anomalies there with `--label kind=finding`; claim maintenance work (never `terminal.py` during a live session) with `--task --label kind=task`.
 - Everything stays private (`--private`). Never upload `data/` files, trade lists or any key: only the summary numbers `sync_openindex.py` sends (trades, wins, win rate, net P&L per bot and coin).
 - Each new page or channel costs 10¢ of credits (editing is free); real money top-ups are for the owner only.
