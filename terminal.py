@@ -38,10 +38,11 @@ try:
     import rsi_timing as rtime          # Project's learned RSI-timing requirement + range mode
     import journal                      # the Trade Journal page (/journal)
     import coins as C                   # the coin list + per-coin settings (bucket size, decimals, wall sizes)
+    import data_check as dchk           # interval check of the data the bots use (no extra requests)
 except ImportError as e:
     raise SystemExit(f"Missing file: {e.name}.py - keep terminal.py in the same folder as "
                      "fetch_candles.py, record_orderbook.py, open_interest.py, strategy.py, strategy_vwap.py, project.py, rsi_timing.py, "
-                     "journal.py and coins.py.")
+                     "journal.py, coins.py and data_check.py.")
 
 import ccxt
 import numpy as np
@@ -817,7 +818,9 @@ def summary(coin="BTC", ex_filter=None):
     now = datetime.now(timezone.utc)
     with LOCK:
         counts = dict(COIN[coin]["counts"])
+    dr = DATACHECK["report"]
     out = dict(coin=coin, sessions=active_sessions(now), server_time=int(now.timestamp() * 1000), loading=loading, counts=counts,
+               datacheck=dict(worst=dr["worst"], warn=dr["counts"]["warn"], bad=dr["counts"]["bad"]) if dr else None,
                bucket=C.bucket(coin), decimals=C.decimals(coin) if C.bucket(coin) else 2)
     if book:
         mid = book["mid"]
@@ -860,7 +863,8 @@ def health():
     """How fresh every data source is, per coin - for the 'Data health' panel (click the live dot)."""
     now_ms = int(time.time() * 1000)
     st = oi.STATUS
-    out = dict(now=now_ms, futures=dict(state=st.get("state"), message=st.get("message", "")), coins=[])
+    out = dict(now=now_ms, futures=dict(state=st.get("state"), message=st.get("message", "")), coins=[],
+               datacheck=dict(report=DATACHECK["report"], running=DATACHECK["running"] or bool(DATACHECK["asked"])))
     for coin in C.ORDER:
         with LOCK:
             cs = COIN[coin]
@@ -880,6 +884,62 @@ def health():
                        for b in BOTS.values()}
         out["coins"].append(row)
     return out
+
+
+DATACHECK = {"report": None, "running": False, "asked": 0.0}
+
+
+def run_data_check():
+    """One pass of the data check over what's already in memory - no exchange or Coinalyze requests."""
+    t0 = time.time()
+    now_ms = int(t0 * 1000)
+    issues = []
+    opened = all_open_trades()["rows"]
+    for coin in C.ORDER:
+        with LOCK:
+            cs = COIN[coin]
+            frames = dict(cs["candles"])
+            books = {k: dict(mid=v["mid"], ts=v["ts"]) for k, v in cs["books"].items()}
+            names, loading, started = dict(cs["names"]), cs["loading"], bool(cs["stores"] or cs["candles"])
+        if not started and loading:
+            continue                                          # coin not followed this run
+        issues += dchk.check_candles(coin, frames, now_ms, loading=bool(loading))
+        c1 = frames.get("1m")
+        last = float(c1["close"].iloc[-1]) if c1 is not None and len(c1) else None
+        issues += dchk.check_prices(coin, books, last if not loading else None, now_ms, names)
+        if oi.STATUS.get("state") == "ok":
+            issues += dchk.check_futures(coin, oi.volume_series("5m", coin), frames.get("5m"), now_ms,
+                                         has_markets=bool(oi.SYMBOLS.get(coin)))
+        issues += dchk.check_exits(coin, [dict(r, bot=r["bot_name"]) for r in opened if r["coin"] == coin],
+                                   PaperBot.price(coin))
+    rep_ = dchk.summarize(issues, now_ms, time.time() - t0)
+    dchk.save(rep_)
+    return rep_
+
+
+def data_check_worker():
+    """Runs the data check every 30 minutes (first run 3 minutes after start), or sooner when asked from the page."""
+    next_run, first = time.time() + dchk.FIRST_RUN_S, True
+    while True:
+        asked = DATACHECK["asked"]
+        if time.time() >= next_run or asked:
+            DATACHECK["running"], DATACHECK["asked"] = True, 0.0
+            try:
+                rep_ = run_data_check()
+                prev = DATACHECK["report"]
+                DATACHECK["report"] = rep_
+                bad = rep_["counts"]["warn"] or rep_["counts"]["bad"]
+                if first or bad or (prev and prev["worst"] != rep_["worst"]):
+                    print(f"{time.strftime('%I:%M:%S %p')}  data check: {dchk.describe(rep_)}"
+                          + (" - details in the Data health panel (click the live dot)" if bad else ""))
+                first = False
+            except Exception:
+                traceback.print_exc()
+            DATACHECK["running"] = False
+            next_run = time.time() + dchk.EVERY_S
+            if DATACHECK["report"]:
+                DATACHECK["report"]["next_at"] = int(next_run * 1000)
+        time.sleep(2)
 
 
 def all_open_trades():
@@ -927,6 +987,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(safe_json(coins_overview()))
             elif url.path == "/api/health":
                 self.send(safe_json(health()))
+            elif url.path == "/api/datacheck/run":
+                rep_ = DATACHECK["report"]
+                if not DATACHECK["running"] and (not rep_ or time.time() * 1000 - rep_["at"] > 60_000):
+                    DATACHECK["asked"] = time.time()
+                self.send(json.dumps({"ok": True}))
             elif url.path == "/api/open":
                 self.send(safe_json(all_open_trades()))
             elif url.path == "/api/bots":
@@ -1065,6 +1130,7 @@ def main():
         threading.Thread(target=book_worker, args=(ex_b, listed, args), daemon=True).start()
         print(f"  order books: {SHORT_NAMES.get(exid, ex_b.name)} ({', '.join(listed)})")
     threading.Thread(target=oi.worker, daemon=True).start()
+    threading.Thread(target=data_check_worker, daemon=True).start()
     BOTS.update(make_bots())
     for b in BOTS.values():
         threading.Thread(target=b.run, daemon=True).start()
@@ -1243,6 +1309,17 @@ PAGE = r"""<!DOCTYPE html>
   #healthmenu .g::before, #healthmenu .y::before, #healthmenu .r::before { content:'● '; }
   #healthmenu .g::before { color:var(--up); } #healthmenu .y::before { color:#fbbf24; } #healthmenu .r::before { color:var(--down); }
   #healthmenu .note { color:var(--dim); font:11px var(--sans); margin-top:8px; line-height:1.5; }
+  #status.dcwarn #stxt { color:#fcd34d; } #status.dcbad #stxt { color:#ff8a80; }
+  #dcbox { margin-top:10px; padding-top:8px; border-top:1px solid var(--line-2); font:11px var(--sans); }
+  #dcbox .dch { display:flex; align-items:center; gap:10px; margin-bottom:5px; }
+  #dcbox .dch b { font-weight:700; color:var(--text); } #dcbox .dch .dim { color:var(--dim); }
+  #dcbox button { margin-left:auto; font:600 10.5px var(--sans); color:var(--text); background:rgba(255,255,255,.05);
+                  border:1px solid var(--line-2); border-radius:7px; padding:3px 9px; cursor:pointer; }
+  #dcbox button:disabled { opacity:.5; cursor:default; }
+  #dcbox .dci { display:grid; grid-template-columns:62px 40px 84px 1fr; gap:6px; padding:2px 0; line-height:1.4; }
+  #dcbox .dci .lv { font-weight:700; } #dcbox .dci.bad .lv { color:var(--down); } #dcbox .dci.warn .lv { color:#fbbf24; }
+  #dcbox .dci.info { color:var(--dim); } #dcbox .dci.info .lv { color:var(--dim); }
+  #dcbox .dcl { max-height:190px; overflow:auto; }
   #botact { padding:0 6px 4px; max-height:150px; overflow-y:auto; }
   .act { display:grid; grid-template-columns:52px 34px 1fr; gap:6px; padding:2px 2px; font-size:10.5px; line-height:1.4; }
   .act .tm { color:var(--dim); font-family:var(--mono); } .act .cn { font-weight:700; }
@@ -2087,7 +2164,9 @@ async function loadSummary() {
     }
     const age = (s.server_time - s.book_ts) / 1000;
     $('status').classList.toggle('live', age < 20);
-    $('stxt').textContent = age < 20 ? 'live' : `stale (${Math.round(age)}s)`;
+    const dc = s.datacheck, nprob = dc ? dc.warn + dc.bad : 0;
+    $('stxt').textContent = (age < 20 ? 'live' : `stale (${Math.round(age)}s)`) + (nprob ? ` · ${nprob} data ${nprob === 1 ? 'issue' : 'issues'}` : '');
+    $('status').classList.toggle('dcbad', !!(dc && dc.bad)); $('status').classList.toggle('dcwarn', !!(dc && !dc.bad && dc.warn));
   } else {                       // none of the selected exchanges is responding right now
     drawWalls([]); drawBigLines([]);
     $('ladder').innerHTML = '<div class="dim" style="padding:8px 12px">no order book from the selected exchange(s) right now</div>';
@@ -2390,7 +2469,21 @@ async function loadHealth() {
     return `<tr><td class="c">${c.coin}</td><td>${candles}</td><td>${books}</td><td>${fd}</td>${bots}</tr>`;
   }).join('') + `</table><div class="note">Bots judge each finished 5-minute candle a few seconds after it closes (once the exchange has finalized it);
     Project also waits for that candle's futures delta, which Coinalyze delivers ~40-60s after the close. Exits are checked against
-    live prices every 2 seconds. The coin on screen refreshes every 2s, the others every 15s.</div>`;
+    live prices every 2 seconds. The coin on screen refreshes every 2s, the others every 15s.</div>` + dataCheckBox(h);
+  const b = document.getElementById('dcrun');
+  if (b) b.onclick = e => { e.stopPropagation(); b.disabled = true; b.textContent = 'checking...'; getJSON('/api/datacheck/run').then(() => setTimeout(() => tick(loadHealth), 1500)); };
+}
+// the interval data check: problems in the data the bots trade on
+function dataCheckBox(h) {
+  const d = h.datacheck || {}, r = d.report;
+  const btn = `<button id="dcrun" ${d.running || (r && h.now - r.at < 60000) ? 'disabled' : ''}>${d.running ? 'checking...' : 'check now'}</button>`;
+  if (!r) return `<div id="dcbox"><div class="dch"><b>Data check</b><span class="dim">${d.running ? 'running...' : 'first check runs ~3 min after start, then every 30 min'}</span>${btn}</div></div>`;
+  const c = r.counts, probs = c.warn + c.bad;
+  const head = probs ? `<span class="${c.bad ? 'r' : 'y'}">${[c.bad ? c.bad + ' problem' + (c.bad > 1 ? 's' : '') : '', c.warn ? c.warn + ' warning' + (c.warn > 1 ? 's' : '') : ''].filter(Boolean).join(', ')}</span>`
+                     : `<span class="g">all clear</span>`;
+  const rows = r.issues.map(i => `<div class="dci ${i.level}"><span class="lv">${i.level === 'bad' ? 'problem' : i.level === 'warn' ? 'warning' : 'note'}</span><span>${i.coin}</span><span>${i.area}</span><span>${i.text}</span></div>`).join('');
+  return `<div id="dcbox"><div class="dch"><b>Data check</b>${head}<span class="dim">ran ${clock(new Date(r.at))} · next ${clock(new Date(r.next_at))}${c.info ? ' · ' + c.info + ' note' + (c.info > 1 ? 's' : '') : ''}</span>${btn}</div>
+    ${rows ? `<div class="dcl">${rows}</div>` : '<div class="dim" style="color:var(--dim)">nothing to report - candles, prices, order books, futures delta and open trades all look right</div>'}</div>`;
 }
 
 // ---------- open trades, every bot and coin (below the terminal) ----------
