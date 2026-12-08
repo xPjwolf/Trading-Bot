@@ -1,5 +1,5 @@
 """
-Read-only, fail-open macro & protocol context helpers (DeFiLlama + Polymarket).
+Read-only, fail-open macro & protocol context helpers (DeFiLlama).
 Isolated from terminal.py and live strategy loops; safe for offline journal
 analysis and OpenIndex summaries.
 """
@@ -27,14 +27,6 @@ CHAIN_MAP = {
     "ETH": "Ethereum",
     "SOL": "Solana",
 }
-
-COIN_QUERY_MAP = {
-    "BTC": "Bitcoin",
-    "ETH": "Ethereum",
-    "SOL": "Solana",
-    "ZEC": "Zcash",
-}
-
 
 def _fetch_json(url: str, ttl: float = DEFAULT_TTL, timeout: float = DEFAULT_TIMEOUT) -> Any | None:
     now = time.monotonic()
@@ -81,35 +73,10 @@ def get_chain_tvl(coin: str) -> dict[str, Any] | None:
     return None
 
 
-def get_polymarket_odds(keyword: str, limit: int = 5) -> list[dict[str, Any]] | None:
-    """Return active Polymarket event odds matching a macro/crypto keyword."""
-    q = urllib.parse.quote(keyword.strip())
-    if not q:
-        return None
-    url = f"https://gamma-api.polymarket.com/markets?closed=false&limit={int(limit)}&_q={q}"
-    markets = _fetch_json(url, ttl=1800.0)
-    if not isinstance(markets, list):
-        return None
-
-    out: list[dict[str, Any]] = []
-    for m in markets[:limit]:
-        if not isinstance(m, dict):
-            continue
-        out.append({
-            "question": m.get("question"),
-            "outcome_prices": m.get("outcomePrices"),
-            "volume_usd": m.get("volume"),
-            "end_date": m.get("endDate"),
-        })
-    return out
-
-
 def get_macro_snapshot(coin: str) -> dict[str, Any]:
     """Return a combined fail-open context dict for a tracked coin."""
     sym = coin.upper().strip()
-    query = COIN_QUERY_MAP.get(sym, sym)
     return {
         "coin": sym,
         "chain_tvl": get_chain_tvl(sym),
-        "polymarket": get_polymarket_odds(query, limit=3),
     }
