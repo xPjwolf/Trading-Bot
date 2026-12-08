@@ -69,6 +69,14 @@ cf = dict(cfg, be_trigger_r=0.5)
 b, pos = make_pos()
 check("BE trigger is adjustable (0.5R)", X.be_manage_price(pos, X.price_at_r(pos, 0.55, cf), 1, cf) is not None)
 
+class _C:                                                # a one-candle stand-in for the bot's view of the chart
+    def __init__(self, t, hi, lo): self.t5, self.h, self.l = np.array([t]), np.array([hi]), np.array([lo])
+b, pos = make_pos(t=1_000_000)
+hi = X.price_at_r(pos, 1.0, cfg)
+check("BE: the entry candle's high (maybe printed before the trade existed) doesn't trigger it",
+      X.be_manage_candle(_C(1_000_000 - 60_000, hi, 99_900.0), 0, pos, cfg) is None and "mgmt" not in pos)
+check("BE: a later candle reaching the trigger does", X.be_manage_candle(_C(1_000_000 + 240_000, hi, 99_900.0), 0, pos, cfg) is not None)
+
 # ---------- shared data for the strategy-level checks ----------
 c5, c15, c1h, c4h = (B.load_candles(tf) for tf in ("5m", "15m", "1h", "4h"))
 rng = np.random.default_rng(11)

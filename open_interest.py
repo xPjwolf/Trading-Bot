@@ -84,6 +84,7 @@ STATUS = {"state": "no_key", "message": "Add your free Coinalyze API key to see 
 _lock = threading.Lock()
 _key_generation = [0]          # bumps every time Save is clicked, so even the same key gets re-checked
 _cache = {}                    # (coin, feed, interval) -> DataFrame(t, symbol, *cols)
+_stamp = {}                    # (coin, feed, interval) -> bumped every time that table is replaced (new data)
 _calls = collections.deque()   # timestamps of recent API calls (for pacing)
 _funding_scale = [None]        # 100 if Coinalyze sends fractions (0.0001), 1 if already percent (0.01)
 
@@ -255,6 +256,7 @@ def fetch(key, symbols, feed, interval, coin="BTC"):
     p.with_suffix(".tmp").replace(p)
     with _lock:
         _cache[(coin, feed, interval)] = df
+        _stamp[(coin, feed, interval)] = _stamp.get((coin, feed, interval), 0) + 1
     return len(new)
 
 
@@ -378,6 +380,46 @@ def _get(feed, tf, coin="BTC"):
         return load(feed, interval, coin).copy(), bucket
 
 
+_memo = {}                     # (function, tf, coin) -> (data version, result): the series below are rebuilt only
+                               # when new futures data has arrived, not on every request / bot check
+
+
+def _resolve(feed, tf, coin):
+    interval = TF_SOURCE.get(tf, ("5min", 900_000))[0]
+    have = coin_intervals(coin, feed)
+    if interval not in have and have:
+        interval = have[0]
+    return interval
+
+
+def _version(feeds, tf, coin):
+    out = []
+    with _lock:
+        for feed in feeds:
+            k = (coin, feed, _resolve(feed, tf, coin))
+            out.append((feed, k in _cache, _stamp.get(k, 0)))
+    return tuple(out)
+
+
+def _memoized(feeds):
+    """Cache a series function's answer until its data changes (callers only read the returned list)."""
+    def wrap(fn):
+        def inner(tf, coin="BTC"):
+            key = (fn.__name__, tf, coin)
+            ver = _version(feeds, tf, coin)
+            hit = _memo.get(key)
+            if hit is not None and hit[0] == ver:
+                return hit[1]
+            res = fn(tf, coin)
+            if ver == _version(feeds, tf, coin):          # data didn't change while we were computing
+                _memo[key] = (ver, res)
+            return res
+        inner.__name__, inner.__doc__ = fn.__name__, fn.__doc__
+        return inner
+    return wrap
+
+
+@_memoized(("oi",))
 def series(tf, coin="BTC"):
     """Total open interest (USD) per candle: [[bucket_start_ms, oi], ...]."""
     df, bucket = _get("oi", tf, coin)
@@ -392,6 +434,7 @@ def series(tf, coin="BTC"):
     return [[int(t), round(float(v), 0)] for t, v in last.items()]
 
 
+@_memoized(("volume",))
 def volume_series(tf, coin="BTC"):
     """Total futures volume and buy volume (in coins) per candle: [[t, volume, buy_volume], ...]."""
     df, bucket = _get("volume", tf, coin)
@@ -406,6 +449,7 @@ def volume_series(tf, coin="BTC"):
     return [[int(t), round(float(r.v), 3), round(float(r.bv), 3)] for t, r in agg.iterrows()]
 
 
+@_memoized(("liq",))
 def liq_series(tf, coin="BTC"):
     """Liquidations per candle in USD: [[t, longs_liquidated, shorts_liquidated], ...]."""
     df, bucket = _get("liq", tf, coin)
@@ -429,6 +473,7 @@ def _funding_pct(df):
     return rate.where(~hourly, rate * 8)
 
 
+@_memoized(("funding", "oi"))
 def funding_series(tf, coin="BTC"):
     """Average funding rate (% per 8h) per candle, weighted by each market's open interest: [[t, pct], ...]."""
     df, bucket = _get("funding", tf, coin)

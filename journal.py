@@ -240,7 +240,7 @@ def analyze(t, c1, c5, c15, cfg, now, live_price=None):
     return out
 
 
-def bot_summary(key, name, strat_name, book, cfg):
+def bot_summary(key, name, strat_name, book, cfg, events=None):
     """Header numbers + per-setup table + equity curve for one bot."""
     closed = book.closed
     st = book.stats()
@@ -260,7 +260,8 @@ def bot_summary(key, name, strat_name, book, cfg):
     return dict(key=key, name=name, strat=strat_name, equity=book.equity, start=book.start, stats=st, by_setup=by,
                 by_coin=st.get("by_coin", {}), curve=[c for c in curve if c[0] is not None], trades=trades,
                 open=[dict(x, id=trade_id(x), coin=x.get("coin") or "BTC") for x in book.open],
-                risk_pct=cfg["risk_pct"], max_hold_h=cfg["max_hold_h"], max_open=cfg["max_open"])
+                risk_pct=cfg["risk_pct"], max_hold_h=cfg["max_hold_h"], max_open=cfg["max_open"],
+                events=list(events or [])[-150:])
 
 
 JOURNAL_PAGE = r"""<!DOCTYPE html>
@@ -372,6 +373,23 @@ function section(b) {
     ${crow ? `<table class="small"><tr><th>coin</th><th>trades</th><th>win rate</th><th>avg</th><th>P&L</th></tr>${crow}</table>` : ''}</div>
     <div class="eq" id="eq_${b.key}"></div></div></section>`;
 }
+function compare(bots) {              // the experiment at a glance: every bot side by side
+  const pf = st => st.profit_factor === null || st.profit_factor === undefined ? '--' : (st.profit_factor > 1e9 ? '∞' : st.profit_factor.toFixed(2));
+  const rows = bots.map(b => { const st = b.stats, ret = (b.equity / b.start - 1) * 100; return `<tr class="cmp" data-k="${b.key}" style="cursor:pointer">
+    <td><b>${esc(b.name)}</b><br><span class="dim" style="white-space:normal">${esc(b.strat)}</span></td>
+    <td class="${ret >= 0 ? 'up' : 'down'}">${ret >= 0 ? '+' : ''}${ret.toFixed(1)}%</td><td>${st.trades}</td><td>${b.open.length}</td>
+    <td>${st.trades ? st.win_rate.toFixed(0) + '%' : '--'}</td><td class="${st.avg_r >= 0 ? 'up' : 'down'}">${st.trades ? sR(st.avg_r) : '--'}</td>
+    <td>${pf(st)}</td><td class="down">${st.max_drawdown_pct.toFixed(1)}%</td></tr>`; }).join('');
+  return `<section><h2>Compare bots <span>each bot has its own $10,000 paper account · Project is the control group for its copies · click a row for details</span></h2>
+    <table><tr><th>bot</th><th>return</th><th>closed</th><th>open</th><th>win rate</th><th>avg per trade</th><th>profit factor</th><th>max drawdown</th></tr>${rows}</table></section>`;
+}
+function activity(b, coinOk) {        // everything the bot did: entries, exits, stop/target moves, skipped signals
+  if (!b) return '';
+  const ev = (b.events || []).filter(coinOk).slice().reverse();
+  return `<section><h2>Activity <span>${esc(b.name)} · entries, exits, stop/target moves and skipped signals · newest first</span></h2>
+    <table>${ev.length ? ev.map(e => `<tr><td class="dim">${tfmt(e.t)}</td><td><b>${e.coin}</b></td><td style="white-space:normal">${esc(e.text)}</td></tr>`).join('')
+      : '<tr><td class="empty">nothing yet</td></tr>'}</table></section>`;
+}
 function drawEquity(b) {
   const el = $('eq_' + b.key); if (!el) return;
   if (b.curve.length < 2) { el.innerHTML = '<div class="empty">equity curve appears after the first closed trade</div>'; return; }
@@ -396,8 +414,9 @@ function render() {
   const coinOk = x => ctab === 'all' || (x.coin || 'BTC') === ctab;
   Object.values(eqCharts).forEach(c => c.remove()); eqCharts = {};
   const shown = bots.filter(b => tab === 'all' || b.key === tab);
-  $('sections').innerHTML = shown.map(section).join('');
+  $('sections').innerHTML = (tab === 'all' ? compare(bots) : '') + shown.map(section).join('') + (tab === 'all' ? '' : activity(shown[0], coinOk));
   shown.forEach(drawEquity);
+  $('sections').querySelectorAll('tr.cmp').forEach(r => r.onclick = () => { tab = r.dataset.k; localStorage.setItem('journalTab', tab); render(); window.scrollTo({ top: 0 }); });
   const rows = [];
   shown.forEach(b => {
     b.open.filter(coinOk).forEach(x => rows.push({ b, x, open: true, t: x.entry_time }));
@@ -412,7 +431,7 @@ function render() {
       const why = Object.entries(x.reasons || {}).map(([k, v]) => `${k}: ${v}`).join(' · ');
       return `<tr class="t" data-b="${b.key}" data-id="${x.id}"><td>${b.name}</td><td><b>${x.coin || 'BTC'}</b></td><td>${pill}</td><td>${SETUP[x.setup] || x.setup}</td>
         <td class="${x.side === 'long' ? 'up' : 'down'}">${x.side}</td><td>${tfmt(x.entry_time)}</td><td>${open ? '<span class="dim">open</span>' : tfmt(x.exit_time) + ' · ' + x.why}</td>
-        <td>${held < 60 ? held + 'm' : (held / 60).toFixed(1) + 'h'}</td><td>${pz(x.entry)}</td><td>${open ? '--' : pz(x.exit)}</td>
+        <td>${held < 60 ? held + 'm' : (held / 60).toFixed(1) + 'h'}</td><td>${pz(x.entry)}</td><td>${open ? `<span class="dim">stop ${pz(x.stop)} · target ${pz(x.target)}</span>` : pz(x.exit)}</td>
         <td class="${open ? '' : x.r >= 0 ? 'up' : 'down'}">${open ? '--' : sR(x.r)}</td><td class="${open ? '' : x.pnl >= 0 ? 'up' : 'down'}">${open ? '--' : sUsd(x.pnl)}</td>
         <td class="why" title="${esc(why)}">${esc(why)}</td></tr>`; }).join('')
     : '<tr><td class="empty">No trades yet - the bots are watching for setups. Trades appear here as soon as they open.</td></tr>';

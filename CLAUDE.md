@@ -44,9 +44,10 @@ Key behaviours to preserve:
 - Unrealized P&L includes exit costs.
 - Switching coins re-fits the price axes.
 - An empty chart loads in full as soon as candles exist.
+- Keep the 2-second polls cheap (6 bots now): `oi.*_series` are memoized until new futures data arrives (`_stamp`), bots use `book_mid()` (no full book aggregation, 0.5s shared cache), `/api/bots?coin=&bot=` sends only the chart's coin and the open tab's checklist, and the page's timed refreshes use `poll()` so they never pile up. Per-trade details live in the journal, not the side panel.
 
 ## Tests
-- `tests/run_all.py` runs the unit tests (about 240 checks). They use **generated practice candles** from `tests/_setup.py`, so they need no data or keys. This is what CI runs.
+- `tests/run_all.py` runs the unit tests (about 250 checks). They use **generated practice candles** from `tests/_setup.py`, so they need no data or keys. This is what CI runs.
 - `tests/ui/` holds browser tests against a fake world (fake exchanges plus fake Coinalyze). Run them by hand, as their README explains.
 - When fixing a bug: reproduce it first (a fake-world flag or a planted fault), and prove the old code fails and the new code passes.
 

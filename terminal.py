@@ -273,6 +273,18 @@ def aggregate_book(coin="BTC", ex_filter=None, max_age_ms=30_000):
                 live_names=[names.get(k, k) for k in live])
 
 
+def book_mid(coin="BTC", max_age_ms=30_000):
+    """The mid price aggregate_book() would report, without adding up every price level (much cheaper)."""
+    with LOCK:
+        books = {k: (v["ts"], v["mid"]) for k, v in COIN[coin]["books"].items()}
+        primary = COIN[coin]["primary"]
+    now = int(time.time() * 1000)
+    live = {k: m for k, (ts, m) in books.items() if now - ts <= max_age_ms}
+    if not live:
+        return None
+    return live[primary] if primary in live else sum(live.values()) / len(live)
+
+
 def exchange_list(coin="BTC"):
     with LOCK:
         books, names, stores = dict(COIN[coin]["books"]), dict(COIN[coin]["names"]), dict(COIN[coin]["stores"])
@@ -547,14 +559,23 @@ class PaperBot:
         self.events.append(dict(t=t or int(time.time() * 1000), kind=kind, coin=coin, text=text))
         del self.events[:-150]
 
+    _px = {}                                              # coin -> (time, price): shared by every bot for 0.5s
+
     @staticmethod
     def price(coin="BTC"):
-        agg = aggregate_book(coin)
-        if agg:
-            return agg["mid"]
-        with LOCK:
-            c = COIN[coin]["candles"].get("1m")
-        return float(c["close"].iloc[-1]) if c is not None and len(c) else None
+        """Live price: the main exchange's mid (same as the order book's mid), else the average of the live books,
+        else the last 1m close. Cheap on purpose - every bot asks for every coin every 2 seconds."""
+        now = time.time()
+        hit = PaperBot._px.get(coin)
+        if hit and now - hit[0] < 0.5:
+            return hit[1]
+        px = book_mid(coin)
+        if px is None:
+            with LOCK:
+                c = COIN[coin]["candles"].get("1m")
+            px = float(c["close"].iloc[-1]) if c is not None and len(c) else None
+        PaperBot._px[coin] = (now, px)
+        return px
 
     def delta_5m(self, coin, t):
         """Futures buy-minus-sell for the 5m candle starting at t. Uses Coinalyze's 5-minute bar (pulled ~40s after
@@ -792,20 +813,37 @@ class PaperBot:
             out.append(dict(p, coin=coin, price=px, unrealized=u, unrealized_r=u / p["risk_usd"] if p["risk_usd"] else 0))
         return out
 
-    def snapshot(self):
+    OPEN_KEYS = ("coin", "setup", "side", "entry_time", "entry", "stop", "target", "qty", "unrealized", "unrealized_r", "price")
+    MARK_KEYS = ("setup", "side", "entry_time", "exit_time", "r", "pnl")
+
+    def snapshot(self, coin=None, full=True):
+        """What the bot panel needs. coin: only that coin's checklist/drawings/trade markers (None = every coin).
+        full=False (bots whose tab isn't open): just the numbers, open trades and chart drawings - kept small because
+        the page asks every 2 seconds. Every trade's full details are on the journal page."""
         prices = {c: self.price(c) for c in C.ORDER}
         with self.lock:
             st = self.book.stats()
-            opens = self.open_with_pnl(prices)
+            opens = [{k: p.get(k) for k in self.OPEN_KEYS} for p in self.open_with_pnl(prices)]
             today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000
-            closed = [dict(x, coin=strat.coin_of(x)) for x in self.book.closed[-60:]]
-            return dict(key=self.key, name=self.name, enabled=self.enabled, status=self.status, equity=self.book.equity,
-                        start=self.book.start, stats=st, open=opens, closed=closed, signals=self.signals[-30:], events=self.events[-40:],
-                        pnl_today=sum(x["pnl"] for x in self.book.closed if x["exit_time"] >= today),
-                        risk_pct=self.cfg["risk_pct"], fee_pct=self.cfg["fee_pct"], max_open=self.cfg["max_open"],
-                        exposure=self.book.exposure(), max_leverage=self.cfg["max_leverage"],
-                        coins={c: dict(status=p["status"], gate=p["gate"], checklist=p["checklist"], drawings=p["drawings"])
-                               for c, p in self.per.items()})
+            mine = [x for x in self.book.closed[-300:] if coin is None or strat.coin_of(x) == coin][-60:]
+            closed = [dict({k: x.get(k) for k in self.MARK_KEYS}, coin=strat.coin_of(x)) for x in mine]
+            coins = {}
+            for c, p in self.per.items():
+                if coin is not None and c != coin:
+                    continue
+                coins[c] = dict(status=p["status"], drawings=p["drawings"])
+                if full:
+                    coins[c].update(gate=p["gate"], checklist=p["checklist"])
+            out = dict(key=self.key, name=self.name, enabled=self.enabled, status=self.status, equity=self.book.equity,
+                       start=self.book.start, open=opens, closed=closed,
+                       stats={k: st[k] for k in ("trades", "wins", "win_rate", "pnl", "return_pct", "avg_r")},
+                       pnl_today=sum(x["pnl"] for x in self.book.closed if x["exit_time"] >= today),
+                       max_open=self.cfg["max_open"], coin_status={c: p["status"] for c, p in self.per.items()}, coins=coins)
+            if full:
+                sig = [x for x in self.signals[-60:] if x.get("blocked") and (coin is None or x.get("coin", "BTC") == coin)]
+                out.update(events=self.events[-10:], signals=sig[-3:], risk_pct=self.cfg["risk_pct"], fee_pct=self.cfg["fee_pct"],
+                           exposure=self.book.exposure(), max_leverage=self.cfg["max_leverage"])
+            return out
 
 
 BOTS = {}
@@ -818,7 +856,7 @@ def journal_data():
     out = []
     for k, b in BOTS.items():
         with b.lock:
-            out.append(journal.bot_summary(k, b.name, STRAT_NAMES.get(k, ""), b.book, b.cfg))
+            out.append(journal.bot_summary(k, b.name, STRAT_NAMES.get(k, ""), b.book, b.cfg, b.events))
     return dict(bots=out, now=int(time.time() * 1000))
 
 
@@ -1071,7 +1109,10 @@ class Handler(BaseHTTPRequestHandler):
             elif url.path == "/api/open":
                 self.send(safe_json(all_open_trades()))
             elif url.path == "/api/bots":
-                self.send(safe_json({k: b.snapshot() for k, b in BOTS.items()}))
+                q = parse_qs(url.query)
+                cn = q["coin"][0] if q.get("coin", [""])[0] in C.COINS else None
+                pick = q.get("bot", [None])[0]          # the tab that's open gets its checklist + activity
+                self.send(safe_json({k: b.snapshot(cn, full=pick is None or pick == k) for k, b in BOTS.items()}))
             elif url.path == "/journal":
                 self.send(journal.JOURNAL_PAGE, "text/html; charset=utf-8")
             elif url.path == "/api/journal":
@@ -1588,8 +1629,7 @@ PAGE = r"""<!DOCTYPE html>
       <div id="botcheck"></div>
       <div class="bsub"><span>Activity · all coins</span><span style="letter-spacing:0;text-transform:none;font-weight:500">entries, exits, skipped signals</span></div>
       <div id="botact"></div>
-      <div class="bsub"><span>Recent trades</span><a id="botreset" title="start the fake account over at $10,000">reset account</a></div>
-      <div id="botlog"><div class="dim" style="padding:3px 6px">no trades yet - the bot is watching for setups</div></div>
+      <div class="bsub"><a href="/journal" target="_blank" style="text-transform:none;letter-spacing:0">every trade, full activity + bot comparison → Trade journal</a><a id="botreset" title="start the fake account over at $10,000">reset account</a></div>
     </div>
     <div id="wallsec" style="display:flex;flex-direction:column">
       <div class="hdr"><span class="ttl green">Walls</span><button class="x" data-close="walls" title="close">×</button></div>
@@ -2352,11 +2392,12 @@ const reasonTxt = r => Object.entries(r || {}).map(([k, v]) => `${k}: ${v}`).joi
 document.querySelectorAll('#bottabs button[data-b]').forEach(b => {
   b.classList.toggle('on', b.dataset.b === botTab);
   b.onclick = () => { botTab = b.dataset.b; localStorage.setItem('botTab', botTab);
-    document.querySelectorAll('#bottabs button[data-b]').forEach(x => x.classList.toggle('on', x === b)); renderBot(); };
+    document.querySelectorAll('#bottabs button[data-b]').forEach(x => x.classList.toggle('on', x === b)); renderBot(); tick(loadBot); };
 });
 async function loadBot() {
-  const d = await getJSON('/api/bots');
-  if (!d || !d.b3) return;
+  const myCoin = coin, myTab = botTab;               // only this coin + the open tab's checklist (keeps it small)
+  const d = await getJSON(`/api/bots?bot=${myTab}${cq()}`);
+  if (!d || !d.b3 || myCoin !== coin) return;          // the coin changed while this was loading - a newer load follows
   botsData = d;
   for (const k of Object.keys(BOT_PANEL)) {
     const x = d[k]; if (!x) continue;
@@ -2408,7 +2449,7 @@ function renderBot() {
   $('botstrat').textContent = BOT_STRAT[botTab] + ' ·';
   $('botstatus').textContent = d.enabled ? `${d.status} · ${coin}: ${v.coinStatus || '...'}` : d.status;
   $('botstatus').title = `trades BTC, ETH, SOL and ZEC from one account (up to ${d.max_open} open) · ` +
-    COINS.map(c => `${c}: ${(d.coins && d.coins[c] && d.coins[c].status) || '...'}`).join(' · ');
+    COINS.map(c => `${c}: ${(d.coin_status && d.coin_status[c]) || '...'}`).join(' · ');
   $('botstatus').className = d.enabled ? 'on' : 'off';
   $('bottoggle').textContent = d.enabled ? 'pause' : 'resume';
   const st = d.stats;
@@ -2419,23 +2460,20 @@ function renderBot() {
   $('bk_n').textContent = st.trades;
   $('botgate').innerHTML = gateHtml(v);
   renderChecklist(v);
-  const ev = (d.events || []).slice().reverse().slice(0, 25);
+  if (!d.events) {                                      // this tab's details are on their way (just switched tabs)
+    $('botgate').innerHTML = ''; $('botcheck').innerHTML = '<div class="dim" style="padding:3px 6px;font-size:10.5px">loading...</div>'; $('botact').innerHTML = '';
+  }
+  const ev = (d.events || []).slice().reverse().slice(0, 8);
   $('botact').innerHTML = ev.length ? ev.map(e => `<div class="act ${e.kind}" title="${new Date(e.t).toLocaleString()}">
       <span class="tm">${clock(new Date(e.t))}</span><span class="cn">${e.coin}</span><span class="tx">${e.text}</span></div>`).join('')
     : '<div class="dim" style="padding:3px 6px;font-size:10.5px">nothing yet - entries, exits and skipped signals show up here</div>';
   const pdec = p => p.coin === coin ? DEC : (p.entry >= 1000 ? 0 : 2);
-  $('botopen').innerHTML = d.open.map(p => `<div class="brow pos" title="${p.coin} · ${reasonTxt(p.reasons)} · click to view ${p.coin}" data-coin="${p.coin}" style="cursor:pointer">
+  // open trades: one short line each (entry/stop/target on hover; the full story is in the Trade journal)
+  $('botopen').innerHTML = d.open.map(p => `<div class="brow pos" title="entry ${px(p.entry, pdec(p))} · stop ${px(p.stop, pdec(p))} · target ${px(p.target, pdec(p))} · click to view ${p.coin}" data-coin="${p.coin}" style="cursor:pointer">
       <span class="${p.side === 'long' ? 'up' : 'down'}">${p.side.toUpperCase()}</span><span>${p.coin} ${shortSetup(p.setup)}</span>
-      <span class="dim">open · ${fmtSize(p.qty)} ${p.coin}</span>
-      <span class="r ${p.unrealized >= 0 ? 'up' : 'down'}">${p.unrealized_r >= 0 ? '+' : ''}${p.unrealized_r.toFixed(2)}R</span>
-      <span class="bdet">entry ${px(p.entry, pdec(p))} · stop ${px(p.stop, pdec(p))} · target ${px(p.target, pdec(p))}</span></div>`).join('');
+      <span class="dim">open</span>
+      <span class="r ${p.unrealized >= 0 ? 'up' : 'down'}">${p.unrealized_r >= 0 ? '+' : ''}${p.unrealized_r.toFixed(2)}R</span></div>`).join('');
   $('botopen').querySelectorAll('[data-coin]').forEach(el => el.onclick = () => switchCoin(el.dataset.coin));
-  const log = d.closed.slice().reverse().slice(0, 8);
-  $('botlog').innerHTML = log.length ? log.map(x => `<div class="brow" title="${x.coin} · ${x.why} · ${reasonTxt(x.reasons)}">
-      <span class="dim">${timeShort(x.exit_time).split(' ').slice(2).join(' ')}</span><span>${x.coin} ${shortSetup(x.setup)}</span>
-      <span class="${x.side === 'long' ? 'up' : 'down'}">${x.side} · ${x.why}</span>
-      <span class="r ${x.pnl >= 0 ? 'up' : 'down'}">${x.r >= 0 ? '+' : ''}${x.r.toFixed(2)}R</span></div>`).join('')
-    : `<div class="dim" style="padding:3px 6px">no trades yet - ${d.name} is watching for setups</div>`;
 }
 const ckOpen = new Set(JSON.parse(localStorage.getItem('ckOpen') || '[]'));
 function renderChecklist(d) {
@@ -2558,7 +2596,7 @@ function switchCoin(c) {
   $('price').textContent = '--'; $('chg').textContent = '24h --'; $('ladder').innerHTML = ''; $('walls').innerHTML = '';
   $('oival').textContent = ''; $('oichg').textContent = ''; $('oimk').textContent = ''; $('legend').innerHTML = '';
   $('heatnote').textContent = 'loading...'; Plotly.purge('heatplot');
-  renderCoinMenu(); renderBot(); renderOpenTrades(); window.scrollTo({ top: 0 });
+  renderCoinMenu(); renderBot(); renderOpenTrades(); window.scrollTo({ top: 0 }); tick(loadBot);
   refitPrices();
   loadCandles(true).then(() => { refitPrices(); showRecent(); }).then(loadFutures);
   tick(loadSummary); tick(loadHeat); tick(loadLevels); drawBotOnChart(); drawBotShapes();
@@ -2761,19 +2799,26 @@ renderLinesMenu();
 
 // ---------- refresh loop ----------
 async function tick(fn) { try { await fn(); } catch (e) { $('status').classList.remove('live'); $('stxt').textContent = 'reconnecting...'; } }
+const busy = new Set();                  // timed refreshes: one still waiting for the terminal isn't asked for again, so
+function poll(fn) {                      // requests can't pile up in front of the chart's own when the terminal is busy
+  if (busy.has(fn)) return;
+  busy.add(fn);
+  tick(fn).finally(() => busy.delete(fn));
+}
 renderCoinMenu(); renderLinesMenu();
-tick(loadCoins); setInterval(() => tick(loadCoins), 5000);
-tick(loadOpen); setInterval(() => tick(loadOpen), 2000);
-setInterval(() => tick(loadHealth), 3000);
+tick(loadCoins); setInterval(() => poll(loadCoins), 5000);
+tick(loadOpen); setInterval(() => poll(loadOpen), 2000);
+setInterval(() => poll(loadHealth), 3000);
 loadCandles(true).then(showRecent).then(loadFutures);
-setInterval(() => { tick(loadFutVol); tick(loadLiq); tick(loadFunding); }, 15000);
-tick(loadBot); setInterval(() => tick(loadBot), 2000);
-setInterval(() => tick(() => loadOI(false)), 5000);
+setInterval(() => { poll(loadFutVol); poll(loadLiq); poll(loadFunding); }, 15000);
+tick(loadBot); setInterval(() => poll(loadBot), 2000);
+const loadOIlive = () => loadOI(false), loadCandlesLive = () => loadCandles(false);
+setInterval(() => poll(loadOIlive), 5000);
 tick(loadSummary); tick(loadHeat);
-setInterval(() => tick(loadSummary), 1500);
-setInterval(() => tick(() => loadCandles(false)), 2000);
-setInterval(() => tick(loadHeat), 15000);
-tick(loadLevels); setInterval(() => tick(loadLevels), 30000);
+setInterval(() => poll(loadSummary), 1500);
+setInterval(() => poll(loadCandlesLive), 2000);
+setInterval(() => poll(loadHeat), 15000);
+tick(loadLevels); setInterval(() => poll(loadLevels), 30000);
 </script>
 </body>
 </html>

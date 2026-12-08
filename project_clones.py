@@ -153,8 +153,9 @@ def be_manage_price(pos, price, t, cfg):
 
 
 def be_manage_candle(ctx, i, pos, cfg):
-    """Backtests / missed ticks: the 5m candle's best price reached the trigger."""
-    if not _candle_ok(ctx, i, pos):
+    """Backtests / missed ticks: the 5m candle's best price reached the trigger. Only candles that started after the
+    entry count (the entry candle's high/low may have printed before the trade existed)."""
+    if int(ctx.t5[i]) < int(pos["entry_time"]):
         return None
     best = float(ctx.h[i]) if pos["side"] == "long" else float(ctx.l[i])
     return be_manage_price(pos, best, int(ctx.t5[i]) + M5, cfg)
