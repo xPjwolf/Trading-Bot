@@ -11,7 +11,7 @@ Needs: `pip install playwright && playwright install chromium`, plus Node's `npm
     python tests/ui/ui_price_axis.py         # price axis re-fits on coin/timeframe switch
     python tests/ui/ui_data_check.py         # data-check panel, live-dot badge, "check now"
     python tests/ui/ui_backup.py             # daily backup: zip + fake-OneDrive copy, no key inside, "back up now"
-    python tests/ui/ui_bots.py               # bot tabs (Project + its 4 copies), slim panel, quick switching, journal compare
+    python tests/ui/ui_bots.py               # bot tabs (Project + its 4 copies), slim panel, quick switching, every dashboard tab, phone width
     python tests/ui/ui_switch_speed.py       # seen charts come back from memory, futures load with candles, connections reused
 
     python tests/ui/run_fake.py --slow-sol & # SOL history arrives late (first-run download)

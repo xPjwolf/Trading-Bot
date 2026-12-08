@@ -518,18 +518,30 @@ class PaperBot:
         self.per = {c: dict(armed={} if mem else [], timing=None, timing_key=None, gate=None, checklist=None,
                             last_eval=0, status="starting", drawings=None) for c in C.ORDER}
         self.FILE = HERE / "data" / "paper" / filename
+        self.ARCHIVE = self.FILE.with_name(self.FILE.stem + "_archive.jsonl")   # closed trades beyond the newest KEEP
+        self.archived = 0                                 # how many of book.closed (the oldest) are in the archive file
         self.needs_futures = needs_futures
         self.lock = threading.Lock()
         self.enabled = True
         self.signals, self.status = [], "starting"
         self.events = []                                  # activity log: entries, exits, skips (shown in the bot panel)
         self.book = strat.Book(10_000.0, cfg, setups)
+        self.rules_ver = journal.rules_fingerprint(cfg)   # changes whenever a number in this bot's settings changes
+        self.versions = {}                                # settings version -> when it was first used
+        self.funnel = self.new_funnel()                   # what happened to every setup it found (dashboard "Signals")
         try:
             d = json.loads(self.FILE.read_text(encoding="utf-8"))
             self.book.equity, self.book.start = d["equity"], d["start"]
             self.book.open, self.book.closed = d["open"], d["closed"]
             self.enabled, self.signals = d.get("enabled", True), d.get("signals", [])
             self.events = d.get("events", [])
+            self.versions = d.get("versions", {})
+            self.funnel = d.get("funnel") or self.funnel
+            self.archived = d.get("archived", 0)
+            if self.archived:                             # older closed trades live in the archive file
+                lines = self.ARCHIVE.read_text(encoding="utf-8").splitlines()[:self.archived]
+                self.book.closed = [json.loads(x) for x in lines if x.strip()] + self.book.closed
+                self.archived = len(lines)
             le = d.get("last_eval", 0)
             for c, v in (le.items() if isinstance(le, dict) else [("BTC", le)]):   # older files: one number (BTC)
                 if c in self.per:
@@ -538,12 +550,33 @@ class PaperBot:
             pass
         except Exception as e:
             print(f"  {name}: couldn't read saved account ({e}) - starting a fresh one")
+        self.versions.setdefault(self.rules_ver, int(time.time() * 1000))
+
+    KEEP = 500                                            # closed trades kept in the account file; older ones -> archive
+
+    @staticmethod
+    def new_funnel():
+        return dict(since=int(time.time() * 1000), coins={})
+
+    def count(self, coin, what, kind=None):
+        """Tally for the dashboard's Signals tab: found / taken / missed, or a skip reason."""
+        f = self.funnel.setdefault("coins", {}).setdefault(coin, dict(found=0, taken=0, missed=0, skips={}))
+        if kind:
+            f["skips"][kind] = f["skips"].get(kind, 0) + 1
+        else:
+            f[what] = f.get(what, 0) + 1
 
     def save(self):
         self.FILE.parent.mkdir(parents=True, exist_ok=True)
-        d = dict(equity=self.book.equity, start=self.book.start, open=self.book.open, closed=self.book.closed[-500:],
-                 enabled=self.enabled, last_eval={c: p["last_eval"] for c, p in self.per.items()},
-                 signals=self.signals[-80:], events=self.events[-150:])
+        closed = self.book.closed
+        cut = max(0, len(closed) - self.KEEP)
+        if cut > self.archived:                           # append to the archive FIRST: a crash then only leaves extra lines,
+            with open(self.ARCHIVE, "a", encoding="utf-8") as f:     # which loading ignores (it reads `archived` lines)
+                f.write("".join(json.dumps(x) + "\n" for x in closed[self.archived:cut]))
+            self.archived = cut
+        d = dict(equity=self.book.equity, start=self.book.start, open=self.book.open, closed=closed[self.archived:],
+                 archived=self.archived, enabled=self.enabled, last_eval={c: p["last_eval"] for c, p in self.per.items()},
+                 signals=self.signals[-80:], events=self.events[-150:], versions=self.versions, funnel=self.funnel)
         tmp = self.FILE.with_suffix(".tmp")
         tmp.write_text(json.dumps(d), encoding="utf-8")
         tmp.replace(self.FILE)
@@ -552,6 +585,11 @@ class PaperBot:
         with self.lock:
             self.book = strat.Book(10_000.0, self.cfg, self.setups)
             self.signals, self.events = [], []
+            if self.ARCHIVE.exists():                     # keep the old archive aside rather than deleting it
+                self.ARCHIVE.replace(self.ARCHIVE.with_name(f"{self.ARCHIVE.stem}_reset_{int(time.time())}.jsonl"))
+            self.archived = 0
+            self.versions = {self.rules_ver: int(time.time() * 1000)}
+            self.funnel = self.new_funnel()
             self.save()
 
     def log(self, kind, coin, text, t=None):
@@ -709,6 +747,7 @@ class PaperBot:
         if self.needs_futures and d is None:
             per["status"] = "watching (skipped a candle: no futures delta from Coinalyze)"
             self.log("miss", coin, f"skipped the {fmt_clock(close_ms)} candle - Coinalyze never sent its futures delta")
+            self.count(coin, "missed")
             return True
         if ctx is None or i is None:
             per["status"] = "watching (candle data not ready)"
@@ -717,10 +756,13 @@ class PaperBot:
         for sig in ctx.evaluate(i):
             entry = dict(time=now, coin=coin, setup=sig.setup, side=sig.side, entry=sig.entry, stop=sig.stop,
                          target=sig.target, rr=round(sig.rr, 2), reasons=sig.reasons, taken=False)
+            self.count(coin, "found")
             if price and self.book.can_open(sig, coin):
                 pos = self.book.enter(sig, price, now, coin)
                 entry["taken"] = pos is not None
                 if pos:
+                    pos["rules_ver"] = self.rules_ver     # which version of the settings took this trade
+                    self.count(coin, "taken")
                     print(f"{time.strftime('%I:%M:%S %p')}  {self.name.upper()}: opened {coin} {sig.setup} {sig.side} at "
                           f"${C.fp(pos['entry'], coin)}  stop ${C.fp(sig.stop, coin)}  target ${C.fp(sig.target, coin)}  "
                           f"({pos['qty']:.4f} {coin}, risk ${pos['risk_usd']:,.0f})")
@@ -734,10 +776,13 @@ class PaperBot:
                 entry["skip"] = self.why_not(sig, coin)
             if entry.get("skip"):
                 self.log("skip", coin, f"{sig.setup.lower()} {sig.side} signal not taken - {entry['skip']}")
+                self.count(coin, "skip", journal.skip_kind(entry["skip"]))
             self.signals.append(entry)
         for sig in getattr(ctx, "blocked", []):            # setups a gate turned down (if the rules report any)
             self.signals.append(dict(time=now, coin=coin, setup=sig.setup, side=sig.side, entry=sig.entry, stop=sig.stop,
                                      target=sig.target, rr=round(sig.rr, 2), reasons=sig.reasons, taken=False, blocked=True))
+            self.count(coin, "found")
+            self.count(coin, "skip", "blocked")
         if hasattr(ctx, "drawings"):                      # lines/levels this bot draws on the chart
             try:
                 per["drawings"] = dict(candle=last_closed, items=ctx.drawings(i))
@@ -852,12 +897,27 @@ STRAT_NAMES = {"b2": "VWAP mean reversion",
                **{k: desc for k, _, _, desc, _ in clones.CLONES}}
 
 
-def journal_data():
-    out = []
+SETTING_KEYS = ("risk_pct", "min_rr", "max_open", "max_leverage", "max_hold_h", "cooldown_min", "fee_pct", "slippage_pct")
+CLONE_KEYS = {k for k, *_ in clones.CLONES}
+
+
+def bot_settings(k, cfg):
+    """Settings shown on the dashboard's Rules tab: a copy's own tuning numbers first, then the shared account rules."""
+    own = [(n, v) for n, v in cfg.items() if n not in proj.CONFIG] if k in CLONE_KEYS else []
+    return [dict(name=n, value=v, own=True) for n, v in own] + \
+           [dict(name=n, value=cfg[n], own=False) for n in SETTING_KEYS if n in cfg]
+
+
+def journal_data(coin=None):
+    raw = []
     for k, b in BOTS.items():
-        with b.lock:
-            out.append(journal.bot_summary(k, b.name, STRAT_NAMES.get(k, ""), b.book, b.cfg, b.events))
-    return dict(bots=out, now=int(time.time() * 1000))
+        with b.lock:                                      # copy under the lock; the maths happens outside it
+            raw.append(dict(key=k, name=b.name, strat=STRAT_NAMES.get(k, ""), start=b.book.start, equity=b.book.equity,
+                            closed=list(b.book.closed), open=[dict(x) for x in b.book.open], cfg=b.cfg,
+                            events=list(b.events), funnel=json.loads(json.dumps(b.funnel)), rules_ver=b.rules_ver,
+                            versions=dict(b.versions), enabled=b.enabled, settings=bot_settings(k, b.cfg),
+                            control="b3" if k in CLONE_KEYS else None))
+    return journal.dashboard(raw, coin, now=int(time.time() * 1000))
 
 
 def trade_detail(bot_key, tid):
@@ -1125,7 +1185,8 @@ class Handler(BaseHTTPRequestHandler):
             elif url.path == "/journal":
                 self.send(journal.JOURNAL_PAGE, "text/html; charset=utf-8")
             elif url.path == "/api/journal":
-                self.send(safe_json(journal_data()))
+                cn = q.get("coin", [""])[0]
+                self.send(safe_json(journal_data(cn if cn in C.COINS else None)))
             elif url.path == "/api/trade":
                 out = trade_detail(q.get("bot", [""])[0], q.get("id", [""])[0])
                 if out is None:
