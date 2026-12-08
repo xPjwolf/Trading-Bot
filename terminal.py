@@ -36,13 +36,14 @@ try:
     import strategy_vwap as strat_vwap  # VWAP Reversion's rules
     import project as proj              # Project's rules (reaction reversals + trend continuation)
     import rsi_timing as rtime          # Project's learned RSI-timing requirement + range mode
+    import project_clones as clones     # four test copies of Project, each with one extra rule
     import journal                      # the Trade Journal page (/journal)
     import coins as C                   # the coin list + per-coin settings (bucket size, decimals, wall sizes)
     import data_check as dchk           # interval check of the data the bots use (no extra requests)
     import backup_data as bk            # daily backup of data/ to backups/ and OneDrive
 except ImportError as e:
     raise SystemExit(f"Missing file: {e.name}.py - keep terminal.py in the same folder as "
-                     "fetch_candles.py, record_orderbook.py, open_interest.py, strategy.py, strategy_vwap.py, project.py, rsi_timing.py, "
+                     "fetch_candles.py, record_orderbook.py, open_interest.py, strategy.py, strategy_vwap.py, project.py, project_clones.py, rsi_timing.py, "
                      "journal.py, coins.py, data_check.py and backup_data.py.")
 
 import ccxt
@@ -496,13 +497,14 @@ class PaperBot:
     """One paper account that trades every coin. Each coin keeps its own memory (watches, learned RSI timing,
     checklist, last candle judged); the account (equity, open trades, limits) is shared."""
     M5 = 300_000
+    TIMING_SHARED = {}                                    # coin -> (key, RsiTiming) shared by bots with the same settings
 
     def __init__(self, key, name, rules, cfg, setups, filename, needs_futures, timing_cfg=None):
         self.key, self.name, self.rules, self.cfg, self.setups = key, name, rules, cfg, setups
         self.timing_cfg = timing_cfg
         mem = getattr(rules, "USES_MEMORY", False)
         self.per = {c: dict(armed={} if mem else [], timing=None, timing_key=None, gate=None, checklist=None,
-                            last_eval=0, status="starting") for c in C.ORDER}
+                            last_eval=0, status="starting", drawings=None) for c in C.ORDER}
         self.FILE = HERE / "data" / "paper" / filename
         self.needs_futures = needs_futures
         self.lock = threading.Lock()
@@ -576,7 +578,10 @@ class PaperBot:
         key = tuple((tf, int(f["timestamp"].iloc[-1]) if len(f) else 0) for tf, f in sorted(closed.items()))
         per = self.per[coin]
         if key != per["timing_key"]:
-            per["timing"] = rtime.RsiTiming(closed, self.timing_cfg)
+            share = (coin, key, json.dumps(self.timing_cfg, sort_keys=True))
+            if PaperBot.TIMING_SHARED.get(coin, (None,))[0] != share:  # Project and its copies learn the same thing:
+                PaperBot.TIMING_SHARED[coin] = (share, rtime.RsiTiming(closed, self.timing_cfg))   # build it once
+            per["timing"] = PaperBot.TIMING_SHARED[coin][1]
             per["timing_key"] = key
         return per["timing"]
 
@@ -599,7 +604,7 @@ class PaperBot:
         tm = self.timing(coin, now) if self.timing_cfg is not None else None
         ctx = self.rules.Context(c5, closed["15m"].tail(2000), closed["1h"].tail(1500), closed["4h"].tail(500),
                                  delta=delta, funding=[tuple(x) for x in oi.funding_series("5m", coin)], timing=tm,
-                                 armed=self.per[coin]["armed"])
+                                 armed=self.per[coin]["armed"], cfg=self.cfg)
         idx = np.where(ctx.t5 == t_eval)[0]
         return ctx, (int(idx[0]) if len(idx) else None)
 
@@ -619,7 +624,15 @@ class PaperBot:
                 why = {"target": "hit target", "stop": "hit stop", "time": "time limit"}.get(x["why"], x["why"])
                 self.log("close", cx, f"closed {x['setup'].lower()} {x['side']} at ${C.fp(x['exit'], cx)} - {why} "
                          f"{x['r']:+.2f}R (${x['pnl']:+,.2f})", x["exit_time"])
-            if len(self.book.closed) != before:
+            moved = False
+            if hasattr(self.rules, "manage_price"):       # e.g. Breakeven: watches live prices for its trigger
+                for p in list(self.book.open):
+                    px = prices.get(strat.coin_of(p))
+                    note = self.rules.manage_price(p, px, now, self.cfg) if px else None
+                    if note:
+                        moved = True
+                        self.log("manage", strat.coin_of(p), f"{p['setup'].lower()} {p['side']}: {note}")
+            if len(self.book.closed) != before or moved:
                 self.save()
             if not self.enabled:
                 self.status = self.paused_text()
@@ -679,6 +692,7 @@ class PaperBot:
         if ctx is None or i is None:
             per["status"] = "watching (candle data not ready)"
             return True
+        self.manage_open(coin, ctx, i, now, price)
         for sig in ctx.evaluate(i):
             entry = dict(time=now, coin=coin, setup=sig.setup, side=sig.side, entry=sig.entry, stop=sig.stop,
                          target=sig.target, rr=round(sig.rr, 2), reasons=sig.reasons, taken=False)
@@ -703,6 +717,11 @@ class PaperBot:
         for sig in getattr(ctx, "blocked", []):            # setups a gate turned down (if the rules report any)
             self.signals.append(dict(time=now, coin=coin, setup=sig.setup, side=sig.side, entry=sig.entry, stop=sig.stop,
                                      target=sig.target, rr=round(sig.rr, 2), reasons=sig.reasons, taken=False, blocked=True))
+        if hasattr(ctx, "drawings"):                      # lines/levels this bot draws on the chart
+            try:
+                per["drawings"] = dict(candle=last_closed, items=ctx.drawings(i))
+            except Exception as e:
+                per["drawings"] = dict(candle=last_closed, items=[], error=f"{type(e).__name__}: {e}")
         if self.timing_cfg is not None:
             per["gate"] = self.timing(coin, now).summary(now, price)
             if hasattr(self.rules, "waiting_summary"):
@@ -710,6 +729,27 @@ class PaperBot:
         mine = [p for p in self.book.open if strat.coin_of(p) == coin]
         per["status"] = f"in {len(mine)} trade{'s' if len(mine) > 1 else ''}" if mine else "watching"
         return True
+
+    def manage_open(self, coin, ctx, i, now, price):
+        """Bots that manage trades (Smart Exits, Breakeven) re-judge this coin's open trades on each 5m close."""
+        if not hasattr(self.rules, "manage_candle"):
+            return
+        for p in [p for p in self.book.open if strat.coin_of(p) == coin]:
+            try:
+                res = self.rules.manage_candle(ctx, i, p, self.cfg)
+            except Exception:
+                traceback.print_exc()
+                continue
+            if isinstance(res, tuple) and res[0] == "exit":
+                px = price or float(ctx.c[i])
+                x = self.book.exit(p, px, now, "managed exit")
+                x["exit_note"] = res[1]
+                print(f"{time.strftime('%I:%M:%S %p')}  {self.name.upper()}: closed {coin} {x['setup']} {x['side']} early "
+                      f"at ${C.fp(x['exit'], coin)} {x['r']:+.2f}R - {res[1]}")
+                self.log("close", coin, f"closed {x['setup'].lower()} {x['side']} early at ${C.fp(x['exit'], coin)} - "
+                         f"{res[1]} {x['r']:+.2f}R (${x['pnl']:+,.2f})", x["exit_time"])
+            elif res:
+                self.log("manage", coin, f"{p['setup'].lower()} {p['side']}: {res}")
 
     def why_not(self, sig, coin):
         """Which account rule stopped a valid signal."""
@@ -764,13 +804,14 @@ class PaperBot:
                         pnl_today=sum(x["pnl"] for x in self.book.closed if x["exit_time"] >= today),
                         risk_pct=self.cfg["risk_pct"], fee_pct=self.cfg["fee_pct"], max_open=self.cfg["max_open"],
                         exposure=self.book.exposure(), max_leverage=self.cfg["max_leverage"],
-                        coins={c: dict(status=p["status"], gate=p["gate"], checklist=p["checklist"])
+                        coins={c: dict(status=p["status"], gate=p["gate"], checklist=p["checklist"], drawings=p["drawings"])
                                for c, p in self.per.items()})
 
 
 BOTS = {}
 STRAT_NAMES = {"b2": "VWAP mean reversion",
-               "b3": "Reaction reversals at 15m+ highs/lows/imbalances + trend continuation · learned RSI timing + delta"}
+               "b3": "Reaction reversals at 15m+ highs/lows/imbalances + trend continuation · learned RSI timing + delta",
+               **{k: desc for k, _, _, desc, _ in clones.CLONES}}
 
 
 def journal_data():
@@ -806,6 +847,10 @@ def make_bots():
         # Project = your own strategy (project.py): reaction reversals + trend continuation, learned RSI timing + delta
         "b3": PaperBot("b3", "Project", proj, proj.CONFIG, proj.SETUPS, "project_account.json", needs_futures=True,
                        timing_cfg={}),
+        # the experiment: copies of Project (b3 = the control group), each with one extra rule (project_clones.py).
+        # Each has its own $10,000 paper account so the results compare fairly.
+        **{k: PaperBot(k, r.NAME, r, r.CONFIG, r.SETUPS, fname, needs_futures=True, timing_cfg={})
+           for k, r, fname, _, _ in clones.CLONES},
     }
 
 
@@ -1360,7 +1405,7 @@ PAGE = r"""<!DOCTYPE html>
   #botact { padding:0 6px 4px; max-height:150px; overflow-y:auto; }
   .act { display:grid; grid-template-columns:52px 34px 1fr; gap:6px; padding:2px 2px; font-size:10.5px; line-height:1.4; }
   .act .tm { color:var(--dim); font-family:var(--mono); } .act .cn { font-weight:700; }
-  .act.open .tx { color:#67e8f9; } .act.close .tx { color:var(--text); } .act.skip .tx, .act.miss .tx { color:#fbbf24; }
+  .act.open .tx { color:#67e8f9; } .act.close .tx { color:var(--text); } .act.skip .tx, .act.miss .tx { color:#fbbf24; } .act.manage .tx { color:#c4b5fd; }
   #status.live .dot { background:var(--up); animation:pulse 2s infinite; }
   @keyframes pulse { 0% { box-shadow:0 0 0 0 rgba(38,208,165,.55); } 70% { box-shadow:0 0 0 7px rgba(38,208,165,0); } 100% { box-shadow:0 0 0 0 rgba(38,208,165,0); } }
   @media (max-width: 1450px) { #top { gap:11px; } #top .lbl, #brand .name { display:none; } #price { font-size:18px; } }
@@ -1396,7 +1441,7 @@ PAGE = r"""<!DOCTYPE html>
 
   /* ---------- paper bot ---------- */
   #botsec { border-bottom:1px solid var(--line); }
-  #bottabs button { font-size:10px; padding:3px 7px; } #bottabs em { font-style:normal; opacity:.75; margin-left:3px; }
+  #bottabs { display:flex; flex-wrap:wrap; row-gap:3px; } #bottabs button { font-size:10px; padding:3px 7px; } #bottabs em { font-style:normal; opacity:.75; margin-left:3px; }
   #botstatus { font-size:10.5px; color:var(--dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   #botstatus.on::before { content:'●'; color:var(--up); margin-right:5px; } #botstatus.off::before { content:'●'; color:var(--faint); margin-right:5px; }
   .tbtn { background:rgba(255,255,255,.03); color:var(--text); border:1px solid var(--line-2); border-radius:6px; padding:1px 8px; font:500 10.5px var(--sans); cursor:pointer; }
@@ -1531,8 +1576,8 @@ PAGE = r"""<!DOCTYPE html>
   <div id="side" class="panel">
     <div id="botsec">
       <div class="hdr"><span class="ttl violet">Paper bots</span>
-        <span class="seg" id="bottabs"><button data-b="b3" title="Your strategy: reaction reversals + trend continuation">Project <em id="bt_b3"></em></button><button data-b="b2" title="VWAP mean reversion">VWAP Reversion <em id="bt_b2"></em></button></span>
-        <button class="x" data-close="bot" title="close">×</button></div>
+        <button class="x" data-close="bot" title="close" style="margin-left:auto">×</button></div>
+      <div style="padding:6px 10px 0"><span class="seg" id="bottabs"><button data-b="b3" title="Your strategy: reaction reversals + trend continuation (the control group)">Project <em id="bt_b3"></em></button><button data-b="b4" title="Project + Smart Exits: same entries, moves stop/target with 15m RSI, 1h/4h closes, delta and liquidity levels">Smart Exits <em id="bt_b4"></em></button><button data-b="b5" title="Project + Breakeven: same entries, stop to breakeven once in profit">Breakeven <em id="bt_b5"></em></button><button data-b="b6" title="Project + Trendlines: needs a 1h/4h trendline bounce or breakout">Trendlines <em id="bt_b6"></em></button><button data-b="b7" title="Project + Floors/Ceilings: only after a reaction at a 4h/daily floor or ceiling">Floors/Ceilings <em id="bt_b7"></em></button><button data-b="b2" title="VWAP mean reversion">VWAP Reversion <em id="bt_b2"></em></button></span></div>
       <div style="display:flex;align-items:center;gap:8px;padding:6px 10px 0"><span id="botstrat" style="font:600 10.5px var(--sans);color:var(--text);white-space:nowrap"></span><span id="botstatus" class="off">starting</span>
         <button class="tbtn" id="bottoggle" style="margin-left:auto">pause</button></div>
       <div id="botkpi"><div><i>equity</i><b id="bk_eq">--</b></div><div><i>today</i><b id="bk_day">--</b></div>
@@ -1964,7 +2009,7 @@ async function loadCandles(full) {
     bars = rows.map(toBar);
     spotV = new Map(); candles.setData(bars); vol.setData(rows.map(toVol));
     const pts = rsiPoints(); quietly(() => rsiLine.setData(pts)); syncRange(rsiChart); showRSIValue(pts); rsiLast = pts[pts.length - 1].time;
-    drawSessions(lastSessions); legendForLast(); drawBotOnChart(); drawVwap(true);
+    drawSessions(lastSessions); legendForLast(); drawBotOnChart(); drawBotShapes(); drawVwap(true);
   } else {
     rows.forEach(r => {
       const b = toBar(r);
@@ -2292,8 +2337,11 @@ async function loadHeat() {
 }
 
 // ---------- paper bots: tabbed panel, trade markers and position lines on the chart ----------
-const BOT_PANEL = { b3: 'trades3', b2: 'trades2' }, BOT_TAG = { b2: 'VWAP', b3: 'PRJ' };
-const BOT_STRAT = { b2: 'VWAP reversion', b3: 'Reversal + continuation' };
+const BOT_PANEL = { b3: 'trades3', b4: 'trades4', b5: 'trades5', b6: 'trades6', b7: 'trades7', b2: 'trades2' };
+const BOT_TAG = { b2: 'VWAP', b3: 'PRJ', b4: 'SMART', b5: 'BE', b6: 'TREND', b7: 'FLOOR' };
+const BOT_STRAT = { b2: 'VWAP reversion', b3: 'Reversal + continuation (control)', b4: 'Project + Smart Exits', b5: 'Project + Breakeven',
+                    b6: 'Project + Trendlines', b7: 'Project + Floors/Ceilings' };
+const BOT_DRAW = { b6: 'draw6', b7: 'draw7' };            // bots that draw lines/levels on the chart
 let botsData = null, botLines = [], botTab = localStorage.getItem('botTab');
 if (!BOT_PANEL[botTab]) botTab = 'b3';                    // Bot 1 was retired - fall back to Project
 const SHORT = { SWEEP: 'SWP', REVERSAL: 'REV', CONTINUATION: 'CONT' };
@@ -2316,7 +2364,39 @@ async function loadBot() {
     $('bt_' + k).textContent = `${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%`;
     $('bt_' + k).style.color = pct > 0 ? UP : pct < 0 ? DOWN : '';
   }
-  renderBot(); drawBotOnChart();
+  renderBot(); drawBotOnChart(); drawBotShapes();
+}
+// Trendlines / floors & ceilings drawn by the Trendlines and Floors/Ceilings bots, for the chart's coin
+let shapeSeries = [], shapeLines = [], shapeKey = '';
+function drawBotShapes() {
+  const items = [];
+  for (const [k, pid] of Object.entries(BOT_DRAW)) {
+    const d = botsData && botsData[k], cd = d && d.coins && d.coins[coin] && d.coins[coin].drawings;
+    if (cd && panelOn(pid)) for (const it of cd.items || []) items.push(Object.assign({ bot: k }, it));
+  }
+  const key = JSON.stringify(items) + tf + coin + bars.length + (bars.length ? bars[0].time : 0);
+  if (key === shapeKey) return;
+  shapeKey = key;
+  shapeSeries.forEach(sr => chart.removeSeries(sr)); shapeSeries = [];
+  shapeLines.forEach(l => candles.removePriceLine(l)); shapeLines = [];
+  if (!bars.length) return;
+  const first = bars[0].time, last = bars[bars.length - 1].time;
+  for (const it of items) {
+    if (it.type === 'level') {
+      shapeLines.push(candles.createPriceLine({ price: it.price, color: it.role === 'ceiling' ? 'rgba(251,146,60,.8)' : 'rgba(45,212,191,.8)',
+        lineWidth: 1, lineStyle: 3, axisLabelVisible: false, title: it.label }));
+      continue;
+    }
+    const slope = (it.p2 - it.p1) / (it.t2 - it.t1);
+    const val = sec => it.p1 + slope * ((sec - OFF) * 1000 - it.t1);
+    const i1 = barAt(it.t1 / 1000 + OFF), a = i1 < 0 ? first : bars[i1].time;
+    if (a >= last) continue;
+    const col = it.broken ? 'rgba(148,163,184,.55)' : it.kind === 'resistance' ? 'rgba(251,146,60,.9)' : 'rgba(45,212,191,.9)';
+    const sr = chart.addLineSeries({ color: col, lineWidth: it.tf === '4h' ? 2 : 1, lineStyle: it.broken ? 2 : 0, priceLineVisible: false,
+      lastValueVisible: false, crosshairMarkerVisible: false, title: it.label, autoscaleInfoProvider: () => null });
+    sr.setData([{ time: a, value: val(a) }, { time: last, value: val(last) }]);
+    shapeSeries.push(sr);
+  }
 }
 function coinView(d) {                // this bot's per-coin view (status, RSI timing, checklist) for the chart's coin
   return Object.assign({}, d, (d.coins && d.coins[coin]) || {}, { status: d.status, coinStatus: d.coins && d.coins[coin] ? d.coins[coin].status : '' });
@@ -2384,7 +2464,7 @@ function renderChecklist(d) {
 }
 function gateHtml(d) {
   const g = d.gate;
-  if (!g) return d.key === 'b3' ? '<span class="blk">RSI timing: learning from past swings - shows once the first 5m candle is judged</span>' : '';
+  if (!g) return d.key !== 'b2' ? '<span class="blk">RSI timing: learning from past swings - shows once the first 5m candle is judged</span>' : '';
   const f2 = v => v == null ? '--' : v.toFixed(2);
   const rows = Object.entries(g.tfs).filter(([tf, x]) => x.gating).map(([tf, x]) =>
     `${tf} RSI must turn <b>≥ ${f2(x.need)}</b> pts/candle <span class="blk">(typical ${f2(x.speed)} · ${x.n} reversals · ${x.session} · ~${x.typical_bars.toFixed(0)} candles)</span><br>` +
@@ -2481,7 +2561,7 @@ function switchCoin(c) {
   renderCoinMenu(); renderBot(); renderOpenTrades(); window.scrollTo({ top: 0 });
   refitPrices();
   loadCandles(true).then(() => { refitPrices(); showRecent(); }).then(loadFutures);
-  tick(loadSummary); tick(loadHeat); tick(loadLevels); drawBotOnChart();
+  tick(loadSummary); tick(loadHeat); tick(loadLevels); drawBotOnChart(); drawBotShapes();
 }
 
 // ---------- data health: how fresh every source is, per coin ----------
@@ -2641,13 +2721,20 @@ const PANELS = [
                                                          if (on) setTimeout(() => { Plotly.Plots.resize('heatplot'); tick(loadHeat); }, 50); } },
   { id: 'vwap',     label: 'VWAP + bands', apply: () => drawVwap(true) },
   { id: 'trades3',  label: 'Project trades', apply: () => drawBotOnChart() },
+  { id: 'trades4',  label: 'Smart Exits trades', apply: () => drawBotOnChart() },
+  { id: 'trades5',  label: 'Breakeven trades', apply: () => drawBotOnChart() },
+  { id: 'trades6',  label: 'Trendlines trades', apply: () => drawBotOnChart() },
+  { id: 'trades7',  label: 'Floors/Ceilings trades', apply: () => drawBotOnChart() },
+  { id: 'draw6',    label: 'Trendlines (1h/4h lines)', apply: () => { shapeKey = ''; drawBotShapes(); } },
+  { id: 'draw7',    label: 'Floors & ceilings (4h/daily)', apply: () => { shapeKey = ''; drawBotShapes(); } },
   { id: 'trades2',  label: 'VWAP Reversion trades', apply: () => drawBotOnChart() },
   { id: 'bot',      label: 'Paper bots',   apply: on => { $('botsec').classList.toggle('off', !on); sideLayout(); } },
   { id: 'walls',    label: 'Walls',       apply: on => { $('wallsec').classList.toggle('off', !on); sideLayout(); } },
   { id: 'book',     label: 'Order book',  apply: on => { $('booksec').classList.toggle('off', !on); sideLayout(); } },
 ];
 const panelState = (() => { try { return JSON.parse(localStorage.getItem('panels')) || {}; } catch (e) { return {}; } })();
-function panelOn(id) { return panelState[id] !== false; }       // everything starts on
+const PANEL_OFF = new Set(['trades4', 'trades5', 'trades6', 'trades7']);   // the Project copies' markers start hidden (they'd pile on Project's)
+function panelOn(id) { return id in panelState ? panelState[id] !== false : !PANEL_OFF.has(id); }
 function sideLayout() { document.body.classList.toggle('no-side', !panelOn('walls') && !panelOn('book') && !panelOn('bot')); }
 function setPanel(id, on) {
   panelState[id] = on;
@@ -2659,7 +2746,7 @@ function setPanel(id, on) {
   $('panelsbtn').textContent = `Panels ${n}/${PANELS.length} ▾`;
 }
 (() => {                                  // build the Panels menu: chart indicators, then layout panels
-  const groups = [['On the chart', ['volume', 'futvol', 'sessions', 'vwap', 'trades3', 'trades2']], ['Indicator panels', ['rsi', 'delta', 'oi', 'funding', 'liq']],
+  const groups = [['On the chart', ['volume', 'futvol', 'sessions', 'vwap', 'draw6', 'draw7', 'trades3', 'trades4', 'trades5', 'trades6', 'trades7', 'trades2']], ['Indicator panels', ['rsi', 'delta', 'oi', 'funding', 'liq']],
                   ['Layout', ['bot', 'heat', 'walls', 'book']]];
   $('panelsmenu').innerHTML = groups.map(([title, ids]) => `<div class="sec">${title}</div>` + ids.map(id => {
     const p = PANELS.find(x => x.id === id);

@@ -21,9 +21,11 @@ LABELS = {  # friendlier names for the reasons the bots attach to each trade
     "mode": "RSI-timing mode", "session": "Session", "range": "Range box", "range_factor": "Range-mode requirement",
     "15m_rsi": "15m RSI turn", "waited": "Waited for the entry", "setup_price": "Price when the setup appeared", "gate": "Gate note",
     "kind": "Trade type", "origin": "Reacted at", "correction": "Correction",
+    "trendline": "Trendline", "trendline_cap": "Target vs trendline", "htf_level": "Higher-timeframe level",
 }
 EXITS = {"target": "Hit the profit target", "stop": "Hit the stop loss", "time": "Closed on the time limit",
-         "end of data": "Closed at the end of the data"}
+         "end of data": "Closed at the end of the data", "managed exit": "Closed early by its trade management",
+         "moved stop": "Hit its moved stop"}
 
 
 def _wilder_atr(df):
@@ -55,7 +57,9 @@ def analyze(t, c1, c5, c15, cfg, now, live_price=None):
     """Everything the detail view needs for one trade (closed, or still open)."""
     long = t["side"] == "long"
     sgn = 1 if long else -1
-    entry, stop, target = float(t["entry"]), float(t["stop"]), float(t["target"])
+    # bots that move stops/targets keep the planned ones in orig_stop/orig_target - R is judged against the plan
+    entry, stop, target = float(t["entry"]), float(t.get("orig_stop", t["stop"])), float(t.get("orig_target", t["target"]))
+    moved = bool(t.get("mgmt"))
     risk = abs(entry - stop) or 1e-9
     is_open = "exit_time" not in t
     t_in = int(t["entry_time"])
@@ -109,6 +113,11 @@ def analyze(t, c1, c5, c15, cfg, now, live_price=None):
                atr=atr, stop_atr=stop_atr, planned_rr=planned, best_move=best_mv, worst_move=worst_mv)
     right, wrong = out["right"], out["wrong"]
     why = t.get("why")
+    if why == "stop" and moved and abs(float(t["stop"]) - stop) > 1e-9:
+        why = "moved stop"                                # a stop the bot had moved (breakeven / trailed) - not the plan
+        right.append(f"Its trade management had moved the stop to ${fp(float(t['stop']))} (planned ${fp(stop)}), "
+                     f"so it closed at {r:+.2f}R instead of the full planned loss." if r is not None and r > -0.9 else
+                     f"The stop had been tightened to ${fp(float(t['stop']))} (planned ${fp(stop)}).")
     mins = lambda a, b: f"{max(0, round((b - a) / M1))} min"
     pct = lambda x: f"{x * 100:.0f}%"
 
@@ -193,6 +202,9 @@ def analyze(t, c1, c5, c15, cfg, now, live_price=None):
         out["current_r"] = cur
     elif why == "target":
         out["verdict"] = f"Winner: target hit after {mins(t_in, t_out)} for {r:+.2f}R."
+    elif why == "moved stop":
+        out["verdict"] = (f"{'Winner' if r > 0 else 'Loser' if r < 0 else 'Flat'}: hit its moved stop after {mins(t_in, t_out)} "
+                          f"for {r:+.2f}R" + (f" - it had been up +{mfe:.1f}R first." if mfe >= 1 else "."))
     elif why == "stop":
         out["verdict"] = (f"Loser: stopped after {mins(t_in, t_out)} for {r:+.2f}R" +
                           (f" - it had been up +{mfe:.1f}R first." if mfe >= 1 else "."))
@@ -208,6 +220,8 @@ def analyze(t, c1, c5, c15, cfg, now, live_price=None):
         tl.append(dict(t=t_mfe, what=f"Best point: ${fp(best_p)} (worth {mfe:+.2f}R after costs)"))
     if worst_mv > 0.05 * stop_d:
         tl.append(dict(t=t_mae, what=f"Worst point: ${fp(worst_p)} (worth {mae:+.2f}R after costs)"))
+    for m in t.get("mgmt") or []:
+        tl.append(dict(t=int(m["t"]), what=f"Adjusted: {m['what']}"))
     if not is_open:
         tl.append(dict(t=t_out, what=f"{EXITS.get(why, why)} at ${fp(float(t['exit']))} ({r:+.2f}R, ${float(t['pnl']):+,.2f})"))
     tl.sort(key=lambda x: x["t"])
@@ -218,6 +232,11 @@ def analyze(t, c1, c5, c15, cfg, now, live_price=None):
                           pnl=None if is_open else float(t["pnl"]), r=r)
     out["entry_reasons"] = [dict(label=LABELS.get(k, k), value=v) for k, v in (t.get("reasons") or {}).items()]
     out["exit_reason"] = "Still open" if is_open else EXITS.get(why, why)
+    if why == "moved stop":
+        out["exit_reason"] = f"Hit its moved stop ${fp(float(t['stop']))} (planned ${fp(stop)})"
+    if not is_open and t.get("exit_note"):
+        out["exit_reason"] += f" - {t['exit_note']}"
+    out["adjustments"] = len(t.get("mgmt") or [])
     return out
 
 

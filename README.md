@@ -4,7 +4,8 @@ A live trading terminal for **BTC, ETH, SOL and ZEC**, running locally in your b
 
 - Charts with RSI, futures delta, open interest, funding and liquidations.
 - Order books combined from Coinbase, Kraken, Bitstamp and Gemini, with a liquidity heatmap.
-- Two **paper-trading** bots, **VWAP Reversion** and **Project**. They share one fake-money account across all coins.
+- **Paper-trading** bots: **VWAP Reversion**, **Project**, and four test copies of Project (Smart Exits, Breakeven,
+  Trendlines, Floors/Ceilings), each with one extra rule. Every bot has its own $10,000 fake-money account that trades all coins.
 - A trade journal, and a backtester.
 
 > Paper trading only. No real orders are placed, and no exchange login is needed.
@@ -21,6 +22,7 @@ A live trading terminal for **BTC, ETH, SOL and ZEC**, running locally in your b
 | `strategy.py` | Shared bot engine: the paper account, fees, slippage, stops and targets |
 | `project.py` | The **Project** strategy: reversals and continuations at 15m+ levels and imbalances |
 | `rsi_timing.py` | Project's learned RSI-turn timing and range detection |
+| `project_clones.py` | The four Project copies for the experiment (Project itself is the control group). All their settings are at the top |
 | `strategy_vwap.py` | The **VWAP Reversion** strategy |
 | `journal.py` | The trade journal page: every trade's reasoning, entry/exit and what went right or wrong |
 | `backtest.py` | Tests the strategies on saved history and writes `backtest_report.html` |

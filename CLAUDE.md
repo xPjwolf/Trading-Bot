@@ -32,6 +32,7 @@
 | `strategy.py` | Shared engine: a Book (one account across all coins, 10× exposure cap, `max_open=4` in total), fees, slippage, after-cost reward:risk, and `Book.reject` reasons. |
 | `project.py` + `rsi_timing.py` | **Project** (the owner's strategy): a reaction at a 15m+ level or imbalance, then a 5m close in the reversal direction, with the learned RSI turn and futures delta agreeing. Plus continuation after a ≥1× 1h-ATR correction. Targets are 1h+ levels at most 2R. Range mode uses a learned 50–90% factor. |
 | `strategy_vwap.py` | **VWAP Reversion** bot. |
+| `project_clones.py` | **The experiment:** four copies of Project (Project = control group, never changed for this), each with its own account file and one extra rule: **Smart Exits** (b4: re-scores RSI/1h-4h closes/delta each 5m close and moves stop/target or exits), **Breakeven** (b5: stop to breakeven at +0.75R), **Trendlines** (b6: needs a 1h/4h trendline bounce or breakout, caps targets at unbroken lines), **Floors/Ceilings** (b7: reaction must be at a 4h/daily level). Tuning blocks at the top. Managed stops only tighten; R is vs the risk at entry (`orig_stop`, `mgmt` log on the trade). |
 | `journal.py` | Trade journal page (`/journal`) with per-trade reasoning and excursions in after-cost R. |
 | `data_check.py` | Runs every 30 min inside the terminal and on demand. Reads memory and disk only, sends **no requests**, and writes `data/data_check.json`. |
 | `backup_data.py` | Daily backup worker inside the terminal (first check 10 min after start) plus `python backup_data.py`. Zips `data/` without key files, copies to OneDrive (found via the `OneDrive` env var or `~/OneDrive*`), keeps 10 local / 7 cloud, writes `data/backup_status.json`. The fake world sets `BACKUP_CLOUD_DIR` to a sandbox folder. |
@@ -45,7 +46,7 @@ Key behaviours to preserve:
 - An empty chart loads in full as soon as candles exist.
 
 ## Tests
-- `tests/run_all.py` runs the unit tests (about 178 checks). They use **generated practice candles** from `tests/_setup.py`, so they need no data or keys. This is what CI runs.
+- `tests/run_all.py` runs the unit tests (about 240 checks). They use **generated practice candles** from `tests/_setup.py`, so they need no data or keys. This is what CI runs.
 - `tests/ui/` holds browser tests against a fake world (fake exchanges plus fake Coinalyze). Run them by hand, as their README explains.
 - When fixing a bug: reproduce it first (a fake-world flag or a planted fault), and prove the old code fails and the new code passes.
 

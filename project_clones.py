@@ -1,0 +1,577 @@
+"""
+project_clones.py - four test copies of Project, for the "which extra rule helps?" experiment.
+
+Project itself (project.py) is the CONTROL GROUP and is not changed. Each copy below enters with Project's exact
+rules and adds ONE extra rule. Each copy has its own $10,000 paper account and its own journal page, so the five
+results can be compared side by side.
+
+  Project + Smart Exits      same entries. While in a trade, after every 5m close, it re-scores the move from
+                             15m RSI, 1h/4h candle closes and futures delta, and moves the stop and target:
+                             strong move -> push the target to the next liquidity level and trail the stop;
+                             weak move   -> pull the target in to the nearest level, tighten the stop;
+                             invalid     -> close the trade early.
+  Project + Breakeven        same entries. Once the trade is BE_TRIGGER_R in profit (after costs), the stop moves
+                             to breakeven (the price where a stop-out costs ~$0 after fees and slippage).
+  Project + Trendlines       Project's entry rules PLUS: a 1h or 4h trendline must back the trade - either a bounce
+                             off it (respect) or a fresh 1h/4h close through it (breakout). An unbroken line in the
+                             way caps the target in front of it.
+  Project + Floors/Ceilings  Project's entry rules PLUS: the reaction must happen at a higher-timeframe floor or
+                             ceiling (4h / daily swing levels, grouped when they line up). Then it scales down and
+                             enters on the 5m exactly like Project.
+
+Every adjustable number is in the TUNING blocks below (one per bot), with a plain note on each.
+Stops managed by these bots only ever TIGHTEN (never widen), so a loss is never bigger than the planned 1R and R
+stays comparable with Project. R is always measured against the risk at entry.
+"""
+
+import types
+
+import numpy as np
+import pandas as pd
+
+import project as P
+import strategy as base
+from coins import fp
+from rsi_timing import wilder_atr
+
+H, D, M5, M15 = base.H, base.D, 300_000, 900_000
+_chk = base._chk
+
+# =====================================================================================================================
+# TUNING - change numbers here. (Defaults picked where your rules left room; see the notes.)
+# =====================================================================================================================
+SMART_EXITS = dict(
+    se_rsi_slope=2.0,          # 15m RSI moving >= 2 points over the last 2 candles in our favour = strengthening
+    se_delta_bars=3,           # look at the last 3 five-minute deltas...
+    se_delta_strong=0.5,       # ...strong if they add up to >= 0.5x their usual size in our favour (weak if against)
+    se_delta_invalid=1.5,      # ...and heavy selling into a long (or buying into a short) of 1.5x usual = invalid
+    se_strong_score=2,         # total score >= +2 -> strong move
+    se_weak_score=-2,          # total score <= -2 -> weak move
+    se_invalid_score=-3,       # total score <= -3 (or heavy opposing delta while 1h/4h closes go against us) -> exit
+    se_max_target_r=4.0,       # a strong move can push the target out to at most 4R (of the risk at entry)
+    se_trail_after_r=1.0,      # only trail the stop on strong moves once the trade is >= 1R in profit
+    se_be_after_r=0.5,         # on a weak move, once >= 0.5R in profit, the stop goes to at least breakeven
+    se_near_target_r=0.25,     # within 0.25R of the target and the move still supportive (score >= 1)...
+    se_hold_score=1,           # ...push the target to the next level and lock in half the open profit
+)
+BREAKEVEN = dict(
+    be_trigger_r=0.75,         # you said 0.5R-1.0R: starts in the middle. Measured after costs, like the journal.
+    be_cover_costs=True,       # True = stop goes where a stop-out nets ~$0 after fees + slippage; False = the entry price
+)
+TRENDLINES = dict(
+    tl_tfs=("1h", "4h"),       # timeframes it draws lines on
+    tl_lookback_h={"1h": 7 * 24, "4h": 30 * 24},   # swing points used to draw lines: last 7 days (1h), 30 days (4h)
+    tl_touch_atr=0.25,         # a line is broken by a close more than 0.25 x that timeframe's ATR beyond it
+    tl_near_atr1h=0.5,         # "bounced off the line" = the reaction's extreme came within 0.5 x 1h ATR of it
+    tl_break_fresh_bars=6,     # a breakout counts for 6 candles of its timeframe (6h on 1h, 24h on 4h)
+    tl_flat_atr=0.05,          # a line moving < 0.05 x ATR per candle counts as flat (for naming triangles)
+)
+FLOORS = dict(
+    fc_tfs=("4h", "1d"),       # timeframes whose swing highs/lows become floors/ceilings
+    fc_lookback_d={"4h": 30, "1d": 90},
+    fc_group_atr1h=1.0,        # swing points within 1 x 1h ATR of each other are one level (more touches = stronger)
+    fc_min_touches=1,          # 1 = any 4h/daily swing counts; raise to 2 to only use levels price respected twice
+    fc_near_atr1h=0.5,         # the reaction must be within 0.5 x 1h ATR of the level
+    fc_show=8,                 # how many of the nearest levels to draw on the chart
+)
+
+
+def _hold(side):
+    return 1 if side == "long" else -1
+
+
+# =====================================================================================================================
+# shared trade-management helpers
+# =====================================================================================================================
+def profit_r(pos, price, cfg):
+    """Open profit in R after costs (entry fee paid + exit fee and slippage), same as the bot panel and journal."""
+    exit_cost = price * pos["qty"] * (cfg["fee_pct"] + cfg["slippage_pct"]) / 100
+    u = (price - pos["entry"]) * pos["qty"] * _hold(pos["side"]) - pos["fees"] - exit_cost
+    return u / pos["risk_usd"] if pos["risk_usd"] else 0.0
+
+
+def price_at_r(pos, r, cfg):
+    """The price at which open profit (after costs) is r R."""
+    q, f = pos["qty"], (cfg["fee_pct"] + cfg["slippage_pct"]) / 100
+    want = r * pos["risk_usd"] + pos["fees"]
+    if pos["side"] == "long":                     # (p - e) q - p q f = want
+        return (want + pos["entry"] * q) / (q * (1 - f))
+    return (pos["entry"] * q - want) / (q * (1 + f))
+
+
+def breakeven_price(pos, cfg, cover_costs=True):
+    """Where a stop-out nets ~$0: entry, plus enough to pay both fees and the exit slippage."""
+    e = pos["entry"]
+    if not cover_costs:
+        return e
+    f, s = cfg["fee_pct"] / 100, cfg["slippage_pct"] / 100
+    return e * (1 + f) / ((1 - s) * (1 - f)) if pos["side"] == "long" else e * (1 - f) / ((1 + s) * (1 + f))
+
+
+def tighter(pos, stop):
+    """True if `stop` is closer to price than the current stop (stops only ever tighten)."""
+    return stop > pos["stop"] if pos["side"] == "long" else stop < pos["stop"]
+
+
+def move(pos, t, stop=None, target=None, why=""):
+    """Change a trade's stop and/or target and remember why (the journal shows these). Returns a log line or None."""
+    pos.setdefault("orig_stop", pos["stop"])
+    pos.setdefault("orig_target", pos["target"])
+    coin = pos.get("coin")
+    parts = []
+    if stop is not None and abs(stop - pos["stop"]) > 1e-9:
+        parts.append(f"stop {fp(pos['stop'], coin)} -> {fp(stop, coin)}")
+        pos["stop"] = float(stop)
+    if target is not None and abs(target - pos["target"]) > 1e-9:
+        parts.append(f"target {fp(pos['target'], coin)} -> {fp(target, coin)}")
+        pos["target"] = float(target)
+    if not parts:
+        return None
+    text = f"{', '.join(parts)} ({why})"
+    pos.setdefault("mgmt", []).append(dict(t=int(t), what=text))
+    del pos["mgmt"][:-40]
+    return text
+
+
+def _candle_ok(ctx, i, pos):
+    """Only manage on candles that closed after the trade was opened (no look-back into the entry candle)."""
+    return int(ctx.t5[i]) + M5 > int(pos["entry_time"])
+
+
+# =====================================================================================================================
+# 1) Project + Breakeven
+# =====================================================================================================================
+def be_manage_price(pos, price, t, cfg):
+    """Live: checked every 2s against the coin's price."""
+    if pos.get("be_done") or profit_r(pos, price, cfg) < cfg["be_trigger_r"]:
+        return None
+    pos["be_done"] = True
+    be = breakeven_price(pos, cfg, cfg["be_cover_costs"])
+    if not tighter(pos, be):
+        return None
+    return move(pos, t, stop=be, why=f"{cfg['be_trigger_r']:g}R in profit - stop to breakeven")
+
+
+def be_manage_candle(ctx, i, pos, cfg):
+    """Backtests / missed ticks: the 5m candle's best price reached the trigger."""
+    if not _candle_ok(ctx, i, pos):
+        return None
+    best = float(ctx.h[i]) if pos["side"] == "long" else float(ctx.l[i])
+    return be_manage_price(pos, best, int(ctx.t5[i]) + M5, cfg)
+
+
+# =====================================================================================================================
+# 2) Project + Smart Exits
+# =====================================================================================================================
+def _liquidity(ctx, i, side, price):
+    """Resting liquidity ahead of the trade: 1h+ swing / session highs (longs) or lows (shorts) and the near edge of
+    opposing imbalance zones, recomputed every candle - so levels that appear during the trade count too."""
+    highs, lows = ctx.levels_at(i)
+    t0 = int(ctx.t5[i])
+    a = np.searchsorted(ctx._zone_t, t0 - ctx.cfg["imb_max_age_h"] * H)
+    b = np.searchsorted(ctx._zone_t, t0, side="right")
+    if side == "long":
+        lv = [(p, lb) for p, lb in highs if not lb.startswith("15m") and p > price]
+        lv += [(zb, lb) for _, s, zb, zt, lb in ctx.zones[a:b] if s == "short" and zb > price]
+    else:
+        lv = [(p, lb) for p, lb in lows if not lb.startswith("15m") and p < price]
+        lv += [(zt, lb) for _, s, zb, zt, lb in ctx.zones[a:b] if s == "long" and zt < price]
+    return sorted(lv, key=lambda x: abs(x[0] - price))
+
+
+def score_move(ctx, i, side, cfg):
+    """How the move is doing right now: (+/- score, invalid?, plain-language parts)."""
+    sg, t0 = _hold(side), int(ctx.t5[i])
+    t_close = t0 + M5
+    parts, score = [], 0
+    # 15m RSI: strengthening or weakening in our direction (closed 15m candles only)
+    c15 = ctx.c15[ctx.c15["timestamp"] + M15 <= t_close]["close"].to_numpy(dtype=float)
+    r15 = base.rsi(c15) if len(c15) > 20 else np.array([])
+    if len(r15) >= 3 and not np.isnan(r15[-3]):
+        slope = (r15[-1] - r15[-3]) * sg
+        s = 1 if slope >= cfg["se_rsi_slope"] else -1 if slope <= -cfg["se_rsi_slope"] else 0
+        score += s
+        parts.append(f"15m RSI {r15[-1]:.0f} {'strengthening' if s > 0 else 'weakening' if s < 0 else 'flat'}")
+    # 1h / 4h closes: closing beyond the previous candle's high/low with us (+1) or against us (-1)
+    htf = 0
+    for name, df, ms in (("1h", ctx.c1h, H), ("4h", ctx.c4h, 4 * H)):
+        x = df[df["timestamp"] + ms <= t_close]
+        if len(x) >= 2:
+            last, prev = x.iloc[-1], x.iloc[-2]
+            up, dn = last["close"] > prev["high"], last["close"] < prev["low"]
+            v = (1 if up else -1 if dn else 0) * sg
+            htf += v
+            parts.append(f"{name} close {'with us' if v > 0 else 'against us' if v < 0 else 'inside'}")
+    score += htf
+    # futures delta over the last few 5m candles, vs its usual size
+    ts = ctx.t5[max(0, i - 47):i + 1]
+    ds = [ctx.delta.get(int(t)) for t in ts]
+    ds = [d for d in ds if d is not None]
+    invalid = False
+    n = cfg["se_delta_bars"]
+    if len(ds) >= n + 5:
+        usual = float(np.mean(np.abs(ds))) or 1e-9
+        rel = sum(ds[-n:]) / (n * usual) * sg
+        s = 1 if rel >= cfg["se_delta_strong"] else -1 if rel <= -cfg["se_delta_strong"] else 0
+        score += s
+        invalid = rel <= -cfg["se_delta_invalid"] and htf < 0
+        parts.append(f"delta {'supports' if s > 0 else 'opposes' if s < 0 else 'neutral'} ({rel:+.1f}x usual)")
+    return score, invalid or score <= cfg["se_invalid_score"], parts
+
+
+def se_manage_candle(ctx, i, pos, cfg):
+    """Re-judge an open trade on a 5m close. Returns None, a log line, or ('exit', why)."""
+    if not _candle_ok(ctx, i, pos):
+        return None
+    side, sg = pos["side"], _hold(pos["side"])
+    c, t = float(ctx.c[i]), int(ctx.t5[i]) + M5
+    score, invalid, parts = score_move(ctx, i, side, cfg)
+    pr = profit_r(pos, c, cfg)
+    why = f"score {score:+d}: " + ", ".join(parts)
+    pos["mgmt_score"] = dict(t=t, score=score, why=why)
+    if invalid:
+        return ("exit", f"move invalidated - {why}")
+    cost = base.round_trip_cost(c, cfg)
+    levels = _liquidity(ctx, i, side, c)
+    sbuf, tbuf = ctx.sbuf(c), ctx.tbuf(c)
+    risk0 = abs(pos["entry"] - pos.get("orig_stop", pos["stop"]))
+    cost0 = base.round_trip_cost(pos["entry"], cfg)            # 1R = the risk at entry, costs included
+    cap = pos["entry"] + sg * cfg["se_max_target_r"] * (risk0 + cost0)
+    beyond = lambda p, q: (p - q) * sg > 0                     # p is further in our direction than q
+    new_stop, new_tgt, notes = None, None, []
+    near_tgt = abs(pos["target"] - c) <= cfg["se_near_target_r"] * (risk0 + cost0)
+    if score >= cfg["se_strong_score"] or (near_tgt and score >= cfg["se_hold_score"]):
+        nxt = [p for p, _ in levels if beyond(p, pos["target"] + sg * tbuf)]
+        if nxt:
+            p = min(nxt, key=lambda x: abs(x - c)) - sg * tbuf
+            p = min(p, cap) if side == "long" else max(p, cap)
+            if beyond(p, pos["target"]):
+                new_tgt = p
+                notes.append("strong move - target pushed to the next liquidity level")
+        if near_tgt:
+            lock = pos["entry"] + 0.5 * (c - pos["entry"])
+            if beyond(c, lock) and tighter(pos, lock):
+                new_stop = lock
+                notes.append("near the target and still strong - locked in half the open profit")
+        elif pr >= cfg["se_trail_after_r"]:
+            sw = ctx.sw15_lo if side == "long" else ctx.sw15_hi
+            known = [p for ct, p, _ in sw if ct <= t]
+            if known:
+                trail = known[-1] - sg * sbuf
+                if beyond(c, trail) and tighter(pos, trail):
+                    new_stop = trail
+                    notes.append("strong move - trailed the stop behind the last 15m swing")
+    elif score <= cfg["se_weak_score"]:
+        ahead = [p for p, _ in levels if beyond(p, c + sg * (cost + tbuf)) and beyond(pos["target"], p)]
+        if ahead:
+            p = min(ahead, key=lambda x: abs(x - c)) - sg * tbuf
+            new_tgt = p
+            notes.append("weak move - target pulled in to the nearest liquidity level")
+        if pr >= cfg["se_be_after_r"]:
+            be = breakeven_price(pos, cfg)
+            if tighter(pos, be) and beyond(c, be):
+                new_stop = be
+                notes.append("weak move while in profit - stop to breakeven")
+        else:
+            sw = ctx.sw15_lo if side == "long" else ctx.sw15_hi
+            known = [p for ct, p, _ in sw if ct <= t]
+            if known:
+                tight = known[-1] - sg * sbuf
+                if beyond(c, tight) and tighter(pos, tight):
+                    new_stop = tight
+                    notes.append("weak move - stop tightened to the last 15m swing")
+    if new_stop is None and new_tgt is None:
+        return None
+    return move(pos, t, stop=new_stop, target=new_tgt, why="; ".join(notes) + f" [{why}]")
+
+
+# =====================================================================================================================
+# 3) Project + Trendlines
+# =====================================================================================================================
+class TrendlineContext(P.Context):
+    """Project + a 1h/4h trendline requirement."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.atr4h = wilder_atr(*(self.c4h[x].to_numpy(dtype=float) for x in ("high", "low", "close"))) if len(self.c4h) else np.array([])
+        self._tl_cache = {}
+
+    def _tf(self, tf):
+        return {"1h": (self.c1h, self.sw1h_hi, self.sw1h_lo, self.atr1h, H),
+                "4h": (self.c4h, self.sw4h_hi, self.sw4h_lo, self.atr4h, 4 * H)}[tf]
+
+    def trendlines(self, t):
+        """Lines drawn from candles that had closed by time t: [{tf, kind (resistance/support), t1, p1, t2, p2,
+        slope (per ms), broken_t (or None), touches}] plus a pattern name per timeframe."""
+        out, patterns = [], {}
+        for tf in self.cfg["tl_tfs"]:
+            df, sh, sl, atr, ms = self._tf(tf)
+            n = int(np.searchsorted(df["timestamp"].to_numpy() + ms, t, side="right"))
+            key = (tf, n)
+            if key not in self._tl_cache:                  # lines only change when a new candle of that timeframe closes
+                t_key = int(df["timestamp"].iloc[n - 1]) + ms if n else t
+                self._tl_cache[key] = self._lines_tf(tf, df.iloc[:n], sh, sl, atr[:n] if len(atr) else atr, ms, t_key)
+                if len(self._tl_cache) > 64:
+                    self._tl_cache = {key: self._tl_cache[key]}
+            lines = [dict(x, t2=int(t), p2=x["p1"] + x["slope"] * (t - x["t1"])) for x in self._tl_cache[key]]
+            out += lines
+            patterns[tf] = self._pattern(tf, lines, atr[n - 1] if n else 0)
+        return out, patterns
+
+    def _lines_tf(self, tf, df, sh, sl, atr, ms, t):
+        if len(df) < 10:
+            return []
+        cfg = self.cfg
+        a = float(atr[-1]) if len(atr) else 0.0
+        tol = cfg["tl_touch_atr"] * a
+        ts = df["timestamp"].to_numpy(dtype=np.int64)
+        cl = df["close"].to_numpy(dtype=float)
+        since = t - cfg["tl_lookback_h"][tf] * H
+        res = []
+        for kind, pts in (("resistance", sh), ("support", sl)):
+            known = [(ct, p, cand_t) for ct, p, cand_t in pts if ct <= t and cand_t >= since][-4:]
+            best = None
+            for jb in range(len(known) - 1, 0, -1):            # newest point first, pair it with an earlier one
+                for ja in range(jb - 1, -1, -1):
+                    (_, pa, ta), (_, pb, tb) = known[ja], known[jb]
+                    if tb <= ta:
+                        continue
+                    s = (pb - pa) / (tb - ta)
+                    k0, k1 = np.searchsorted(ts, ta), np.searchsorted(ts, tb)
+                    line = pa + s * (ts[k0:k1] - ta)
+                    bad = (cl[k0:k1] > line + tol).any() if kind == "resistance" else (cl[k0:k1] < line - tol).any()
+                    if bad:
+                        continue
+                    touches = sum(1 for _, p, tc in known if tc >= ta and abs(p - (pa + s * (tc - ta))) <= tol)
+                    best = (ta, pa, tb, pb, s, touches)
+                    break
+                if best:
+                    break
+            if not best:
+                continue
+            ta, pa, tb, pb, s, touches = best
+            # first close beyond the line after its second point = the breakout / breakdown
+            k1 = int(np.searchsorted(ts, tb, side="right"))
+            after = pa + s * (ts[k1:] - ta)
+            brk = np.where(cl[k1:] > after + tol)[0] if kind == "resistance" else np.where(cl[k1:] < after - tol)[0]
+            broken_t = int(ts[k1 + brk[0]] + ms) if len(brk) else None
+            res.append(dict(tf=tf, kind=kind, t1=int(ta), p1=float(pa), t2=int(t), p2=float(pa + s * (t - ta)),
+                            slope=float(s), broken_t=broken_t, touches=int(touches)))
+        return res
+
+    def _pattern(self, tf, lines, atr):
+        r = next((x for x in lines if x["kind"] == "resistance" and not x["broken_t"]), None)
+        s = next((x for x in lines if x["kind"] == "support" and not x["broken_t"]), None)
+        if not r or not s or not atr:
+            return None
+        ms = {"1h": H, "4h": 4 * H}[tf]
+        flat = self.cfg["tl_flat_atr"] * atr
+        rs, ss = r["slope"] * ms, s["slope"] * ms
+        rf, sf = abs(rs) < flat, abs(ss) < flat
+        if rf and ss > 0:
+            return "ascending triangle"
+        if sf and rs < 0:
+            return "descending triangle"
+        if rs < 0 < ss:
+            return "symmetrical triangle"
+        if rs > 0 and ss > 0:
+            return "rising wedge" if ss > rs else "rising channel"
+        if rs < 0 and ss < 0:
+            return "falling wedge" if rs < ss else "falling channel"
+        return None
+
+    def trendline_view(self, i, side, ext):
+        """(supported?, detail, target cap or None) for a trade in `side` whose reaction extreme was `ext`."""
+        cfg = self.cfg
+        t = int(self.t5[i]) + M5
+        c = float(self.c[i])
+        lines, pats = self.trendlines(t)
+        near = cfg["tl_near_atr1h"] * self.atr1h_at(t)
+        val = lambda x, tt: x["p1"] + x["slope"] * (tt - x["t1"])
+        fresh = lambda x: x["broken_t"] and t - x["broken_t"] <= cfg["tl_break_fresh_bars"] * {"1h": H, "4h": 4 * H}[x["tf"]]
+        good, bad, cap = [], [], None
+        for x in lines:
+            v = val(x, t)
+            pat = pats.get(x["tf"])
+            nm = f"{x['tf']} {'rising' if x['slope'] > 0 else 'falling'} {x['kind']}" + (f" ({pat})" if pat else "")
+            with_us = (x["kind"] == "support") == (side == "long")         # support for longs, resistance for shorts
+            if not x["broken_t"]:
+                if with_us and abs(ext - val(x, t)) <= near and ((c > v) if side == "long" else (c < v)):
+                    good.append(f"bounced off {nm} at {fp(v)}")
+                elif not with_us and ((v > c) if side == "long" else (v < c)):
+                    p = v - self.tbuf(c) if side == "long" else v + self.tbuf(c)
+                    cap = p if cap is None else (min(cap, p) if side == "long" else max(cap, p))
+            elif fresh(x):
+                if not with_us and ((c > v) if side == "long" else (c < v)):
+                    good.append(f"broke {'above' if side == 'long' else 'below'} {nm} ({fp(v)}) at {base.time_utc(x['broken_t'])} UTC")
+                elif with_us:
+                    bad.append(f"{nm} just broke against the trade at {base.time_utc(x['broken_t'])} UTC")
+        if bad:
+            return False, "; ".join(bad), cap
+        if good:
+            return True, "; ".join(good), cap
+        if not lines:
+            return False, "no 1h/4h trendline drawn yet (needs swing points)", cap
+        return False, "no bounce off or fresh breakout through a 1h/4h trendline", cap
+
+    def _judge(self, i, w):
+        checks, ready, sig = super()._judge(i, w)
+        side, c = w["side"], float(self.c[i])
+        if w["kind"] == "REVERSAL":
+            ext = min(w["extreme"], float(self.l[i])) if side == "long" else max(w["extreme"], float(self.h[i]))
+        else:
+            ext = (min(w["corr"], float(self.l[i])) if w["active"] else float(self.l[i])) if side == "long" else \
+                  (max(w["corr"], float(self.h[i])) if w["active"] else float(self.h[i]))
+        ok, detail, cap = self.trendline_view(i, side, ext)
+        checks.insert(len(checks) - 1, _chk("1h/4h trendline backs the trade (bounce or breakout)", ok, detail))
+        if sig is not None and cap is not None and ((cap < sig.target) if side == "long" else (cap > sig.target)):
+            sig = base.Signal(sig.setup, sig.side, sig.time, sig.entry, sig.stop, float(cap),
+                              dict(sig.reasons, trendline_cap=f"target moved in front of a trendline at {fp(cap)}"))
+            rr = base.net_rr(sig.entry, sig.stop, sig.target, self.cfg)
+            okk = rr >= self.cfg["min_rr"] and ((sig.target > c) if side == "long" else (sig.target < c))
+            checks[-1] = _chk(checks[-1]["name"], okk, f"{rr:.2f} - stop {fp(sig.stop)}, target {fp(sig.target)} "
+                                                       f"(in front of a trendline)")
+        ready = all(x["ok"] is True for x in checks)
+        if ready and sig is not None:
+            sig.reasons["trendline"] = detail
+        return checks, ready, (sig if ready else None)
+
+    def drawings(self, i):
+        t = int(self.t5[i]) + M5
+        lines, pats = self.trendlines(t)
+        return [dict(type="line", tf=x["tf"], kind=x["kind"], t1=x["t1"], p1=x["p1"], t2=x["t2"], p2=x["p2"],
+                     broken=bool(x["broken_t"]), label=f"{x['tf']} {x['kind']}" + (f" · {pats[x['tf']]}" if pats.get(x["tf"]) else "")
+                     + (" · broken" if x["broken_t"] else "")) for x in lines]
+
+
+# =====================================================================================================================
+# 4) Project + Floors/Ceilings
+# =====================================================================================================================
+class FloorsContext(P.Context):
+    """Project, but a reaction only counts at a higher-timeframe floor or ceiling."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        c4 = self.c4h
+        if len(c4):
+            g = c4.groupby(c4["timestamp"] // D * D)
+            self.c1d = pd.DataFrame(dict(timestamp=g["timestamp"].first() // D * D, open=g["open"].first(),
+                                         high=g["high"].max(), low=g["low"].min(), close=g["close"].last())).reset_index(drop=True)
+            self.c1d = self.c1d[self.c1d["timestamp"] + D <= int(c4["timestamp"].iloc[-1]) + 4 * H].reset_index(drop=True)
+        else:
+            self.c1d = c4
+        k = self.cfg["swing_lookback"]
+        self.sw1d_hi, self.sw1d_lo = base.swings(self.c1d, k) if len(self.c1d) > 2 * k + 1 else ([], [])
+        self._fc_cache = {}
+
+    def floors_ceilings(self, t):
+        """Higher-timeframe levels known at time t: [{price, touches, tfs}] (role decided by where price is)."""
+        cfg = self.cfg
+        n4 = int(np.searchsorted(self.c4h["timestamp"].to_numpy() + 4 * H, t, side="right"))
+        key = n4
+        if key in self._fc_cache:
+            return self._fc_cache[key]
+        if n4:                                            # levels only change when a 4h candle closes: judge as of then
+            t = int(self.c4h["timestamp"].iloc[n4 - 1]) + 4 * H
+        pts = []
+        for tf, (hi, lo) in (("4h", (self.sw4h_hi, self.sw4h_lo)), ("1d", (self.sw1d_hi, self.sw1d_lo))):
+            if tf not in cfg["fc_tfs"]:
+                continue
+            since = t - cfg["fc_lookback_d"][tf] * D
+            seen = {p for p, _ in pts}                    # a daily swing is usually also a 4h swing: count it once
+            pts += [(p, tf) for ct, p, ctime in hi + lo if ct <= t and ctime >= since and p not in seen]
+        tol = cfg["fc_group_atr1h"] * self.atr1h_at(t)
+        pts.sort()
+        groups = []
+        for p, tf in pts:
+            if groups and p - groups[-1]["hi"] <= tol:
+                g = groups[-1]
+                g["pts"].append(p)
+                g["hi"] = p
+                g["tfs"].add(tf)
+            else:
+                groups.append(dict(pts=[p], hi=p, tfs={tf}))
+        out = [dict(price=float(np.mean(g["pts"])), touches=len(g["pts"]), tfs="+".join(sorted(g["tfs"])))
+               for g in groups if len(g["pts"]) >= cfg["fc_min_touches"]]
+        self._fc_cache = {key: out}
+        return out
+
+    def levels_at(self, j):
+        """Project's levels plus the floors (below the previous close) and ceilings (above it)."""
+        highs, lows = super().levels_at(j)
+        prev = float(self.c[j - 1]) if j > 0 else float(self.c[j])
+        lb = slice(max(0, j - self.cfg["sweep_fresh_bars"]), j)
+        mx, mn = (self.c[lb].max(), self.c[lb].min()) if lb.stop > lb.start else (-np.inf, np.inf)
+        for lv in self.floors_ceilings(int(self.t5[j])):
+            if (lv["price"] > prev and mx >= lv["price"]) or (lv["price"] <= prev and mn <= lv["price"]):
+                continue                                  # closed beyond it in the last hour - broken for now
+            lab = f"{lv['tfs']} {'ceiling' if lv['price'] > prev else 'floor'} ({lv['touches']}x)"
+            (highs if lv["price"] > prev else lows).append((lv["price"], lab))
+        return highs, lows
+
+    def _arm(self, j):
+        before = {w["id"] for w in self.mem["watches"]}
+        super()._arm(j)
+        t = int(self.t5[j]) + M5
+        near = self.cfg["fc_near_atr1h"] * self.atr1h_at(t)
+        prev = float(self.c[j - 1]) if j > 0 else float(self.c[j])
+        lv = self.floors_ceilings(int(self.t5[j]))
+        drop = set()
+        for w in self.mem["watches"]:
+            if w["id"] in before or w["kind"] != "REVERSAL":
+                continue
+            side = w["side"]
+            cand = [x for x in lv if ((x["price"] > prev - near) if side == "short" else (x["price"] < prev + near))
+                    and min(abs(x["price"] - w["ref"]), abs(x["price"] - w["extreme"])) <= near]
+            if not cand:
+                drop.add(w["id"])
+                continue
+            x = max(cand, key=lambda z: (z["touches"], -abs(z["price"] - w["ref"])))
+            w["htf"] = f"{x['tfs']} {'ceiling' if side == 'short' else 'floor'} {fp(x['price'])} ({x['touches']} touch{'es' if x['touches'] > 1 else ''})"
+            for ch in self.mem["watches"]:
+                if ch.get("parent") == w["id"]:
+                    ch["htf"] = w["htf"] + " - continuing after the reaction there"
+        self.mem["watches"] = [w for w in self.mem["watches"] if w["id"] not in drop and w.get("parent") not in drop]
+
+    def _judge(self, i, w):
+        checks, ready, sig = super()._judge(i, w)
+        htf = w.get("htf")
+        checks.insert(1, _chk("Reaction at a higher-timeframe floor/ceiling (4h / daily)", bool(htf),
+                              htf or "not at a 4h/daily level"))
+        ready = all(x["ok"] is True for x in checks)
+        if ready and sig is not None:
+            sig.reasons["htf_level"] = htf
+        return checks, ready, (sig if ready else None)
+
+    def drawings(self, i):
+        c = float(self.c[i])
+        lv = sorted(self.floors_ceilings(int(self.t5[i]) + M5), key=lambda x: abs(x["price"] - c))[:self.cfg["fc_show"]]
+        return [dict(type="level", price=x["price"], role="ceiling" if x["price"] > c else "floor",
+                     label=f"{x['tfs']} {'ceiling' if x['price'] > c else 'floor'} ({x['touches']}x)") for x in lv]
+
+
+# =====================================================================================================================
+# the four rule sets, in the shape terminal.py expects (like a module: Context, SETUPS, ...)
+# =====================================================================================================================
+def _rules(name, Context, cfg, **hooks):
+    return types.SimpleNamespace(NAME=name, Context=Context, CONFIG=cfg, SETUPS=P.SETUPS, USES_MEMORY=True,
+                                 CHECKLIST_HAS_GATE=True, waiting_summary=P.waiting_summary, **hooks)
+
+
+SMART = _rules("Project + Smart Exits", P.Context, dict(P.CONFIG, **SMART_EXITS), manage_candle=se_manage_candle)
+BE = _rules("Project + Breakeven", P.Context, dict(P.CONFIG, **BREAKEVEN),
+            manage_candle=be_manage_candle, manage_price=be_manage_price)
+TREND = _rules("Project + Trendlines", TrendlineContext, dict(P.CONFIG, **TRENDLINES))
+FLOOR = _rules("Project + Floors/Ceilings", FloorsContext, dict(P.CONFIG, **FLOORS))
+
+# key, rules, saved account file, one-line description (journal), short tag on the chart
+CLONES = [
+    ("b4", SMART, "project_smart_exits_account.json",
+     "Project entries · moves stop/target with 15m RSI, 1h/4h closes, delta and liquidity levels", "SMART"),
+    ("b5", BE, "project_breakeven_account.json",
+     f"Project entries · stop to breakeven at +{BREAKEVEN['be_trigger_r']:g}R", "BE"),
+    ("b6", TREND, "project_trendlines_account.json",
+     "Project entries + a 1h/4h trendline bounce or breakout must back the trade", "TREND"),
+    ("b7", FLOOR, "project_floors_account.json",
+     "Project entries, but only after a reaction at a 4h/daily floor or ceiling", "FLOOR"),
+]

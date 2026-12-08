@@ -87,6 +87,17 @@ bk.equity = 10080.0
 sm = J.bot_summary("b1", "Bot 1", "x", bk, S.CONFIG)
 check("summary: setup table + curve + ids", sm["by_setup"]["SWEEP"]["trades"] == 1 and len(sm["curve"]) == 2 and sm["trades"][0]["id"])
 check("all-wins account has infinite profit factor (the case that used to break the page)", sm["stats"]["profit_factor"] == float("inf"))
+# 3. Project copies that move stops (Breakeven): judged against the PLANNED stop, with the adjustments listed
+p = pre + [90000 + 30 * k for k in range(1, 11)] + [90300 - 30 * k for k in range(1, 11)] + [90000.0] * 60
+tb = trade(entry_time=tin, exit_time=tin + 20 * M1, exit=90036.0, why="stop", pnl=-0.5, r=-0.003, stop=90036.0,
+           orig_stop=89700.0, orig_target=90600.0, mgmt=[dict(t=tin + 8 * M1, what="stop 89,700 -> 90,036 (0.75R in profit - stop to breakeven)")])
+tb["risk_usd"] = (300 + S.round_trip_cost(90000.0)) * 0.5
+a = run(tb, p)
+check("moved stop: verdict says it hit its moved stop (not a full loss)", "moved stop" in a["verdict"], a["verdict"])
+check("moved stop: exit reason shows the moved and planned stop", "moved stop" in a["exit_reason"] and "89,700" in a["exit_reason"], a["exit_reason"])
+check("moved stop: the adjustment is on the timeline", any(e["what"].startswith("Adjusted") for e in a["timeline"]))
+check("moved stop: numbers show the planned stop and R is measured against it", a["numbers"]["stop"] == 89700.0 and a["mfe_r"] > 0.5, (a["numbers"]["stop"], round(a["mfe_r"], 2)))
+check("moved stop: no 'loss stayed at the planned size' note", not any("planned size" in s for s in a["right"]), a["right"])
 sys.argv = ["x"]; import importlib
 src = open(_setup.ROOT / 'terminal.py').read()
 ns = {}; exec(src[src.index("def safe_json"):src.index("class PaperBot")], {"json": json, "np": np}, ns)
