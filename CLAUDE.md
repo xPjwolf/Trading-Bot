@@ -43,6 +43,8 @@ Key behaviours to preserve:
 - `evaluate()` and `diagnose()` run in one pass, so the checklist always matches the decision.
 - Unrealized P&L includes exit costs.
 - Switching coins re-fits the price axes.
+- Charts already seen stay in the page's memory (per coin + timeframe, 30 min) and only newer candles are fetched (`/api/candles?since=`); half-downloaded history is never remembered. Futures panels are requested at the same time as the candles.
+- The server speaks HTTP/1.1 keep-alive: every reply needs `Content-Length`, and Nagle is off (`disable_nagle_algorithm`), or each reply waits ~40ms.
 - An empty chart loads in full as soon as candles exist.
 - Keep the 2-second polls cheap (6 bots now): `oi.*_series` are memoized until new futures data arrives (`_stamp`), bots use `book_mid()` (no full book aggregation, 0.5s shared cache), `/api/bots?coin=&bot=` sends only the chart's coin and the open tab's checklist, and the page's timed refreshes use `poll()` so they never pile up. Per-trade details live in the journal, not the side panel.
 

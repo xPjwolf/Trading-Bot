@@ -1065,6 +1065,11 @@ def all_open_trades():
 
 
 class Handler(BaseHTTPRequestHandler):
+    # HTTP/1.1 = the browser keeps its connections open and reuses them, instead of opening a new one for each of
+    # the page's ~190 requests a minute. Every reply must then say how long it is (Content-Length).
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True      # send each small reply at once (otherwise a kept-open connection waits ~40ms)
+
     def log_message(self, *a):          # keep the console quiet
         pass
 
@@ -1072,6 +1077,7 @@ class Handler(BaseHTTPRequestHandler):
         data = body.encode("utf-8") if isinstance(body, str) else body
         self.send_response(200)
         self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(data)
@@ -1088,6 +1094,9 @@ class Handler(BaseHTTPRequestHandler):
                 with LOCK:
                     COIN[coin_arg(q)]["viewed"] = time.time()          # the coin on screen refreshes fastest
                     df = COIN[coin_arg(q)]["candles"].get(tf)
+                since = q.get("since", [None])[0]                  # the page already has candles up to this time
+                if df is not None and since is not None:
+                    df = df[df["timestamp"] >= int(float(since))]
                 rows = [] if df is None else df.tail(tail)[fc.COLUMNS].values.tolist()
                 self.send(json.dumps(rows))
             elif url.path == "/api/summary":
@@ -1139,7 +1148,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.send_error(404)
         except (BrokenPipeError, ConnectionResetError):
-            pass
+            self.close_connection = True
         except Exception as e:
             self.server_error(url.path, e)
 
@@ -1152,8 +1161,11 @@ class Handler(BaseHTTPRequestHandler):
             print(f"{time.strftime('%I:%M:%S %p')}  terminal page: problem in {path} ({type(e).__name__}: {e})")
         try:
             body = json.dumps({"error": f"{type(e).__name__}: {e}"}).encode()
+            self.close_connection = True                # half a reply may already be out: start the next one fresh
             self.send_response(500)
             self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
         except Exception:
@@ -1882,7 +1894,7 @@ async function loadOI(force = true) {
   if (!force && oiOk && Date.now() - oiLast < 30000) return;   // live: refresh every 30s; setting up: every 5s
   oiLast = Date.now();
   const myTf = tf, myCoin = coin;
-  const d = await getJSON('/api/oi?tf=' + tf + cq());
+  const d = await getEarly('/api/oi?tf=' + tf + cq());
   if (myTf !== tf || myCoin !== coin) return;                   // timeframe or coin changed while loading
   const st = d.status;
   oiRows = d.rows; oiOk = st.state === 'ok' && oiRows.length > 0;
@@ -1956,7 +1968,7 @@ function rebuildVol() { if (bars.length) vol.setData(bars.map(b => ({ time: b.ti
 async function loadFutVol() {
   if (!bars.length) return;
   const myTf = tf, myCoin = coin;
-  const rows = await getJSON('/api/futvol?tf=' + tf + cq());
+  const rows = await getEarly('/api/futvol?tf=' + tf + cq());
   if (myTf !== tf || myCoin !== coin) return;
   futV = new Map(rows.map(r => [r[0] / 1000 + OFF, [r[1], r[2]]]));
   rebuildVol();
@@ -1981,7 +1993,7 @@ function buildDelta() {              // buyers minus sellers = buy volume - (vol
 async function loadLiq() {
   if (!panelOn('liq') || !bars.length) return;
   const myTf = tf, myCoin = coin;
-  const rows = await getJSON('/api/liq?tf=' + tf + cq());
+  const rows = await getEarly('/api/liq?tf=' + tf + cq());
   if (myTf !== tf || myCoin !== coin) return;
   liqMap = new Map(rows.map(r => [r[0] / 1000 + OFF, [r[1], r[2]]]));
   liqShort.setData(bars.map(b => liqMap.has(b.time) ? { time: b.time, value: liqMap.get(b.time)[1] } : { time: b.time }));
@@ -1992,7 +2004,7 @@ async function loadLiq() {
 async function loadFunding() {
   if (!panelOn('funding') || !bars.length) return;
   const myTf = tf, myCoin = coin;
-  const rows = await getJSON('/api/funding?tf=' + tf + cq());
+  const rows = await getEarly('/api/funding?tf=' + tf + cq());
   if (myTf !== tf || myCoin !== coin) return;
   fundRows = rows;
   fundHist.setData(bars.map(b => {
@@ -2003,6 +2015,21 @@ async function loadFunding() {
   if (!hovering) setSubLabels();
 }
 const loadFutures = () => { tick(loadOI); tick(loadFutVol); tick(loadLiq); tick(loadFunding); };
+// Futures panels: ask for their data at the same moment as the candles (it used to wait for the candles to finish).
+// The loaders above then pick up the answer that's already on its way instead of asking again.
+const early = new Map();                 // url -> { p: the request, at: when it was sent }
+function askEarly(url) { const p = getJSON(url); p.catch(() => {}); early.set(url, { p, at: Date.now() }); }
+function getEarly(url) {
+  const h = early.get(url); early.delete(url);
+  return h && Date.now() - h.at < 5000 ? h.p : getJSON(url);
+}
+function prefetchFutures() {
+  const q = '?tf=' + tf + cq();
+  if (panelOn('oi')) askEarly('/api/oi' + q);
+  askEarly('/api/futvol' + q);
+  if (panelOn('liq')) askEarly('/api/liq' + q);
+  if (panelOn('funding')) askEarly('/api/funding' + q);
+}
 
 // Re-fit every price axis to the data on screen. Dragging or zooming a price axis turns automatic fitting off
 // (and it would stay off - e.g. still showing SOL's $140 range on the BTC chart), so coin and timeframe
@@ -2030,39 +2057,77 @@ function showCoinNote() {
   $('coinnote').classList.toggle('off', !msg);
   if (msg) $('coinnote').textContent = msg;
 }
+// ---------- charts you've already looked at stay in memory ----------
+// Switching back to a coin/timeframe you've seen shows it instantly from memory, then fetches only the candles
+// that arrived since (instead of downloading 3,000 again). Kept up to 30 minutes; after that it reloads in full.
+const chartCache = new Map();            // 'BTC|15m' -> { rows: raw candle rows, at: when last brought up to date }
+const CACHE_MS = 30 * 60 * 1000, KEEP = 3000;
+function mergeRows(old, add) {           // replace anything at/after the first new candle, keep the newest 3000
+  if (!add.length) return old;
+  const t0 = add[0][0];
+  return old.filter(r => r[0] < t0).concat(add).slice(-KEEP);
+}
+function forgetCoin(c) { for (const k of [...chartCache.keys()]) if (k.startsWith(c + '|')) chartCache.delete(k); }
+function drawAll(rows) {                 // put a whole history on the chart
+  bars = rows.map(toBar);
+  spotV = new Map(); candles.setData(bars); vol.setData(rows.map(toVol));
+  const pts = rsiPoints(); quietly(() => rsiLine.setData(pts)); syncRange(rsiChart); showRSIValue(pts); rsiLast = pts[pts.length - 1].time;
+  drawSessions(lastSessions); legendForLast(); drawBotOnChart(); drawBotShapes(); drawVwap(true);
+}
+function drawNewest(rows) {              // add/refresh only the newest candle(s)
+  rows.forEach(r => {
+    const b = toBar(r);
+    if (!bars.length || b.time < bars[bars.length - 1].time) return;
+    if (b.time === bars[bars.length - 1].time) bars[bars.length - 1] = b; else bars.push(b);
+    candles.update(b); vol.update(toVol(r));
+  });
+  const pts = rsiPoints();
+  const from = Math.max(0, pts.findIndex(p => p.time >= rsiLast));   // only the newest point(s) can change
+  pts.slice(from).forEach(p => rsiLine.update(p));
+  rsiLast = pts[pts.length - 1].time;
+  showRSIValue(pts);
+  if (!hovering) legendForLast();
+}
+async function catchUp(key, myTf, myCoin, myReq) {   // after showing a remembered chart: fetch what's new since
+  const c = chartCache.get(key);
+  if (!c) return;
+  const rows = await getJSON(`/api/candles?tf=${myTf}&since=${c.rows[c.rows.length - 1][0]}&tail=${KEEP}&coin=${myCoin}`);
+  if (myTf !== tf || myCoin !== coin || myReq !== candleReq) return;
+  if (rows.length >= KEEP) { chartCache.set(key, { rows, at: Date.now() }); drawAll(rows); return; }   // away too long
+  chartCache.set(key, { rows: mergeRows(c.rows, rows), at: Date.now() });
+  drawNewest(rows);
+}
 async function loadCandles(full) {
-  const myTf = tf, myCoin = coin, myReq = full ? ++candleReq : candleReq;
+  const myTf = tf, myCoin = coin, myReq = full ? ++candleReq : candleReq, key = myCoin + '|' + myTf;
   if (!full && !bars.length) {          // the chart is empty (opened while history was downloading): load it whole
     if (candleBusy) return;
     candleBusy = true;
     try { await loadCandles(true); if (bars.length) { refitPrices(); showRecent(); loadFutures(); } } finally { candleBusy = false; }
     return;
   }
-  const rows = await getJSON(`/api/candles?tf=${tf}&tail=${full ? 3000 : 3}${cq()}`);
+  if (full) {
+    const c = chartCache.get(key);
+    if (c && Date.now() - c.at < CACHE_MS && c.rows.length >= 2) {   // seen before: draw it now, top up after
+      chartMsg = ''; showCoinNote();
+      drawAll(c.rows);
+      tick(() => catchUp(key, myTf, myCoin, myReq));
+      return;
+    }
+  }
+  const rows = await getJSON(`/api/candles?tf=${tf}&tail=${full ? KEEP : 3}${cq()}`);
   if (myTf !== tf || myCoin !== coin || myReq !== candleReq) return;   // a newer timeframe/coin/load won
   if (full) { chartMsg = rows.length >= 2 ? '' : 'empty'; showCoinNote(); }
   if (!rows.length) {
-    if (full) { bars = []; candles.setData([]); vol.setData([]); rsiLine.setData([]); }
+    if (full) { bars = []; candles.setData([]); vol.setData([]); rsiLine.setData([]); chartCache.delete(key); }
     return;
   }
   if (full) {
-    bars = rows.map(toBar);
-    spotV = new Map(); candles.setData(bars); vol.setData(rows.map(toVol));
-    const pts = rsiPoints(); quietly(() => rsiLine.setData(pts)); syncRange(rsiChart); showRSIValue(pts); rsiLast = pts[pts.length - 1].time;
-    drawSessions(lastSessions); legendForLast(); drawBotOnChart(); drawBotShapes(); drawVwap(true);
+    if (rows.length >= 2 && !lastLoading) chartCache.set(key, { rows, at: Date.now() });
+    drawAll(rows);
   } else {
-    rows.forEach(r => {
-      const b = toBar(r);
-      if (!bars.length || b.time < bars[bars.length - 1].time) return;
-      if (b.time === bars[bars.length - 1].time) bars[bars.length - 1] = b; else bars.push(b);
-      candles.update(b); vol.update(toVol(r));
-    });
-    const pts = rsiPoints();
-    const from = Math.max(0, pts.findIndex(p => p.time >= rsiLast));   // only the newest point(s) can change
-    pts.slice(from).forEach(p => rsiLine.update(p));
-    rsiLast = pts[pts.length - 1].time;
-    showRSIValue(pts);
-    if (!hovering) legendForLast();
+    const c = chartCache.get(key);
+    if (c) { c.rows = mergeRows(c.rows, rows); c.at = Date.now(); }
+    drawNewest(rows);
   }
 }
 
@@ -2071,7 +2136,7 @@ document.querySelectorAll('#tfbar button[data-tf]').forEach(b => {
   b.onclick = () => {
     tf = b.dataset.tf; localStorage.setItem('tf', tf);
     document.querySelectorAll('#tfbar button[data-tf]').forEach(x => x.classList.toggle('on', x === b));
-    refitPrices();
+    refitPrices(); prefetchFutures();
     loadCandles(true).then(() => { refitPrices(); showRecent(); }).then(loadFutures);
   };
 });
@@ -2259,6 +2324,7 @@ async function loadSummary() {
   if (s.decimals !== undefined && s.decimals !== DEC) { DEC = s.decimals; applyPrecision(); }
   setTiers(s.tiers);
   lastLoading = s.loading || null; lastCounts = s.counts || {}; showCoinNote();
+  if (lastLoading) forgetCoin(myCoin);            // history still downloading: don't remember half-filled charts
   if (s.exchanges) {
     const changed = JSON.stringify(s.exchanges) !== JSON.stringify(exList);
     exList = s.exchanges;
@@ -2597,7 +2663,7 @@ function switchCoin(c) {
   $('oival').textContent = ''; $('oichg').textContent = ''; $('oimk').textContent = ''; $('legend').innerHTML = '';
   $('heatnote').textContent = 'loading...'; Plotly.purge('heatplot');
   renderCoinMenu(); renderBot(); renderOpenTrades(); window.scrollTo({ top: 0 }); tick(loadBot);
-  refitPrices();
+  refitPrices(); prefetchFutures();
   loadCandles(true).then(() => { refitPrices(); showRecent(); }).then(loadFutures);
   tick(loadSummary); tick(loadHeat); tick(loadLevels); drawBotOnChart(); drawBotShapes();
 }
@@ -2809,7 +2875,7 @@ renderCoinMenu(); renderLinesMenu();
 tick(loadCoins); setInterval(() => poll(loadCoins), 5000);
 tick(loadOpen); setInterval(() => poll(loadOpen), 2000);
 setInterval(() => poll(loadHealth), 3000);
-loadCandles(true).then(showRecent).then(loadFutures);
+prefetchFutures(); loadCandles(true).then(showRecent).then(loadFutures);
 setInterval(() => { poll(loadFutVol); poll(loadLiq); poll(loadFunding); }, 15000);
 tick(loadBot); setInterval(() => poll(loadBot), 2000);
 const loadOIlive = () => loadOI(false), loadCandlesLive = () => loadCandles(false);
