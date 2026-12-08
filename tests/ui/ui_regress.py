@@ -78,9 +78,9 @@ with sync_playwright() as p:
     pg.wait_for_timeout(600)
     check('panels: closing heatmap+side gives full-size chart', pg.evaluate("document.body.className")=='no-heat no-side')
     check('panels: main chart shows time axis when sub-panels closed', pg.evaluate("chart.timeScale().options().visible"))
-    check('panels: button count', pg.inner_text('#panelsbtn').startswith('Panels 8/21'), pg.inner_text('#panelsbtn'))
+    check('panels: button count', pg.inner_text('#panelsbtn').startswith('Panels 8/22'), pg.inner_text('#panelsbtn'))
     pg.locator('#panelsmenu [data-all="1"]').click(); pg.mouse.click(800,500); pg.wait_for_timeout(1500)
-    check('panels: show all restores layout', pg.evaluate("document.body.className")=='' and pg.inner_text('#panelsbtn').startswith('Panels 21/21'))
+    check('panels: show all restores layout', pg.evaluate("document.body.className")=='' and pg.inner_text('#panelsbtn').startswith('Panels 22/22'))
     pg.locator('#heat button.x').click(); pg.wait_for_timeout(400); check('× closes heatmap', 'no-heat' in pg.evaluate("document.body.className"))
     pg.click('#panelsbtn'); pg.locator('#panelsmenu input[data-p="heat"]').check(); pg.mouse.click(800,500); pg.wait_for_timeout(1200)
     # hover readout + times

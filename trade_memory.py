@@ -248,6 +248,16 @@ class SetupMemory:
         self.save_open()
         return True
 
+    def relabel(self, coin, setup, side, t, kind):
+        """Change how a followed setup is labelled (e.g. a waiting entry that filled becomes "taken")."""
+        k = (coin, setup, side, int(t))
+        for x in self.open:
+            if self.key(x) == k:
+                x["skip_kind"] = kind
+                self.save_open()
+                return True
+        return False
+
     def step(self, candles_1m, now, every_s=20):
         """Follow every open shadow trade. candles_1m: coin -> 1m DataFrame (or a function returning that).
         Cheap: runs at most every `every_s` seconds, and not at all while nothing is being followed."""

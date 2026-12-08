@@ -22,6 +22,9 @@ funnel = dict(since=T0, coins={"BTC": dict(found=9, taken=5, missed=0, skips={"b
 bots = [dict(key="b3", name="Project", start=10_000, equity=10_000, closed=[dict(t, brain=None)], open=[], cfg=P.CONFIG, brain=None),
         dict(key="b5", name="Project + Breakeven", start=10_000, equity=10_000, closed=[t], open=[], cfg=P.CONFIG, funnel=funnel,
              brain=dict(memory=140, need=60, ready=True, take=[], avoid=[])),
+        dict(key="b8", name="Project + Learned Filter", start=10_000, equity=10_000, closed=[], open=[], cfg=P.CONFIG,
+             brain=dict(memory=300, need=60, ready=True, take=[], avoid=[], model=dict(state="checked", n=300, n_train=210, n_test=90,
+                                                                                      edge=0.12, brier=0.2, brier_guess=0.23))),
         dict(key="b2", name="VWAP Reversion", start=10_000, equity=10_000, closed=[], open=[], cfg=P.CONFIG,
              brain=dict(memory=12, need=60, ready=False, take=[], avoid=[]))]
 data = T.safe_json(J.dashboard(bots, now=T0 + 10 * H))
@@ -33,7 +36,7 @@ with sync_playwright() as p:
     pg.route('http://dash.test/api/trade*', lambda r: r.fulfill(body=detail, content_type='application/json'))
     pg.goto('http://dash.test/journal'); pg.wait_for_timeout(1500)
     pg.click('#views button[data-v="bot"]'); pg.wait_for_timeout(400)
-    for k, word in (("b3", "No brain: Project is the control group"), ("b5", "Brain: on."), ("b2", "Brain: learning.")):
+    for k, word in (("b3", "No brain: Project is the control group"), ("b5", "Brain: on."), ("b2", "Brain: learning."), ("b8", "Model: checked.")):
         pg.click(f'#bsel button[data-k="{k}"]'); pg.wait_for_timeout(500)
         check(f"Bot detail {k}: '{word}'", word in pg.inner_text('#sections'), pg.inner_text('#sections')[:160])
     pg.click('#bsel button[data-k="b5"]'); pg.wait_for_timeout(400)

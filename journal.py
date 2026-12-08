@@ -280,7 +280,8 @@ SKIP_KINDS = [("max_open", "Account already had its maximum trades open"), ("sam
               ("cooldown", "Cooldown after a recent trade"), ("exposure", "Account exposure cap (10x equity)"),
               ("rr", "Reward:risk got too poor at the fill price"), ("moved", "Price moved past the stop or target before it could fill"),
               ("no_price", "No live price at the time"), ("blocked", "Turned down by a gate"),
-              ("brain", "Skipped by the bot's brain (memory says this kind of setup loses)"), ("other", "Other")]
+              ("brain", "Skipped by the bot's brain (memory says this kind of setup loses)"),
+              ("unfilled", "Waited for a better entry that never came (Learned Filter)"), ("other", "Other")]
 
 
 def coin_of(x):
@@ -800,7 +801,7 @@ tr.own td:first-child { color:var(--acc); }
 @media (max-width: 900px) { .big3 { grid-template-columns:1fr; } .cards { grid-template-columns:1fr; } .pnl { height:260px; } .views button { padding:6px 9px; } }
 </style></head><body>
 <h1>Paper bots · <b>dashboard</b></h1>
-<div class="lead">How every paper bot is doing, how Project's four copies compare with Project, and every trade with the full story (click any trade).
+<div class="lead">How every paper bot is doing, how Project's copies compare with Project, and every trade with the full story (click any trade).
 All results are after fees and slippage. Refreshes every 15 seconds.</div>
 <div class="views" id="views"></div>
 <div class="filters"><div class="tabs" id="ctabs"></div><div class="tabs" id="bsel"></div></div>
@@ -1026,13 +1027,20 @@ function botView(b) {
     + section('Open trades', esc(b.name), table(['coin', 'setup', 'side', 'entered', 'entry', 'stop', 'target', 'adjusted'], open, 'no open trades'))
     + section('Activity', `${esc(b.name)} · entries, exits, stop/target moves and skipped signals · newest first`, table(['when', 'coin', 'what'], ev, 'nothing yet'));
 }
+function modelLine(m) {
+  if (!m) return '';
+  if (m.state === 'checked') return ` <b>Model: checked.</b> Trained on the older ${m.n_train} setups, it predicted the newer ${m.n_test} it never saw
+    ${pct(m.edge * 100)} better than a plain guess, so it's trusted (refit on all ${m.n}).`;
+  if (m.state === 'learning') return ` Model: learning (${m.n} of ${m.need} setups).`;
+  return ` Model: ${esc(m.state)} on newer data it never saw, so it isn't used (the similar-setups rules still are).`;
+}
 function brainLine(b) {
   const r = b.brain;
   if (!r) return b.key === 'b3' ? '<div class="plain">No brain: Project is the control group and trades on its rules alone.</div>' : '';
   if (!r.ready) return `<div class="plain"><b>Brain: learning.</b> ${r.memory} of ${r.need} finished setups in memory. Until then it only watches and takes every setup its rules allow.</div>`;
   return `<div class="plain"><b>Brain: on.</b> ${r.memory} finished setups in memory. Skipped ${r.skipped} setup${r.skipped === 1 ? '' : 's'} memory says lose;
     banked ${r.exits} trade${r.exits === 1 ? '' : 's'} early (${sR(r.exit_r)} in total).${r.estimated ? ` Its target estimates averaged ${pct(r.avg_p_target * 100)};
-    ${pct(r.hit_rate * 100)} of those trades really reached the target.` : ''}</div>`;
+    ${pct(r.hit_rate * 100)} of those trades really reached the target.` : ''}${modelLine(r.model)}</div>`;
 }
 function drawBotEquity(b) {
   const el = $('eq_bot'); if (!el) return;
@@ -1158,6 +1166,8 @@ function brainBox(x) {
     <div class="big3" style="margin:8px 0 4px"><div><h4>Reaches target</h4><b class="up">${pct(e.p_target * 100)}</b><p>likely ${rng(e.target_range)}</p></div>
     <div><h4>Hits stop</h4><b class="down">${pct(e.p_stop * 100)}</b><p>likely ${rng(e.stop_range)}</p></div>
     <div><h4>Time limit</h4><b>${pct(e.p_time * 100)}</b><p>average ${sR(e.avg_r)} per trade</p></div></div>
+    ${e.p_model != null ? `<div style="margin:2px 0 6px">Its checked model: <b>${pct(e.p_model * 100)}</b> chance of the target, expected <b class="${cls(e.exp_r)}">${sR(e.exp_r)}</b>.</div>` : ''}
+    ${e.plan_note ? `<div style="margin:2px 0 6px">Where it entered and exited: ${esc(e.plan_note)}.</div>` : ''}
     <span class="dim">${out} These odds are for review only: they never change the trade's stop or target.</span>${g}</div>`;
 }
 function drawTrade(x, a) {

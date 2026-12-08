@@ -150,16 +150,16 @@ for k_ in range(lo, hi):
         got[k].append(([(s.setup, s.side, round(s.entry, 6), round(s.stop, 6), round(s.target, 6)) for s in sigs],
                        [(c["setup"], c["side"], c["ready"], [(x["name"], x["ok"], x["detail"]) for x in c["checks"]]) for c in cx.diagnose(k_)]))
 nsig = {k: sum(len(g[0]) for g in got[k]) for k in got}
-check("Shared indicators: all five bots, interleaved, 700 candles - identical to each building its own",
+check("Shared indicators: all the Project bots, interleaved, 700 candles - identical to each building its own",
       all(got[k] == want[k] for k in got), nsig)
 check("Shared indicators: the bots really trade in this run (so the comparison means something)", sum(nsig.values()) > 0, nsig)
 check("Shared indicators: no bot changed the shared candles/indicators",
       all(same(shared.__dict__[a], v) for a, v in snap.items()), [a for a, v in snap.items() if not same(shared.__dict__[a], v)])
-check("Shared indicators: each bot keeps its own watches", len({id(ctxs[k].mem) for k in ctxs}) == 5 and ctxs["b3"].mem is mems["b3"])
+check("Shared indicators: each bot keeps its own watches", len({id(ctxs[k].mem) for k in ctxs}) == len(ctxs) and ctxs["b3"].mem is mems["b3"])
 tt = time.time(); [fresh(r.Context, r.CONFIG) for _, r in rules]; t_own = time.time() - tt
 tt = time.time(); sh = P.Context(c5, c15, c1h, c4h, delta=delta, timing=GATE, armed={}, cfg=P.CONFIG)
 [r.Context.from_shared(sh, cfg=r.CONFIG, armed={}) for _, r in rules]; t_sh = time.time() - tt
-check("Shared indicators: setting up all five bots for a candle is at least 2x faster", t_sh * 2 < t_own,
+check("Shared indicators: setting up all the Project bots for a candle is at least 2x faster", t_sh * 2 < t_own,
       f"{t_own:.2f}s each-their-own vs {t_sh:.2f}s shared")
 
 # terminal uses it (and still hands each bot its own settings)

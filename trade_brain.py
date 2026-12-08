@@ -86,9 +86,13 @@ class Brain:
         self.stats = dict(skipped=0, exits=0, judged=0)
 
     # ---------- the memory, as numbers ----------
+    def finished(self):
+        return self.memory.finished()
+
     def refresh(self, now):
-        done = [x for x in self.memory.finished() if x.get("result") in ("target", "stop", "time")
+        done = [x for x in self.finished() if x.get("result") in ("target", "stop", "time")
                 and int(x.get("exit_time") or 0) <= now]
+        done.sort(key=lambda x: int(x["time"]))
         sig = (len(done), done[-1].get("exit_time") if done else 0)
         if sig == self._sig:
             return
@@ -113,6 +117,14 @@ class Brain:
                      setup=x["setup"], side=x["side"]) for x, fi in zip(done, f)]
         rows.sort(key=lambda z: z["t"])
         self.report = journal.pattern_report(rows)
+        self.t = np.array([int(x["time"]) for x in done], dtype=np.int64)
+        self.worst_r = np.array([float(x.get("worst", 0.0)) for x in done], dtype=float) / np.where(self.risk > 0, self.risk, 1.0)
+        self.rr0 = np.array([abs(x["target"] - x["entry"]) for x in done], dtype=float) / np.where(self.risk > 0, self.risk, 1.0)
+        self.cost_r = np.array([_cost(x["entry"], self.cfg) for x in done], dtype=float) / np.where(self.risk > 0, self.risk, 1.0)
+        self.on_refresh()
+
+    def on_refresh(self):
+        pass
 
     @staticmethod
     def _cat_of(x, f):
@@ -232,6 +244,217 @@ class Brain:
         n = len(self.rows)
         return dict(memory=n, need=MIN_MEMORY, ready=n >= MIN_MEMORY, skipped=self.stats["skipped"], exits=self.stats["exits"],
                     take=(self.report or {}).get("take", [])[:5], avoid=(self.report or {}).get("avoid", [])[:5])
+
+
+def _cost(price, cfg):
+    return price * (2 * cfg["fee_pct"] + 2 * cfg["slippage_pct"]) / 100
+
+
+# =====================================================================================================================
+# The Learned Filter (b8): a Project copy whose brain works harder - it learns from its own AND Project's taken and
+# untaken setups, checks its model on newer data it never trained on, and also decides WHERE to enter and exit.
+# =====================================================================================================================
+DEPTHS = (0.0, 0.1, 0.2, 0.3, 0.4)        # wait for a better entry: this many R closer to the stop
+STOP_FRACS = (1.0, 0.8, 0.6)              # stop at this share of the planned distance (only ever tighter)
+TARGET_FRACS = (1.0, 0.8, 0.6)            # target at this share of the planned distance (only ever closer)
+Z_GRID = 3.0                              # stricter than 99%: 45 placements are compared, so luck must be ruled out harder
+MODEL_MIN = 100                           # finished outcomes before the model is trained
+MODEL_EDGE = 0.97                         # on newer data it must predict at least 3% better than a plain guess
+CATS_MODEL = (("trend", ("with", "against", "unclear")), ("side", ("long", "short")), ("setup", ("REVERSAL", "CONTINUATION")),
+              ("coin", ("BTC", "ETH", "SOL", "ZEC")), ("mode", ("range", "trending")))
+
+
+def _design(feats_list, cats_list, mu, sd):
+    X = np.array([[_num(f.get(k)) for k in NUMERIC] for f in feats_list], dtype=float).reshape(len(feats_list), len(NUMERIC))
+    X = np.nan_to_num((X - mu) / sd, nan=0.0, posinf=0.0, neginf=0.0)
+    X = np.clip(X, -4, 4)
+    oh = [[1.0 if (c.get(k) == v) else 0.0 for k, vals in CATS_MODEL for v in vals] for c in cats_list]
+    return np.hstack([np.ones((len(feats_list), 1)), X, np.array(oh, dtype=float).reshape(len(feats_list), -1)])
+
+
+def fit_logistic(X, y, w, lam=1.0, iters=60):
+    """Weighted logistic regression with a gentle penalty on big weights (Newton steps). Returns the coefficients."""
+    b = np.zeros(X.shape[1])
+    pen = np.full(X.shape[1], lam)
+    pen[0] = 0.0                                        # don't shrink the intercept
+    for _ in range(iters):
+        p = 1 / (1 + np.exp(-np.clip(X @ b, -30, 30)))
+        g = X.T @ (w * (p - y)) + pen * b
+        Hm = (X * (w * p * (1 - p))[:, None]).T @ X + np.diag(pen + 1e-9)
+        step = np.linalg.solve(Hm, g)
+        b -= step
+        if np.abs(step).max() < 1e-6:
+            break
+    return b
+
+
+def _predict(X, b):
+    return 1 / (1 + np.exp(-np.clip(X @ b, -30, 30)))
+
+
+class LearnedFilter(Brain):
+    """The Learned Filter copy's brain. On top of Brain:
+      - memory = its own setups + Project's (same signals, so twice the evidence), each setup counted once
+      - a model of "does this reach the target?" trained on the older 70% and only trusted if it predicts the newer
+        30% clearly better than a plain guess; then refit on everything
+      - skips when the checked model expects a loss, or on Brain's rules
+      - placement: tries 45 combinations of entry (wait for a better price), stop (tighter) and target (closer) on the
+        100 most similar past setups and uses one only if it beats the plan beyond luck, in the older AND newer half."""
+
+    def __init__(self, memory, cfg, others=()):
+        super().__init__(memory, cfg)
+        self.others = list(others)
+        self.model = dict(state="learning", n=0)
+        self._fit_n = -1
+
+    def finished(self):
+        seen, out = set(), []
+        for m in [self.memory] + self.others:
+            for x in m.finished():
+                k = (x.get("coin", "BTC"), x["setup"], x["side"], int(x["time"]))
+                if k not in seen:
+                    seen.add(k)
+                    out.append(x)
+        return out
+
+    def on_refresh(self):
+        n = len(self.rows)
+        if n < MODEL_MIN:
+            self.model = dict(state="learning", n=n, need=MODEL_MIN)
+            return
+        if self._fit_n >= 0 and n - self._fit_n < 10:   # refit after every 10 new outcomes
+            return
+        self._fit_n = n
+        feats = [x.get("features") or {} for x in self.rows]
+        y = (self.res == "target").astype(float)
+        cut = int(n * 0.7)
+        Xa = _design(feats, self.cats, self.mu, self.sd)
+        try:
+            b_tr = fit_logistic(Xa[:cut], y[:cut], self.w[:cut])
+            p_te = _predict(Xa[cut:], b_tr)
+            base = float((self.w[:cut] * y[:cut]).sum() / self.w[:cut].sum())
+            wt = self.w[cut:]
+            brier = float((wt * (p_te - y[cut:]) ** 2).sum() / wt.sum())
+            brier0 = float((wt * (base - y[cut:]) ** 2).sum() / wt.sum())
+            ok = brier < brier0 * MODEL_EDGE and n - cut >= 30
+            self.model = dict(state="checked" if ok else "not better than guessing", n=n, n_train=cut, n_test=n - cut,
+                              brier=brier, brier_guess=brier0, edge=1 - brier / brier0 if brier0 > 0 else 0.0)
+            self.coef = fit_logistic(Xa, y, self.w) if ok else None
+        except np.linalg.LinAlgError:
+            self.model = dict(state="couldn't fit", n=n)
+            self.coef = None
+
+    def p_model(self, coin, setup, side, feats):
+        if self.model.get("state") != "checked" or getattr(self, "coef", None) is None:
+            return None
+        x = _design([feats], [self._cat_of(dict(coin=coin, setup=setup, side=side), feats)], self.mu, self.sd)
+        return float(_predict(x, self.coef)[0])
+
+    def placement(self, idx):
+        """Best (entry depth, stop share, target share) on the similar setups idx, or None if the plan is as good."""
+        if len(idx) < MIN_SIMILAR:
+            return None
+        # no luck weights here: this replays each setup's own best/worst points, so near-misses are the very evidence
+        w, res, best, worst = np.ones(len(idx)), self.res[idx], self.best_r[idx], self.worst_r[idx]
+        rr0, c, r0, t = self.rr0[idx], self.cost_r[idx], self.r[idx], self.t[idx]
+        m_exit = r0 * (1 + c) + c                          # the time-limit exit's move, in planned-risk units
+
+        def sim(d, sf, tf):
+            risk = sf - d + c
+            tgt = tf * rr0
+            filled = worst >= d if d > 0 else np.ones(len(idx), dtype=bool)
+            # The memory knows each setup's best and worst point before it ended, not their order, so anything that
+            # can't be told for sure goes the cautious way (a loss):
+            #   reached the target: the worst point came before it -> a tighter stop would have been hit if worst >= stop
+            #   hit the stop: the target counts only with the planned entry and stop (its best point came before the stop)
+            #   time limit: a stop if the worst point got there; the target only with the planned entry
+            early_tgt = (d == 0) & (best >= tgt)
+            hit_stop = np.where(res == "target", worst >= sf,
+                                np.where(res == "stop", ~((sf == 1.0) & early_tgt), worst >= sf))
+            hit_tgt = ~hit_stop & np.where(res == "target", True, early_tgt)
+            out = np.where(hit_stop, -1.0, np.where(hit_tgt, (tgt + d - c) / risk, (m_exit + d - c) / risk))
+            return np.where(filled, out, 0.0)
+        base = sim(0.0, 1.0, 1.0)
+        half = len(idx) // 2
+        order = np.argsort(t)
+        old, new = order[:half], order[half:]
+        best_c, best_gain = None, 0.0
+        for d in DEPTHS:
+            for sf in STOP_FRACS:
+                if d >= sf - 0.2:
+                    continue
+                for tf in TARGET_FRACS:
+                    if (d, sf, tf) == (0.0, 1.0, 1.0):
+                        continue
+                    diff = sim(d, sf, tf) - base
+                    W = w.sum()
+                    mean = float((w * diff).sum() / W)
+                    var = float((w * (diff - mean) ** 2).sum() / W) * len(diff) / max(1, len(diff) - 1)
+                    lo = mean - Z_GRID * math.sqrt(var / W)
+                    if lo <= 0 or mean <= best_gain:
+                        continue
+                    m_old = float((w[old] * diff[old]).sum() / w[old].sum())
+                    m_new = float((w[new] * diff[new]).sum() / w[new].sum())
+                    if m_old > 0 and m_new > 0:
+                        filled = float((w * ((worst >= d) if d > 0 else 1.0)).sum() / W)
+                        best_c, best_gain = dict(depth_r=d, stop_frac=sf, target_frac=tf, gain_r=mean, gain_lo=lo,
+                                                 fill_rate=filled, similar=len(idx)), mean
+        return best_c
+
+    def plan(self, coin, sig, feats, now):
+        """Everything the Learned Filter decides for a new setup: take it or not, and where to enter and exit."""
+        self.stats["judged"] += 1
+        feats = feats or {}
+        est = self.estimate(coin, sig.setup, sig.side, feats, now)
+        plan = dict(take=True, est=est, depth_r=0.0, stop_frac=1.0, target_frac=1.0, note="")
+        if est["state"] != "ready":
+            plan["reason"] = est["text"]
+            return plan
+        take, avoid = self.groups_for(coin, sig.setup, sig.side, feats)
+        est["groups_take"], est["groups_avoid"] = take, avoid
+        pm = self.p_model(coin, sig.setup, sig.side, feats)
+        rr = journal_rr(sig, self.cfg)
+        if pm is not None:
+            rest = max(1e-9, est["p_stop"] + est["p_time"])
+            ps, pt = (1 - pm) * est["p_stop"] / rest, (1 - pm) * est["p_time"] / rest
+            exp_r = pm * rr - ps + pt * 0.0
+            est.update(p_model=pm, exp_r=exp_r, model_edge=self.model.get("edge"))
+            est["text"] += f" The checked model gives {pm:.0%} for the target (expected {exp_r:+.2f}R)."
+            if exp_r < 0:
+                plan.update(take=False, reason=f"the brain: its checked model expects {exp_r:+.2f}R ({pm:.0%} chance of the target)")
+                return plan
+        if est["similar"] >= MIN_SIMILAR and est["avg_hi"] < 0:
+            plan.update(take=False, reason=f"the brain: the {est['similar']} most similar past setups lost {est['avg_r']:+.2f}R "
+                                           f"on average, clearly beyond luck")
+            return plan
+        if len(avoid) > len(take) and est["avg_r"] < 0:
+            plan.update(take=False, reason=f"the brain: in proven losing conditions ({'; '.join(avoid[:3])})")
+            return plan
+        pl = self.placement(self.similar(coin, sig.setup, sig.side, feats, k=2 * K))
+        if pl:
+            bits = []
+            if pl["depth_r"]:
+                bits.append(f"wait for a price {pl['depth_r']:.1f}R better (similar setups gave it {pl['fill_rate']:.0%} of the time)")
+            if pl["stop_frac"] < 1:
+                bits.append(f"stop at {pl['stop_frac']:.0%} of the planned distance")
+            if pl["target_frac"] < 1:
+                bits.append(f"target at {pl['target_frac']:.0%} of the planned distance")
+            plan.update(depth_r=pl["depth_r"], stop_frac=pl["stop_frac"], target_frac=pl["target_frac"],
+                        note="memory says: " + ", ".join(bits) + f" (+{pl['gain_r']:.2f}R per setup on {pl['similar']} similar ones)")
+            est["plan_note"] = plan["note"]
+        plan["reason"] = "the brain agrees" if take else "the brain found no reason to skip it"
+        return plan
+
+    def summary(self):
+        out = super().summary()
+        out["model"] = self.model
+        return out
+
+
+def journal_rr(sig, cfg):
+    cost = _cost(sig.entry, cfg)
+    risk = abs(sig.entry - sig.stop) + cost
+    return (abs(sig.target - sig.entry) - cost) / risk if risk > 0 else 0.0
 
 
 def _num(x):

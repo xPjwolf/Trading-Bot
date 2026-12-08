@@ -36,7 +36,7 @@ try:
     import strategy_vwap as strat_vwap  # VWAP Reversion's rules
     import project as proj              # Project's rules (reaction reversals + trend continuation)
     import rsi_timing as rtime          # Project's learned RSI-timing requirement + range mode
-    import project_clones as clones     # four test copies of Project, each with one extra rule
+    import project_clones as clones     # test copies of Project, each with one extra rule (+ the Learned Filter)
     import journal                      # the Trade Journal page (/journal)
     import coins as C                   # the coin list + per-coin settings (bucket size, decimals, wall sizes)
     import data_check as dchk           # interval check of the data the bots use (no extra requests)
@@ -563,7 +563,9 @@ class PaperBot:
             print(f"  {name}: couldn't read saved account ({e}) - starting a fresh one")
         self.versions.setdefault(self.rules_ver, int(time.time() * 1000))
         self.memory = tmem.SetupMemory(self.FILE, cfg)    # every setup's plain outcome, taken or not ("shadow trades")
-        self.brain = tbrain.Brain(self.memory, cfg) if brain else None   # Project has none: it's the control group
+        self.brain = (tbrain.LearnedFilter(self.memory, cfg) if brain == "learned" else
+                      tbrain.Brain(self.memory, cfg) if brain else None)   # Project has none: it's the control group
+        self.waiting = []                                 # Learned Filter: entries waiting for a better price
 
     KEEP = 500                                            # closed trades kept in the account file; older ones -> archive
 
@@ -768,10 +770,12 @@ class PaperBot:
                 self.memory.step(self.candles_1m, now)    # follow the shadow trades (at most every 20s)
             except Exception:
                 traceback.print_exc()
+            changed = self.check_waiting(now, prices) if self.waiting else False
             if not self.enabled:
                 self.status = self.paused_text()
+                if changed:
+                    self.save()
                 return
-            changed = False
             for coin in C.ORDER:
                 changed |= self.step_coin(coin, now, prices[coin])
             n = len(self.book.open)
@@ -833,18 +837,26 @@ class PaperBot:
             entry = dict(time=now, coin=coin, setup=sig.setup, side=sig.side, entry=sig.entry, stop=sig.stop,
                          target=sig.target, rr=round(sig.rr, 2), reasons=sig.reasons, taken=False)
             self.count(coin, "found")
-            ok, est = True, None
+            ok, est, plan, use = True, None, None, sig
             if price and self.book.can_open(sig, coin) and self.brain is not None:
                 try:
-                    ok, why, est = self.brain.judge(coin, sig, feats, now)
+                    if hasattr(self.brain, "plan"):      # the Learned Filter: also decides where to enter and exit
+                        plan = self.brain.plan(coin, sig, feats, now)
+                        ok, why, est = plan["take"], plan.get("reason", ""), plan["est"]
+                        use = self.placed(sig, plan)
+                    else:
+                        ok, why, est = self.brain.judge(coin, sig, feats, now)
                 except Exception as e:                    # the brain must never stop the bot from trading
-                    ok, est = True, dict(state="error", text=f"brain error: {type(e).__name__}: {e}")
+                    ok, est, plan, use = True, dict(state="error", text=f"brain error: {type(e).__name__}: {e}"), None, sig
                 if not ok:
                     self.brain.stats["skipped"] += 1
             if price and not ok:
                 entry["skip"] = why
+            elif price and plan and plan["depth_r"] > 0 and self.book.can_open(sig, coin):
+                entry["waiting"] = True                   # memory says a better price usually comes: wait for it
+                self.wait_for_entry(coin, sig, use, plan, feats, est, now)
             elif price and self.book.can_open(sig, coin):
-                pos = self.book.enter(sig, price, now, coin)
+                pos = self.book.enter(use, price, now, coin)
                 entry["taken"] = pos is not None
                 if pos:
                     pos["rules_ver"] = self.rules_ver     # which version of the settings took this trade
@@ -928,6 +940,61 @@ class PaperBot:
                          f"{res[1]} {x['r']:+.2f}R (${x['pnl']:+,.2f})", x["exit_time"])
             elif res:
                 self.log("manage", coin, f"{p['setup'].lower()} {p['side']}: {res}")
+
+    @staticmethod
+    def placed(sig, plan):
+        """The setup with the Learned Filter's entry / stop / target placement (only ever a tighter stop, a closer
+        target, or a better entry than the rules planned)."""
+        if not plan or (plan["depth_r"], plan["stop_frac"], plan["target_frac"]) == (0.0, 1.0, 1.0):
+            return sig
+        s = 1 if sig.side == "long" else -1
+        risk, reward = abs(sig.entry - sig.stop), abs(sig.target - sig.entry)
+        return strat.Signal(sig.setup, sig.side, sig.time, sig.entry - s * plan["depth_r"] * risk,
+                            sig.entry - s * plan["stop_frac"] * risk, sig.entry + s * plan["target_frac"] * reward,
+                            dict(sig.reasons, learned=plan["note"], planned=f"entry {C.fp(sig.entry)} · stop {C.fp(sig.stop)} · "
+                                                                            f"target {C.fp(sig.target)}"))
+
+    def wait_for_entry(self, coin, sig, use, plan, feats, est, now):
+        wait = int(self.cfg.get("lf_wait_min", 30)) * 60_000
+        self.waiting.append(dict(coin=coin, orig=sig, sig=use, feats=feats, est=est, until=now + wait))
+        self.memory.add(coin, sig, "waiting for a better entry", "limit", feats, self.rules_ver, self.price(coin), now)
+        self.log("info", coin, f"{sig.setup.lower()} {sig.side}: waiting up to {wait // 60_000} min for ${C.fp(use.entry, coin)} - "
+                 f"{plan['note']}")
+
+    def check_waiting(self, now, prices):
+        """Entries the Learned Filter is waiting on: fill at the better price, or give up (stop reached first / too long)."""
+        changed = False
+        for w in list(self.waiting):
+            coin, sig = w["coin"], w["sig"]
+            px = prices.get(coin)
+            if not px:
+                continue
+            s = 1 if sig.side == "long" else -1
+            gone = None
+            if s * (px - sig.stop) <= 0:
+                gone = "price reached the stop before the better entry came"
+            elif s * (px - sig.entry) <= 0:
+                if self.book.can_open(sig, coin):
+                    pos = self.book.enter(sig, px, now, coin)
+                    if pos:
+                        pos.update(rules_ver=self.rules_ver, features=w["feats"], brain=w["est"])
+                        self.memory.relabel(coin, w["orig"].setup, w["orig"].side, w["orig"].time, "taken")
+                        self.count(coin, "taken")
+                        self.log("open", coin, f"opened {sig.setup.lower()} {sig.side} at ${C.fp(pos['entry'], coin)} (the better "
+                                 f"entry it waited for) - stop ${C.fp(sig.stop, coin)}, target ${C.fp(sig.target, coin)}")
+                    else:
+                        gone = getattr(self.book, "reject", None) or "the account refused the fill"
+                else:
+                    gone = self.why_not(sig, coin)
+            elif now >= w["until"] or not self.enabled:
+                gone = "the better entry never came (waited long enough)"
+            if gone or s * (px - sig.entry) <= 0:
+                self.waiting.remove(w)
+                changed = True
+            if gone:
+                self.log("skip", coin, f"{sig.setup.lower()} {sig.side} not taken - {gone}")
+                self.count(coin, "skip", "unfilled")
+        return changed
 
     @staticmethod
     def features_of(ctx, i, sig, d):
@@ -1065,7 +1132,7 @@ def trade_detail(bot_key, tid):
 
 
 def make_bots():
-    return {
+    bots = {
         # Bot 1 was retired; its old trades stay in data/paper/account.json (old Bot 3: rsi_timing_account.json)
         "b2": PaperBot("b2", "VWAP Reversion", strat_vwap, strat_vwap.CONFIG, strat_vwap.SETUPS, "vwap_account.json",
                        needs_futures=False, brain=True),
@@ -1075,9 +1142,14 @@ def make_bots():
         # the experiment: copies of Project (b3 = the control group), each with one extra rule (project_clones.py).
         # Each has its own $10,000 paper account so the results compare fairly.
         # Every bot except Project has a brain (trade_brain.py) that uses its memory for entries and exits.
-        **{k: PaperBot(k, r.NAME, r, r.CONFIG, r.SETUPS, fname, needs_futures=True, timing_cfg={}, brain=True)
+        # The Learned Filter (b8) gets the harder-working brain, which also reads Project's memory (read only).
+        **{k: PaperBot(k, r.NAME, r, r.CONFIG, r.SETUPS, fname, needs_futures=True, timing_cfg={},
+                       brain="learned" if k == "b8" else True)
            for k, r, fname, _, _ in clones.CLONES},
     }
+    if "b8" in bots and bots["b8"].cfg.get("lf_uses_project_memory"):
+        bots["b8"].brain.others.append(bots["b3"].memory)
+    return bots
 
 
 # ---------------- web server ----------------
@@ -1820,7 +1892,7 @@ PAGE = r"""<!DOCTYPE html>
     <div id="botsec">
       <div class="hdr"><span class="ttl violet">Paper bots</span>
         <button class="x" data-close="bot" title="close" style="margin-left:auto">×</button></div>
-      <div style="padding:6px 10px 0"><span class="seg" id="bottabs"><button data-b="b3" title="Your strategy: reaction reversals + trend continuation (the control group)">Project <em id="bt_b3"></em></button><button data-b="b4" title="Project + Smart Exits: same entries, moves stop/target with 15m RSI, 1h/4h closes, delta and liquidity levels">Smart Exits <em id="bt_b4"></em></button><button data-b="b5" title="Project + Breakeven: same entries, stop to breakeven once in profit">Breakeven <em id="bt_b5"></em></button><button data-b="b6" title="Project + Trendlines: needs a 1h/4h trendline bounce or breakout">Trendlines <em id="bt_b6"></em></button><button data-b="b7" title="Project + Floors/Ceilings: only after a reaction at a 4h/daily floor or ceiling">Floors/Ceilings <em id="bt_b7"></em></button><button data-b="b2" title="VWAP mean reversion">VWAP Reversion <em id="bt_b2"></em></button></span></div>
+      <div style="padding:6px 10px 0"><span class="seg" id="bottabs"><button data-b="b3" title="Your strategy: reaction reversals + trend continuation (the control group)">Project <em id="bt_b3"></em></button><button data-b="b4" title="Project + Smart Exits: same entries, moves stop/target with 15m RSI, 1h/4h closes, delta and liquidity levels">Smart Exits <em id="bt_b4"></em></button><button data-b="b5" title="Project + Breakeven: same entries, stop to breakeven once in profit">Breakeven <em id="bt_b5"></em></button><button data-b="b6" title="Project + Trendlines: needs a 1h/4h trendline bounce or breakout">Trendlines <em id="bt_b6"></em></button><button data-b="b7" title="Project + Floors/Ceilings: only after a reaction at a 4h/daily floor or ceiling">Floors/Ceilings <em id="bt_b7"></em></button><button data-b="b8" title="Project + Learned Filter: same entries; its brain uses past taken + skipped setups to decide whether, where and how to enter and exit">Learned Filter <em id="bt_b8"></em></button><button data-b="b2" title="VWAP mean reversion">VWAP Reversion <em id="bt_b2"></em></button></span></div>
       <div style="display:flex;align-items:center;gap:8px;padding:6px 10px 0"><span id="botstrat" style="font:600 10.5px var(--sans);color:var(--text);white-space:nowrap"></span><span id="botstatus" class="off">starting</span>
         <button class="tbtn" id="bottoggle" style="margin-left:auto">pause</button></div>
       <div id="botkpi"><div><i>equity</i><b id="bk_eq">--</b></div><div><i>today</i><b id="bk_day">--</b></div>
@@ -2641,10 +2713,10 @@ async function loadHeat() {
 }
 
 // ---------- paper bots: tabbed panel, trade markers and position lines on the chart ----------
-const BOT_PANEL = { b3: 'trades3', b4: 'trades4', b5: 'trades5', b6: 'trades6', b7: 'trades7', b2: 'trades2' };
-const BOT_TAG = { b2: 'VWAP', b3: 'PRJ', b4: 'SMART', b5: 'BE', b6: 'TREND', b7: 'FLOOR' };
+const BOT_PANEL = { b3: 'trades3', b4: 'trades4', b5: 'trades5', b6: 'trades6', b7: 'trades7', b8: 'trades8', b2: 'trades2' };
+const BOT_TAG = { b2: 'VWAP', b3: 'PRJ', b4: 'SMART', b5: 'BE', b6: 'TREND', b7: 'FLOOR', b8: 'LEARN' };
 const BOT_STRAT = { b2: 'VWAP reversion', b3: 'Reversal + continuation (control)', b4: 'Project + Smart Exits', b5: 'Project + Breakeven',
-                    b6: 'Project + Trendlines', b7: 'Project + Floors/Ceilings' };
+                    b6: 'Project + Trendlines', b7: 'Project + Floors/Ceilings', b8: 'Project + Learned Filter' };
 const BOT_DRAW = { b6: 'draw6', b7: 'draw7' };            // bots that draw lines/levels on the chart
 let botsData = null, botLines = [], botTab = localStorage.getItem('botTab');
 if (!BOT_PANEL[botTab]) botTab = 'b3';                    // Bot 1 was retired - fall back to Project
@@ -3028,6 +3100,7 @@ const PANELS = [
   { id: 'trades5',  label: 'Breakeven trades', apply: () => drawBotOnChart() },
   { id: 'trades6',  label: 'Trendlines trades', apply: () => drawBotOnChart() },
   { id: 'trades7',  label: 'Floors/Ceilings trades', apply: () => drawBotOnChart() },
+  { id: 'trades8',  label: 'Learned Filter trades', apply: () => drawBotOnChart() },
   { id: 'draw6',    label: 'Trendlines (1h/4h lines)', apply: () => { shapeKey = ''; drawBotShapes(); } },
   { id: 'draw7',    label: 'Floors & ceilings (4h/daily)', apply: () => { shapeKey = ''; drawBotShapes(); } },
   { id: 'trades2',  label: 'VWAP Reversion trades', apply: () => drawBotOnChart() },
@@ -3036,7 +3109,7 @@ const PANELS = [
   { id: 'book',     label: 'Order book',  apply: on => { $('booksec').classList.toggle('off', !on); sideLayout(); } },
 ];
 const panelState = (() => { try { return JSON.parse(localStorage.getItem('panels')) || {}; } catch (e) { return {}; } })();
-const PANEL_OFF = new Set(['trades4', 'trades5', 'trades6', 'trades7']);   // the Project copies' markers start hidden (they'd pile on Project's)
+const PANEL_OFF = new Set(['trades4', 'trades5', 'trades6', 'trades7', 'trades8']);   // the Project copies' markers start hidden (they'd pile on Project's)
 function panelOn(id) { return id in panelState ? panelState[id] !== false : !PANEL_OFF.has(id); }
 function sideLayout() { document.body.classList.toggle('no-side', !panelOn('walls') && !panelOn('book') && !panelOn('bot')); }
 function setPanel(id, on) {
@@ -3049,7 +3122,7 @@ function setPanel(id, on) {
   $('panelsbtn').textContent = `Panels ${n}/${PANELS.length} ▾`;
 }
 (() => {                                  // build the Panels menu: chart indicators, then layout panels
-  const groups = [['On the chart', ['volume', 'futvol', 'sessions', 'vwap', 'draw6', 'draw7', 'trades3', 'trades4', 'trades5', 'trades6', 'trades7', 'trades2']], ['Indicator panels', ['rsi', 'delta', 'oi', 'funding', 'liq']],
+  const groups = [['On the chart', ['volume', 'futvol', 'sessions', 'vwap', 'draw6', 'draw7', 'trades3', 'trades4', 'trades5', 'trades6', 'trades7', 'trades8', 'trades2']], ['Indicator panels', ['rsi', 'delta', 'oi', 'funding', 'liq']],
                   ['Layout', ['bot', 'heat', 'walls', 'book']]];
   $('panelsmenu').innerHTML = groups.map(([title, ids]) => `<div class="sec">${title}</div>` + ids.map(id => {
     const p = PANELS.find(x => x.id === id);

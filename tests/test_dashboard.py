@@ -139,7 +139,7 @@ def get(path):
     conn.request("GET", path); r = conn.getresponse(); return r, r.read()
 t = time.time(); r, body = get("/api/journal"); ms = (time.time() - t) * 1000
 d = json.loads(body)
-check("/api/journal: all 6 bots, the 4 copies compared against Project", len(d["bots"]) == 6 and sorted(b["key"] for b in d["bots"] if b.get("vs")) == ["b4", "b5", "b6", "b7"])
+check("/api/journal: all 7 bots, the 5 copies compared against Project", len(d["bots"]) == 7 and sorted(b["key"] for b in d["bots"] if b.get("vs")) == ["b4", "b5", "b6", "b7", "b8"])
 check("/api/journal: copies show their own tuning numbers on the Rules tab", any(s["own"] for s in next(b for b in d["bots"] if b["key"] == "b5")["settings"])
       and not any(s["own"] for s in next(b for b in d["bots"] if b["key"] == "b3")["settings"]))
 check("/api/journal: Breakeven vs Project shows the shared trades", next(b for b in d["bots"] if b["key"] == "b5")["vs"]["summary"]["both"]["n"] == 2)

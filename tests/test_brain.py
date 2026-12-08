@@ -94,7 +94,7 @@ check("exit: a trade with no snapshot is left alone", be.exit_check(dict(pos, fe
 T.HERE = Path(tempfile.mkdtemp())
 bots = T.make_bots()
 check("Project has NO brain (it's the control group)", bots["b3"].brain is None)
-check("every other bot has a brain", all(bots[k].brain is not None for k in ("b2", "b4", "b5", "b6", "b7")))
+check("every other bot has a brain", all(bots[k].brain is not None for k in ("b2", "b4", "b5", "b6", "b7", "b8")))
 src = open(_setup.ROOT / "terminal.py").read()
 check("terminal: the brain's odds are saved on the trade (for the review)", 'pos["brain"] = est' in src)
 check("terminal: the brain is asked only when the account could take the trade", "self.book.can_open(sig, coin) and self.brain is not None" in src)

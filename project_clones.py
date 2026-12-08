@@ -1,5 +1,5 @@
 """
-project_clones.py - four test copies of Project, for the "which extra rule helps?" experiment.
+project_clones.py - test copies of Project, for the "which extra rule helps?" experiment (plus the Learned Filter, b8).
 
 Project itself (project.py) is the CONTROL GROUP and is not changed. Each copy below enters with Project's exact
 rules and adds ONE extra rule. Each copy has its own $10,000 paper account and its own journal page, so the five
@@ -73,6 +73,10 @@ FLOORS = dict(
     fc_min_touches=1,          # 1 = any 4h/daily swing counts; raise to 2 to only use levels price respected twice
     fc_near_atr1h=0.5,         # the reaction must be within 0.5 x 1h ATR of the level
     fc_show=8,                 # how many of the nearest levels to draw on the chart
+)
+LEARNED_FILTER = dict(
+    lf_wait_min=30,            # waiting for a better entry (memory's call): give up after 30 minutes
+    lf_uses_project_memory=True,   # learn from Project's taken + skipped setups too (same signals, twice the evidence)
 )
 
 
@@ -566,7 +570,7 @@ class FloorsContext(P.Context):
 
 
 # =====================================================================================================================
-# the four rule sets, in the shape terminal.py expects (like a module: Context, SETUPS, ...)
+# the rule sets, in the shape terminal.py expects (like a module: Context, SETUPS, ...)
 # =====================================================================================================================
 def _rules(name, Context, cfg, **hooks):
     return types.SimpleNamespace(NAME=name, Context=Context, CONFIG=cfg, SETUPS=P.SETUPS, USES_MEMORY=True,
@@ -578,6 +582,9 @@ BE = _rules("Project + Breakeven", P.Context, dict(P.CONFIG, **BREAKEVEN),
             manage_candle=be_manage_candle, manage_price=be_manage_price)
 TREND = _rules("Project + Trendlines", TrendlineContext, dict(P.CONFIG, **TRENDLINES))
 FLOOR = _rules("Project + Floors/Ceilings", FloorsContext, dict(P.CONFIG, **FLOORS))
+# Project's exact rules; its brain (trade_brain.LearnedFilter, set up in terminal.make_bots) decides whether, where and
+# how to enter and exit from memory of past taken and skipped setups.
+LEARN = _rules("Project + Learned Filter", P.Context, dict(P.CONFIG, **LEARNED_FILTER))
 
 # key, rules, saved account file, one-line description (journal), short tag on the chart
 CLONES = [
@@ -589,4 +596,6 @@ CLONES = [
      "Project entries + a 1h/4h trendline bounce or breakout must back the trade", "TREND"),
     ("b7", FLOOR, "project_floors_account.json",
      "Project entries, but only after a reaction at a 4h/daily floor or ceiling", "FLOOR"),
+    ("b8", LEARN, "project_learned_filter_account.json",
+     "Project entries · a learned filter uses past taken + skipped setups to decide whether, where and how to enter and exit", "LEARN"),
 ]
