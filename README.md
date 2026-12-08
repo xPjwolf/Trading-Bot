@@ -25,6 +25,7 @@ A live trading terminal for **BTC, ETH, SOL and ZEC**, running locally in your b
 | `journal.py` | The trade journal page: every trade's reasoning, entry/exit and what went right or wrong |
 | `backtest.py` | Tests the strategies on saved history and writes `backtest_report.html` |
 | `backup_data.py` | Zips your `data/` folder into `backups/` |
+| `tests/` | Automatic checks of the bots and data handling, run by GitHub on every update (`python tests/run_all.py` runs them yourself) |
 
 ## Setup (once per computer)
 
@@ -62,6 +63,14 @@ python backup_data.py
 This saves `backups/data-<date>.zip` and keeps the newest 10. Copy the newest one to OneDrive, Google Drive or a USB stick.
 
 To restore, unzip it into this folder so the `data/` folder comes back.
+
+## Automatic tests
+
+Every time code is pushed, GitHub runs the tests in `tests/` (see the **Actions** tab on the repo).
+They check that the bots never use an unfinished candle, the checklist matches the bot's decision, fees and slippage
+are counted, every coin's prices are handled the same way, and the downloader survives gaps.
+A green check next to a commit means everything passed; a red X means that update broke something - don't run it.
+The tests use generated practice candles, so they don't need your data or your key.
 
 ## Updating the code (GitHub Desktop)
 
