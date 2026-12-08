@@ -3012,10 +3012,11 @@ function drawBotOnChart() {
   if (!botsData || !bars.length) { candles.setMarkers([]); return; }
   const marks = [];
   const at = ms => { const i = barAt(ms / 1000 + OFF); return i >= 0 ? bars[i].time : null; };
-  for (const k of Object.keys(BOT_PANEL)) {
-    const d = botsData[k];
-    if (!d || !panelOn(BOT_PANEL[k])) continue;
-    const tag = BOT_TAG[k];
+  // arrows (entries/exits) and entry/stop/target lines: only the bot whose tab is open, so one bot's trades
+  // never pile on another's (the copies trade the same setups; some move their stop/target)
+  const d = panelOn('trades') ? botsData[botTab] : null;
+  if (d) {
+    const tag = BOT_TAG[botTab];
     for (const x of [...d.closed, ...d.open]) {
       if ((x.coin || 'BTC') !== coin) continue;          // only this chart's coin
       const te = at(x.entry_time);
@@ -3028,9 +3029,6 @@ function drawBotOnChart() {
       }
     }
   }
-  // entry/stop/target lines: only the bot whose tab is open (some copies move their stop/target), even if its
-  // trade markers are hidden - the other bots' lines would pile on top of each other
-  const d = botsData[botTab];
   for (const p of (d && d.open) || []) {
     if (p.coin !== coin) continue;
     const t2 = `${BOT_TAG[botTab]} ${shortSetup(p.setup)} ${p.side === 'long' ? 'L' : 'S'}`;
@@ -3245,21 +3243,15 @@ const PANELS = [
   { id: 'heat',     label: 'Heatmap',     apply: on => { document.body.classList.toggle('no-heat', !on);
                                                          if (on) setTimeout(() => { Plotly.Plots.resize('heatplot'); tick(loadHeat); }, 50); } },
   { id: 'vwap',     label: 'VWAP + bands', apply: () => drawVwap(true) },
-  { id: 'trades3',  label: 'Project trades', apply: () => drawBotOnChart() },
-  { id: 'trades4',  label: 'Smart Exits trades', apply: () => drawBotOnChart() },
-  { id: 'trades5',  label: 'Breakeven trades', apply: () => drawBotOnChart() },
-  { id: 'trades6',  label: 'Trendlines trades', apply: () => drawBotOnChart() },
-  { id: 'trades7',  label: 'Floors/Ceilings trades', apply: () => drawBotOnChart() },
-  { id: 'trades8',  label: 'Learned Filter trades', apply: () => drawBotOnChart() },
+  { id: 'trades',   label: "Open bot tab's trades", apply: () => drawBotOnChart() },
   { id: 'draw6',    label: 'Trendlines (1h/4h lines)', apply: () => { shapeKey = ''; drawBotShapes(); } },
   { id: 'draw7',    label: 'Floors & ceilings (4h/daily)', apply: () => { shapeKey = ''; drawBotShapes(); } },
-  { id: 'trades2',  label: 'VWAP Reversion trades', apply: () => drawBotOnChart() },
   { id: 'bot',      label: 'Paper bots',   apply: on => { $('botsec').classList.toggle('off', !on); sideLayout(); } },
   { id: 'walls',    label: 'Walls',       apply: on => { $('wallsec').classList.toggle('off', !on); sideLayout(); } },
   { id: 'book',     label: 'Order book',  apply: on => { $('booksec').classList.toggle('off', !on); sideLayout(); } },
 ];
 const panelState = (() => { try { return JSON.parse(localStorage.getItem('panels')) || {}; } catch (e) { return {}; } })();
-const PANEL_OFF = new Set(['trades4', 'trades5', 'trades6', 'trades7', 'trades8']);   // the Project copies' markers start hidden (they'd pile on Project's)
+const PANEL_OFF = new Set();             // panels that start hidden
 function panelOn(id) { return id in panelState ? panelState[id] !== false : !PANEL_OFF.has(id); }
 function sideLayout() { document.body.classList.toggle('no-side', !panelOn('walls') && !panelOn('book') && !panelOn('bot')); }
 function setPanel(id, on) {
@@ -3272,7 +3264,7 @@ function setPanel(id, on) {
   $('panelsbtn').textContent = `Panels ${n}/${PANELS.length} ▾`;
 }
 (() => {                                  // build the Panels menu: chart indicators, then layout panels
-  const groups = [['On the chart', ['volume', 'futvol', 'sessions', 'vwap', 'draw6', 'draw7', 'trades3', 'trades4', 'trades5', 'trades6', 'trades7', 'trades8', 'trades2']], ['Indicator panels', ['rsi', 'delta', 'oi', 'funding', 'liq']],
+  const groups = [['On the chart', ['volume', 'futvol', 'sessions', 'vwap', 'draw6', 'draw7', 'trades']], ['Indicator panels', ['rsi', 'delta', 'oi', 'funding', 'liq']],
                   ['Layout', ['bot', 'heat', 'walls', 'book']]];
   $('panelsmenu').innerHTML = groups.map(([title, ids]) => `<div class="sec">${title}</div>` + ids.map(id => {
     const p = PANELS.find(x => x.id === id);
