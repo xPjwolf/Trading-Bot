@@ -13,7 +13,7 @@ Needs: `pip install playwright && playwright install chromium`, plus Node's `npm
     python tests/ui/ui_backup.py             # daily backup: zip + fake-OneDrive copy, no key inside, "back up now"
     python tests/ui/ui_bots.py               # bot tabs (Project + its 4 copies), slim panel, quick switching, every dashboard tab, phone width
     python tests/ui/ui_patterns.py           # Patterns tab with planted data (needs no fake world)
-    python tests/ui/ui_brain.py              # brain status on Bot detail + its odds in a trade review (needs no fake world)
+    python tests/ui/ui_brain.py              # brain status on Bot detail, its odds in a trade review, the Brain tab (needs no fake world)
     python tests/ui/ui_switch_speed.py       # seen charts come back from memory, futures load with candles, connections reused
 
     python tests/ui/run_fake.py --slow-sol & # SOL history arrives late (first-run download)

@@ -172,7 +172,7 @@ def follow(sh, c1, cfg, now):
     start = int(sh.get("checked_to") or sh.get("start") or sh["time"])
     ts = c1["timestamp"].to_numpy(dtype=np.int64)
     a = int(np.searchsorted(ts, start, side="left"))
-    end_t = int(sh.get("start") or sh["time"]) + int(cfg["max_hold_h"] * H)
+    end_t = int(sh.get("end") or (int(sh.get("start") or sh["time"]) + int(cfg["max_hold_h"] * H)))
     s = 1 if sh["side"] == "long" else -1
     hi, lo, cl = (c1[k].to_numpy(dtype=float) for k in ("high", "low", "close"))
     for j in range(a, len(ts)):
@@ -303,3 +303,145 @@ class SetupMemory:
 
     def finished(self):
         return [x for x in self.done if x.get("r") is not None]
+
+
+# =====================================================================================================================
+# DECISION LOG - every decision made DURING a trade (a stop or target moved, an early exit, or a close "hold" call),
+# by any bot that can make one (Smart Exits, Breakeven, the brains). Each record keeps the trade's state, the market's
+# numbers at that candle, what was done, and - once known - what it was worth compared with not acting: both paths are
+# followed on 1-minute candles. Quiet: nothing is printed; files live in data/paper/ (never on GitHub).
+#   <account>_decisions.jsonl         finished decisions (both paths known)
+#   <account>_decisions_open.json     decisions still being followed
+# =====================================================================================================================
+SNAP_VER = 1                          # bump if the snapshot's fields change, so old and new records never mix
+HOLD_MARKS = (0.5, 1.0, -0.5)         # "hold" checks: when an open trade first reaches these R (at most 3 per trade)
+
+
+def decision_kind(action, side, entry, risk, old_stop, new_stop, old_target, new_target, note=""):
+    """Plain category of a decision: exit / hold / stop_to_be / stop_lock / stop_tighten / target_closer / target_further.
+    A stop the rule itself calls "breakeven" (it may sit a little past entry to cover fees) counts as stop_to_be."""
+    if action in ("exit", "hold"):
+        return action
+    s = 1 if side == "long" else -1
+    if risk > 0 and new_stop is not None and abs(new_stop - old_stop) > 1e-12:
+        ns = s * (new_stop - entry) / risk
+        if abs(ns) <= 0.1 or ("breakeven" in str(note).lower() and abs(ns) <= 0.5):
+            return "stop_to_be"
+        return "stop_lock" if ns > 0.1 else "stop_tighten"
+    if new_target is not None and old_target is not None and abs(new_target - old_target) > 1e-12:
+        return "target_closer" if s * (new_target - old_target) < 0 else "target_further"
+    return "other"
+
+
+class DecisionLog:
+    def __init__(self, account_file, cfg):
+        self.cfg = cfg
+        self.DONE = account_file.with_name(account_file.stem + "_decisions.jsonl")
+        self.OPEN = account_file.with_name(account_file.stem + "_decisions_open.json")
+        self.open, self.done = [], []
+        self._last_follow = 0.0
+        try:
+            self.open = json.loads(self.OPEN.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            pass
+        try:
+            for ln in self.DONE.read_text(encoding="utf-8").splitlines()[-READ_CAP:]:
+                try:
+                    self.done.append(json.loads(ln))
+                except ValueError:
+                    pass
+        except FileNotFoundError:
+            pass
+
+    def record(self, bot, pos, rule, action, price, now, feats=None, old_stop=None, old_target=None, note=""):
+        """Write down one decision. action: 'exit' (closed early at price), 'move' (stop/target changed from
+        old_* to the trade's current levels) or 'hold' (checked, kept the plan)."""
+        s = 1 if pos["side"] == "long" else -1
+        entry = float(pos["entry"])
+        orig = float(pos.get("orig_stop", pos["stop"] if old_stop is None else old_stop))
+        risk = abs(entry - orig)
+        if risk <= 0 or not price:
+            return None
+        o_stop = float(pos["stop"] if old_stop is None else old_stop)
+        o_tgt = float(pos["target"] if old_target is None else old_target)
+        n_stop, n_tgt = float(pos["stop"]), float(pos["target"])
+        end = int(pos["entry_time"]) + int(self.cfg["max_hold_h"] * H)
+        lv = lambda st, tg: dict(coin=pos.get("coin", "BTC"), side=pos["side"], setup=pos["setup"], time=int(now), start=int(now),
+                                 end=end, entry=entry, stop=st, target=tg)
+        if action == "exit":
+            did, alt = dict(fixed=float(price)), lv(o_stop, o_tgt)
+        elif action == "move":
+            did, alt = lv(n_stop, n_tgt), lv(o_stop, o_tgt)
+        else:                                             # hold: kept the plan vs closing right now
+            did, alt = lv(n_stop, n_tgt), dict(fixed=float(price))
+        rec = dict(ver=SNAP_VER, bot=bot, trade=f"{int(pos['entry_time'])}-{pos['setup']}-{pos['side']}", coin=pos.get("coin", "BTC"),
+                   side=pos["side"], setup=pos["setup"], t=int(now), rule=rule, action=action,
+                   kind=decision_kind(action, pos["side"], entry, risk, o_stop, n_stop if action == "move" else None, o_tgt,
+                                      n_tgt if action == "move" else None, note),
+                   entry=entry, risk=risk, price=float(price), r_now=round(s * (price - entry) / risk, 4),
+                   mins_in=int((now - int(pos["entry_time"])) // M1), to_stop_r=round(s * (price - o_stop) / risk, 4),
+                   to_target_r=round(s * (o_tgt - price) / risk, 4), old_stop=o_stop, old_target=o_tgt,
+                   new_stop=n_stop if action == "move" else None, new_target=n_tgt if action == "move" else None,
+                   new_stop_r=round(s * (n_stop - entry) / risk, 4) if action == "move" else None,
+                   new_target_r=round(s * (n_tgt - entry) / risk, 4) if action == "move" else None,
+                   features=feats or {}, note=note, did=did, alt=alt)
+        self.open.append(rec)
+        del self.open[:-OPEN_CAP]
+        self.save_open()
+        return rec
+
+    def _r(self, rec, path):
+        s = 1 if rec["side"] == "long" else -1
+        px = path.get("fixed", path.get("exit"))
+        return None if px is None else s * (px - rec["entry"]) / rec["risk"]
+
+    def step(self, candles_1m, now, every_s=20):
+        """Follow both paths of every open decision; once both are known, store its value (R did - R alternative)."""
+        if not self.open or time.time() - self._last_follow < every_s:
+            return 0
+        self._last_follow = time.time()
+        if callable(candles_1m):
+            candles_1m = candles_1m()
+        finished = []
+        for rec in self.open:
+            try:
+                for k in ("did", "alt"):
+                    p = rec[k]
+                    if "fixed" in p or p.get("result"):
+                        continue
+                    follow(p, candles_1m.get(rec["coin"]), self.cfg, now)
+                if all("fixed" in rec[k] or rec[k].get("result") for k in ("did", "alt")):
+                    bad = any(rec[k].get("result") == "no data" for k in ("did", "alt"))
+                    rd, ra = self._r(rec, rec["did"]), self._r(rec, rec["alt"])
+                    rec.update(value=None if bad or rd is None or ra is None else round(rd - ra, 4),
+                               r_did=rd, r_alt=ra, done_t=now)
+                    finished.append(rec)
+            except Exception as e:
+                rec.update(value=None, error=f"{type(e).__name__}: {e}", done_t=now)
+                finished.append(rec)
+        if finished:
+            ids = {id(x) for x in finished}
+            self.open = [x for x in self.open if id(x) not in ids]
+            self.DONE.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.DONE, "a", encoding="utf-8") as f:
+                f.write("".join(json.dumps(x) + "\n" for x in finished))
+            self.done += finished
+            del self.done[:-READ_CAP]
+        self.save_open()
+        return len(finished)
+
+    def save_open(self):
+        self.OPEN.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.OPEN.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.open), encoding="utf-8")
+        tmp.replace(self.OPEN)
+
+    def reset(self):
+        stamp = int(time.time())
+        for p in (self.DONE, self.OPEN):
+            if p.exists():
+                p.replace(p.with_name(f"{p.stem}_reset_{stamp}{p.suffix}"))
+        self.open, self.done = [], []
+
+    def finished(self):
+        return [x for x in self.done if x.get("value") is not None and x.get("ver") == SNAP_VER]

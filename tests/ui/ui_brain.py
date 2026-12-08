@@ -22,12 +22,16 @@ funnel = dict(since=T0, coins={"BTC": dict(found=9, taken=5, missed=0, skips={"b
 bots = [dict(key="b3", name="Project", start=10_000, equity=10_000, closed=[dict(t, brain=None)], open=[], cfg=P.CONFIG, brain=None),
         dict(key="b5", name="Project + Breakeven", start=10_000, equity=10_000, closed=[t], open=[], cfg=P.CONFIG, funnel=funnel,
              brain=dict(memory=140, need=60, ready=True, take=[], avoid=[])),
-        dict(key="b8", name="Project + Learned Filter", start=10_000, equity=10_000, closed=[], open=[], cfg=P.CONFIG,
+        dict(key="b8", name="Project + Learned Filter", start=10_000, equity=10_000, closed=[t, dict(t, entry_time=T0 + 2 * H, exit_time=T0 + 3 * H, r=-1, pnl=-1.1, why="stop")], open=[], cfg=P.CONFIG,
              brain=dict(memory=300, need=60, ready=True, take=[], avoid=[], model=dict(state="checked", n=300, n_train=210, n_test=90,
-                                                                                      edge=0.12, brier=0.2, brier_guess=0.23))),
+                                                                                      edge=0.12, brier=0.2, brier_guess=0.23),
+                        beliefs={"Higher-timeframe trend: with wins": T0 + 5 * H},
+                        diary=[dict(t=T0 + 2 * H, what="started acting (60 finished setups)"), dict(t=T0 + 5 * H, what="learned: Higher-timeframe trend: with wins")],
+                        growth=[[T0 + k * H, 20 * k, 10 * k] for k in range(1, 11)])),
         dict(key="b2", name="VWAP Reversion", start=10_000, equity=10_000, closed=[], open=[], cfg=P.CONFIG,
              brain=dict(memory=12, need=60, ready=False, take=[], avoid=[]))]
-data = T.safe_json(J.dashboard(bots, now=T0 + 10 * H))
+decs = [dict(bot="b5", rule="Project + Breakeven", kind="stop_to_be", value=-0.4 + 0.1 * (k % 3), t=T0 + k, coin="BTC") for k in range(40)]
+data = T.safe_json(J.dashboard(bots, now=T0 + 10 * H, decisions=decs))
 with sync_playwright() as p:
     b = p.chromium.launch(); pg = b.new_page(viewport={'width': 1500, 'height': 950}); routes(pg)
     errs = []; pg.on('pageerror', lambda e: errs.append(str(e)))
@@ -55,5 +59,16 @@ with sync_playwright() as p:
     pg.route('http://dash.test/api/trade*', lambda r: r.fulfill(body=detail_p, content_type='application/json'))
     pg.locator('tr.t[data-b="b3"]').first.click(); pg.wait_for_timeout(1200)
     check("trade review: no estimate box on a Project trade", "estimate at entry" not in pg.inner_text('#drawer'))
+    pg.keyboard.press('Escape'); pg.wait_for_timeout(300)
+    pg.click('#views button[data-v="brain"]'); pg.wait_for_timeout(800)
+    bt = pg.inner_text('#sections'); picks = pg.inner_text('#bsel')
+    check("Brain tab: opens on the Learned Filter, Project not offered", "Brain · Project + Learned Filter" in bt and "Project + Learned Filter" in picks
+          and not pg.locator('#bsel button[data-k="b3"]').count(), picks)
+    check("Brain tab: stage, what it learned, diary", "Stage: acting." in bt and "Higher-timeframe trend: with wins" in bt and "started acting" in bt, bt[:500])
+    check("Brain tab: did the decisions help (Breakeven's stop to breakeven, with a verdict)", "Did the decisions help?" in bt
+          and "Project + Breakeven" in bt and "40 known" in bt, bt[-900:])
+    check("Brain tab: growth and learning-curve charts drawn", pg.locator('#brain_growth svg, #brain_growth canvas, #brain_growth .main-svg').count() > 0
+          and pg.locator('#brain_curve svg, #brain_curve canvas, #brain_curve .main-svg').count() > 0)
+    pg.screenshot(path=str(OUT / 'dash_brain_tab.png'), full_page=True)
     check("no page errors", not errs, errs[:3])
 print(f"\n{sum(R)}/{len(R)} passed")

@@ -563,9 +563,11 @@ class PaperBot:
             print(f"  {name}: couldn't read saved account ({e}) - starting a fresh one")
         self.versions.setdefault(self.rules_ver, int(time.time() * 1000))
         self.memory = tmem.SetupMemory(self.FILE, cfg)    # every setup's plain outcome, taken or not ("shadow trades")
-        self.brain = (tbrain.LearnedFilter(self.memory, cfg) if brain == "learned" else
-                      tbrain.Brain(self.memory, cfg) if brain else None)   # Project has none: it's the control group
+        bpath = self.FILE.with_name(self.FILE.stem + "_brain.json")   # the brain's diary of what it learned
+        self.brain = (tbrain.LearnedFilter(self.memory, cfg, path=bpath) if brain == "learned" else
+                      tbrain.Brain(self.memory, cfg, path=bpath) if brain else None)   # Project has none: it's the control group
         self.waiting = []                                 # Learned Filter: entries waiting for a better price
+        self.decisions = tmem.DecisionLog(self.FILE, cfg) # every stop/target move, early exit and close "hold" call
 
     KEEP = 500                                            # closed trades kept in the account file; older ones -> archive
 
@@ -606,6 +608,7 @@ class PaperBot:
             self.versions = {self.rules_ver: int(time.time() * 1000)}
             self.funnel = self.new_funnel()
             self.memory.reset()
+            self.decisions.reset()
             self.save()
 
     def log(self, kind, coin, text, t=None):
@@ -760,14 +763,17 @@ class PaperBot:
             if hasattr(self.rules, "manage_price"):       # e.g. Breakeven: watches live prices for its trigger
                 for p in list(self.book.open):
                     px = prices.get(strat.coin_of(p))
+                    old = (p["stop"], p["target"])
                     note = self.rules.manage_price(p, px, now, self.cfg) if px and strat.coin_of(p) not in hold else None
                     if note:
                         moved = True
+                        self.decide(p, self.name, "move", px, now, old_stop=old[0], old_target=old[1], note=note)
                         self.log("manage", strat.coin_of(p), f"{p['setup'].lower()} {p['side']}: {note}")
             if len(self.book.closed) != before or moved:
                 self.save()
             try:
                 self.memory.step(self.candles_1m, now)    # follow the shadow trades (at most every 20s)
+                self.decisions.step(self.candles_1m, now) # ...and both paths of every in-trade decision
             except Exception:
                 traceback.print_exc()
             changed = self.check_waiting(now, prices) if self.waiting else False
@@ -903,17 +909,35 @@ class PaperBot:
 
     def manage_open(self, coin, ctx, i, now, price):
         """Bots that manage trades (Smart Exits, Breakeven) re-judge this coin's open trades on each 5m close;
-        then a bot's brain checks whether to bank the profit (similar past trades usually came back to the stop)."""
+        then a bot's brain checks whether to bank the profit (similar past trades usually came back to the stop).
+        The Learned Filter also manages its trades from the decision log of every bot (stop/target moves, exits)."""
         self._manage_rules(coin, ctx, i, now, price)
         if self.brain is None:
             return
         for p in [p for p in self.book.open if strat.coin_of(p) == coin]:
+            px = price or float(ctx.c[i])
+            why = None
             try:
-                why = self.brain.exit_check(p, price or float(ctx.c[i]), now)
+                why = self.brain.exit_check(p, px, now)
+                if not why and hasattr(self.brain, "manage"):
+                    act = self.brain.manage(p, px, self.features_of(ctx, i, self.as_signal(p, ctx, i, px), None), now)
+                    if act and act[0] == "exit":
+                        why = act[1]
+                    elif act:
+                        old = (p["stop"], p["target"])
+                        note = clones.move(p, now, stop=act[1], target=act[2], why=act[3])
+                        if note:
+                            self.decide(p, "brain", "move", px, now, ctx, i, old_stop=old[0], old_target=old[1], note=act[3])
+                            self.log("manage", coin, f"{p['setup'].lower()} {p['side']}: {note}")
+                        continue
             except Exception:
                 traceback.print_exc()
                 continue
+            if not why:
+                self.hold_check(p, px, now, ctx, i)
+                continue
             if why:
+                self.decide(p, "brain", "exit", px, now, ctx, i, note=why)
                 x = self.book.exit(p, price or float(ctx.c[i]), now, "managed exit")
                 x["exit_note"] = why
                 print(f"{time.strftime('%I:%M:%S %p')}  {self.name.upper()}: closed {coin} {x['setup']} {x['side']} early "
@@ -925,13 +949,18 @@ class PaperBot:
         if not hasattr(self.rules, "manage_candle"):
             return
         for p in [p for p in self.book.open if strat.coin_of(p) == coin]:
+            old = (p["stop"], p["target"])
             try:
                 res = self.rules.manage_candle(ctx, i, p, self.cfg)
             except Exception:
                 traceback.print_exc()
                 continue
+            px = price or float(ctx.c[i])
             if isinstance(res, tuple) and res[0] == "exit":
-                px = price or float(ctx.c[i])
+                self.decide(p, self.name, "exit", px, now, ctx, i, note=res[1])
+            elif (p["stop"], p["target"]) != old:
+                self.decide(p, self.name, "move", px, now, ctx, i, old_stop=old[0], old_target=old[1], note=str(res or ""))
+            if isinstance(res, tuple) and res[0] == "exit":
                 x = self.book.exit(p, px, now, "managed exit")
                 x["exit_note"] = res[1]
                 print(f"{time.strftime('%I:%M:%S %p')}  {self.name.upper()}: closed {coin} {x['setup']} {x['side']} early "
@@ -940,6 +969,34 @@ class PaperBot:
                          f"{res[1]} {x['r']:+.2f}R (${x['pnl']:+,.2f})", x["exit_time"])
             elif res:
                 self.log("manage", coin, f"{p['setup'].lower()} {p['side']}: {res}")
+
+    @staticmethod
+    def as_signal(p, ctx, i, px):
+        """An open trade, seen as a setup at this candle (to re-measure the snapshot numbers for a decision)."""
+        return strat.Signal(p["setup"], p["side"], int(ctx.t5[i]) + 300_000, float(px), float(p["stop"]), float(p["target"]), {})
+
+    def decide(self, p, rule, action, px, now, ctx=None, i=None, old_stop=None, old_target=None, note=""):
+        """Quietly write one in-trade decision to the decision log (never allowed to disturb trading)."""
+        try:
+            feats = self.features_of(ctx, i, self.as_signal(p, ctx, i, px), None) if ctx is not None and i is not None else {}
+            return self.decisions.record(self.key, dict(p, coin=strat.coin_of(p)), rule, action, px, now, feats,
+                                         old_stop, old_target, note)
+        except Exception:
+            traceback.print_exc()
+
+    def hold_check(self, p, px, now, ctx, i):
+        """A 'hold' decision when an open trade first reaches +0.5R, +1R or -0.5R (at most 3 per trade): kept the plan
+        instead of closing - so the learner sees both choices, not only the times a bot acted."""
+        risk = abs(p["entry"] - float(p.get("orig_stop", p["stop"])))
+        if risk <= 0:
+            return
+        r = (1 if p["side"] == "long" else -1) * (px - p["entry"]) / risk
+        done = p.setdefault("held_at", [])
+        for m in tmem.HOLD_MARKS:
+            if m not in done and ((m > 0 and r >= m) or (m < 0 and r <= m)):
+                done.append(m)
+                self.decide(p, self.name if hasattr(self.rules, "manage_candle") else "brain", "hold", px, now, ctx, i,
+                            note=f"kept the plan at {r:+.2f}R")
 
     @staticmethod
     def placed(sig, plan):
@@ -1111,7 +1168,9 @@ def journal_data(coin=None):
                             control="b3" if k in CLONE_KEYS else None,
                             shadows=b.memory.finished(), shadows_open=list(b.memory.open),
                             brain=b.brain.summary() if b.brain is not None else None))
-    return journal.dashboard(raw, coin, now=int(time.time() * 1000))
+        decisions = [dict(bot=k, rule=x["rule"], kind=x["kind"], value=x["value"], t=x["t"], coin=x["coin"])
+                     for k, b in BOTS.items() for x in b.decisions.finished()]
+    return journal.dashboard(raw, coin, now=int(time.time() * 1000), decisions=decisions)
 
 
 def trade_detail(bot_key, tid):
@@ -1149,6 +1208,8 @@ def make_bots():
     }
     if "b8" in bots and bots["b8"].cfg.get("lf_uses_project_memory"):
         bots["b8"].brain.others.append(bots["b3"].memory)
+    if "b8" in bots:                                      # it learns trade management from every bot's decisions
+        bots["b8"].brain.decision_logs = [b.decisions for b in bots.values()]
     return bots
 
 

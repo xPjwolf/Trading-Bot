@@ -29,6 +29,7 @@ ESTIMATE - each trade it takes carries the estimate it made at entry (chance of 
   the trade's review on the dashboard.
 """
 
+import json
 import math
 import warnings
 
@@ -78,12 +79,19 @@ def luck_weight(x):
 class Brain:
     """One bot's brain. Rebuilt from its memory whenever new outcomes have finished (cheap: only then)."""
 
-    def __init__(self, memory, cfg):
-        self.memory, self.cfg = memory, cfg
+    def __init__(self, memory, cfg, path=None):
+        self.memory, self.cfg, self.path = memory, cfg, path
         self._sig = None
         self.rows, self.X, self.cats = [], None, []
         self.report = None
         self.stats = dict(skipped=0, exits=0, judged=0)
+        self.diary, self.beliefs = [], {}                 # what it learned / stopped believing, and since when
+        if path is not None:
+            try:
+                d = json.loads(path.read_text(encoding="utf-8"))
+                self.diary, self.beliefs = d.get("diary", []), d.get("beliefs", {})
+            except (FileNotFoundError, ValueError):
+                pass
 
     # ---------- the memory, as numbers ----------
     def finished(self):
@@ -117,6 +125,7 @@ class Brain:
                      setup=x["setup"], side=x["side"]) for x, fi in zip(done, f)]
         rows.sort(key=lambda z: z["t"])
         self.report = journal.pattern_report(rows)
+        self._update_diary(now)
         self.t = np.array([int(x["time"]) for x in done], dtype=np.int64)
         self.worst_r = np.array([float(x.get("worst", 0.0)) for x in done], dtype=float) / np.where(self.risk > 0, self.risk, 1.0)
         self.rr0 = np.array([abs(x["target"] - x["entry"]) for x in done], dtype=float) / np.where(self.risk > 0, self.risk, 1.0)
@@ -125,6 +134,50 @@ class Brain:
 
     def on_refresh(self):
         pass
+
+    def _update_diary(self, now):
+        """Note each proven pattern the day it was first proven, and when one stops holding up."""
+        if len(self.rows) < MIN_MEMORY or not self.report:
+            return
+        cur = {}
+        for kind, word in (("take", "wins"), ("avoid", "loses")):
+            for g in self.report[kind]:
+                cur[f"{g['feature']}: {g['group']} {word}"] = g
+        changed = False
+        for k, g in cur.items():
+            if k not in self.beliefs:
+                self.beliefs[k] = int(now)
+                self.diary.append(dict(t=int(now), what=f"learned: {k} ({g['n']} setups, {g['avg_r']:+.2f}R average)"))
+                changed = True
+        for k in [k for k in self.beliefs if k not in cur]:
+            del self.beliefs[k]
+            self.diary.append(dict(t=int(now), what=f"stopped believing: {k} (no longer clear of luck)"))
+            changed = True
+        if len(self.rows) >= MIN_MEMORY and not any("started acting" in x["what"] for x in self.diary):
+            self.diary.append(dict(t=int(now), what=f"started acting: {len(self.rows)} finished setups in memory"))
+            changed = True
+        del self.diary[:-200]
+        if changed and self.path is not None:
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(dict(diary=self.diary, beliefs=self.beliefs)), encoding="utf-8")
+                tmp.replace(self.path)
+            except OSError:
+                pass
+
+    def growth(self, points=120):
+        """Memory size over time (taken vs skipped setups whose outcome is known), for the Brain tab's chart."""
+        rows = sorted(self.rows, key=lambda x: int(x.get("exit_time") or 0))
+        if not rows:
+            return []
+        step = max(1, len(rows) // points)
+        out, real = [], 0
+        for n, x in enumerate(rows, 1):
+            real += x.get("skip_kind") == "taken"
+            if n % step == 0 or n == len(rows):
+                out.append([int(x.get("exit_time") or 0), real, n - real])
+        return out
 
     @staticmethod
     def _cat_of(x, f):
@@ -243,7 +296,8 @@ class Brain:
     def summary(self):
         n = len(self.rows)
         return dict(memory=n, need=MIN_MEMORY, ready=n >= MIN_MEMORY, skipped=self.stats["skipped"], exits=self.stats["exits"],
-                    take=(self.report or {}).get("take", [])[:5], avoid=(self.report or {}).get("avoid", [])[:5])
+                    take=(self.report or {}).get("take", [])[:8], avoid=(self.report or {}).get("avoid", [])[:8],
+                    beliefs=dict(self.beliefs), diary=self.diary[-40:], growth=self.growth())
 
 
 def _cost(price, cfg):
@@ -254,6 +308,9 @@ def _cost(price, cfg):
 # The Learned Filter (b8): a Project copy whose brain works harder - it learns from its own AND Project's taken and
 # untaken setups, checks its model on newer data it never trained on, and also decides WHERE to enter and exit.
 # =====================================================================================================================
+DEC_MARKET = ("rsi5_against", "delta_strength", "move_1h_atr1h", "volatility", "volume_ratio")
+KIND_WORDS = dict(exit="close early", stop_to_be="stop to breakeven", stop_lock="lock in profit with the stop",
+                  stop_tighten="tighten the stop", target_closer="bring the target closer", target_further="push the target further")
 DEPTHS = (0.0, 0.1, 0.2, 0.3, 0.4)        # wait for a better entry: this many R closer to the stop
 STOP_FRACS = (1.0, 0.8, 0.6)              # stop at this share of the planned distance (only ever tighter)
 TARGET_FRACS = (1.0, 0.8, 0.6)            # target at this share of the planned distance (only ever closer)
@@ -301,9 +358,12 @@ class LearnedFilter(Brain):
       - placement: tries 45 combinations of entry (wait for a better price), stop (tighter) and target (closer) on the
         100 most similar past setups and uses one only if it beats the plan beyond luck, in the older AND newer half."""
 
-    def __init__(self, memory, cfg, others=()):
-        super().__init__(memory, cfg)
+    def __init__(self, memory, cfg, others=(), path=None):
+        super().__init__(memory, cfg, path)
         self.others = list(others)
+        self.decision_logs = []                           # every bot's decision log (set by terminal.make_bots)
+        self._dsig = None
+        self.manage_stats = dict(moves=0, exits=0)
         self.model = dict(state="learning", n=0)
         self._fit_n = -1
 
@@ -445,9 +505,91 @@ class LearnedFilter(Brain):
         plan["reason"] = "the brain agrees" if take else "the brain found no reason to skip it"
         return plan
 
+    # ---------- managing an open trade from every bot's decisions ----------
+    def _decisions(self, now):
+        decs = [d for log in self.decision_logs for d in log.finished() if int(d.get("done_t") or 0) <= now]
+        sig = (len(decs), max((int(d.get("done_t") or 0) for d in decs), default=0))
+        if sig != self._dsig:
+            self._dsig = sig
+            decs.sort(key=lambda d: d["t"])
+            self.decs = decs
+            num = lambda d: [d.get("r_now"), d.get("mins_in", 0) / 60, d.get("to_stop_r"), d.get("to_target_r")] + \
+                            [_num((d.get("features") or {}).get(k)) for k in DEC_MARKET]
+            D = np.array([num(d) for d in decs], dtype=float).reshape(len(decs), 4 + len(DEC_MARKET))
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                self.dmu = np.where(np.isfinite(np.nanmean(D, axis=0)), np.nanmean(D, axis=0), 0.0) if len(decs) else 0
+                sd = np.nanstd(D, axis=0) if len(decs) else 1
+            self.dsd = np.where((np.asarray(sd) > 0) & np.isfinite(sd), sd, 1.0)
+            self.D = (D - self.dmu) / self.dsd
+            self.dcat = [(d.get("side"), d.get("coin"), (d.get("features") or {}).get("trend")) for d in decs]
+        return self.decs
+
+    def manage(self, pos, price, feats, now):
+        """None, ("exit", why) or ("move", new_stop, new_target, why), from the decisions every bot made in similar
+        moments (trade state + market numbers) and what each was worth against not acting. A kind of decision is
+        used only with 30+ similar examples, a 99% range above zero, and the same result in older and newer ones."""
+        decs = self._decisions(now)
+        if len(decs) < MIN_MEMORY or not price:
+            return None
+        s = 1 if pos["side"] == "long" else -1
+        entry = float(pos["entry"])
+        risk = abs(entry - float(pos.get("orig_stop", pos["stop"])))
+        if risk <= 0:
+            return None
+        feats = feats or {}
+        q = np.array([s * (price - entry) / risk, (now - int(pos["entry_time"])) / 3_600_000, s * (price - pos["stop"]) / risk,
+                      s * (pos["target"] - price) / risk] + [_num(feats.get(k)) for k in DEC_MARKET], dtype=float)
+        diff = self.D - (q - self.dmu) / self.dsd
+        ok = np.isfinite(diff)
+        d = np.sqrt(np.where(ok, diff * diff, 0.0).sum(axis=1) / np.maximum(ok.sum(axis=1), 1))
+        mine = (pos["side"], pos.get("coin", "BTC"), feats.get("trend"))
+        d = d + np.array([0.5 * (c[0] != mine[0]) + 0.5 * (c[1] != mine[1]) + 0.5 * (c[2] != mine[2]) for c in self.dcat])
+        idx = np.argsort(d, kind="stable")[:min(2 * K, len(decs))]
+        by = {}
+        for j in idx:
+            x = decs[j]
+            if x["kind"] == "hold":                       # holding beat / lost to exiting = the mirror of an exit
+                by.setdefault("exit", []).append((x["t"], -x["value"], x))
+            else:
+                by.setdefault(x["kind"], []).append((x["t"], x["value"], x))
+        best = None
+        for kind, vals in by.items():
+            if kind == "other" or len(vals) < MIN_SIMILAR:
+                continue
+            v = np.array([z[1] for z in vals])
+            mean = float(v.mean())
+            lo = mean - Z * float(v.std(ddof=1)) / math.sqrt(len(v))
+            vals.sort(key=lambda z: z[0])
+            half = len(vals) // 2
+            m_old, m_new = np.mean([z[1] for z in vals[:half]]), np.mean([z[1] for z in vals[half:]])
+            if lo > 0 and m_old > 0 and m_new > 0 and (best is None or mean > best[1]):
+                best = (kind, mean, len(v), vals)
+        if best is None:
+            return None
+        kind, mean, n, vals = best
+        why = f"the brain: in {n} similar moments across the bots, '{KIND_WORDS[kind]}' was worth {mean:+.2f}R vs not acting"
+        if kind == "exit":
+            self.manage_stats["exits"] += 1
+            return ("exit", why)
+        new_stop = new_tgt = None
+        if kind == "stop_to_be":
+            new_stop = entry
+        elif kind in ("stop_lock", "stop_tighten"):
+            new_stop = entry + s * float(np.median([z[2]["new_stop_r"] for z in vals])) * risk
+        elif kind in ("target_closer", "target_further"):
+            new_tgt = entry + s * float(np.median([z[2]["new_target_r"] for z in vals])) * risk
+        if new_stop is not None and not (s * (new_stop - pos["stop"]) > 0 and s * (price - new_stop) > 0):
+            return None                                   # stops only tighten, and never past the price
+        if new_tgt is not None and not (s * (new_tgt - price) > 0 and abs(new_tgt - pos["target"]) > 1e-12):
+            return None
+        self.manage_stats["moves"] += 1
+        return ("move", new_stop, new_tgt, why)
+
     def summary(self):
         out = super().summary()
         out["model"] = self.model
+        out["decisions_known"] = len(getattr(self, "decs", []))
         return out
 
 

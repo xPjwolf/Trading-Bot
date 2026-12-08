@@ -624,6 +624,73 @@ def brain_view(summary, closed, funnel, coin=None):
                 hit_rate=len(hit) / len(est) if est else None)
 
 
+DECISION_WORDS = dict(exit="Closed early", hold="Kept the plan (close calls)", stop_to_be="Stop to breakeven",
+                      stop_lock="Locked in profit with the stop", stop_tighten="Tightened the stop", target_closer="Target brought closer",
+                      target_further="Target pushed further", other="Other")
+
+
+def _strict(vals):
+    """Average with a 99% range and a plain verdict (the same luck rules as everywhere else)."""
+    n = len(vals)
+    if not n:
+        return dict(n=0, avg=None, lo=None, hi=None, verdict="few", label="none yet")
+    avg = sum(vals) / n
+    sd = math.sqrt(sum((v - avg) ** 2 for v in vals) / (n - 1)) if n > 1 else 0.0
+    half = PATTERN_Z * sd / math.sqrt(n) if n > 1 else None
+    lo, hi = (avg - half, avg + half) if half is not None else (None, None)
+    if n < PATTERN_MIN:
+        v, label = "few", f"too early to judge ({n} of {PATTERN_MIN})"
+    elif lo > 0:
+        v, label = "take", "helps, beyond luck"
+    elif hi < 0:
+        v, label = "avoid", "hurts, beyond luck"
+    else:
+        v, label = "unclear", "can't tell yet"
+    return dict(n=n, avg=avg, lo=lo, hi=hi, verdict=v, label=label)
+
+
+def _running_avg(trades, points=150):
+    xs = sorted(trades, key=lambda x: x["exit_time"])
+    out, tot = [], 0.0
+    step = max(1, len(xs) // points)
+    for n, x in enumerate(xs, 1):
+        tot += float(x.get("r", 0.0))
+        if n % step == 0 or n == len(xs):
+            out.append([int(x["exit_time"]), round(tot / n, 4)])
+    return out
+
+
+def brain_tab(b, project, decisions, coin=None):
+    """Everything the Brain tab shows for one bot's brain: growth, stage, what it learned (and since when), how honest
+    its odds have been, what each kind of in-trade decision was worth, and its running average against Project."""
+    br = b["brain"]
+    mine = [x for x in b["closed"] if not coin or coin_of(x) == coin]
+    n, need = br.get("memory", 0), br.get("need", 60)
+    model = br.get("model")
+    stage = ("watching" if n < need else
+             "acting" if (model is None or model.get("state") == "checked") else "acting on similar setups (model not trusted yet)")
+    learned = [dict(text=k, since=t) for k, t in sorted((br.get("beliefs") or {}).items(), key=lambda kv: -kv[1])]
+    est = [x for x in mine if (x.get("brain") or {}).get("state") == "ready" and x.get("why") in ("target", "stop", "time", "managed exit")]
+    cal = []
+    for lo, hi in ((0, .2), (.2, .4), (.4, .6), (.6, .8), (.8, 1.01)):
+        g = [x for x in est if lo <= x["brain"]["p_target"] < hi]
+        if g:
+            cal.append(dict(band=f"{lo * 100:.0f}-{min(hi, 1) * 100:.0f}%", n=len(g),
+                            said=sum(x["brain"]["p_target"] for x in g) / len(g), hit=sum(x["why"] == "target" for x in g) / len(g)))
+    brier = (sum((x["brain"]["p_target"] - (x["why"] == "target")) ** 2 for x in est) / len(est)) if est else None
+    dec = [d for d in decisions if not coin or d.get("coin", "BTC") == coin]
+    rows = []
+    for (bot, rule, kind) in sorted({(d["bot"], d["rule"], d["kind"]) for d in dec}):
+        vals = [d["value"] for d in dec if (d["bot"], d["rule"], d["kind"]) == (bot, rule, kind)]
+        rows.append(dict(bot=bot, rule=rule, kind=kind, what=DECISION_WORDS.get(kind, kind), **_strict(vals)))
+    pc = [x for x in (project or {}).get("closed", []) if not coin or coin_of(x) == coin]
+    skipped = (funnel_view(b.get("funnel"), coin) or {}).get("skips", {}).get("brain", 0)
+    return dict(stage=stage, memory=n, need=need, growth=br.get("growth") or [], learned=learned,
+                diary=list(reversed(br.get("diary") or []))[:40], calibration=cal, brier=brier, estimated=len(est),
+                model=model, decisions=rows, decisions_total=len(dec), skipped=skipped,
+                curve=dict(bot=_running_avg(mine), project=_running_avg(pc)))
+
+
 _PAT_MEMO = {}
 
 
@@ -651,7 +718,7 @@ def pnl_curve(trades):
     return out
 
 
-def dashboard(bots, coin=None, now=None, max_rows=400):
+def dashboard(bots, coin=None, now=None, max_rows=400, decisions=None):
     """Everything the dashboard shows. bots: list of dicts with key, name, strat, start, equity, closed, open, cfg, events,
     and optionally control (key of the bot it's compared against), funnel, rules_ver, versions, settings."""
     coin_ok = (lambda x: coin_of(x) == coin) if coin else (lambda x: True)
@@ -697,6 +764,8 @@ def dashboard(bots, coin=None, now=None, max_rows=400):
                    patterns=patterns_for(b["key"], b["closed"], b.get("shadows"), coin),
                    brain=brain_view(b.get("brain"), b["closed"], b.get("funnel"), coin),
                    shadows_open=sum(1 for x in (b.get("shadows_open") or []) if not coin or coin_of(x) == coin))
+        if b.get("brain") is not None:
+            row["brain_tab"] = brain_tab(b, by_key.get("b3"), decisions or [], coin)
         ctl = by_key.get(b.get("control"))
         if ctl:
             row["vs"] = side_by_side([x for x in ctl["closed"] + ctl["open"] if coin_ok(x)], closed + opened,
@@ -826,7 +895,7 @@ const EXIT_COL = { target: '#26d0a5', stop: '#ff5b6b', 'moved stop': '#fbbf24', 
 const EXIT_SHORT = { target: 'target', stop: 'stop', 'moved stop': 'moved stop', 'managed exit': 'closed early', time: 'time limit', other: 'other', open: 'open' };
 const BOT_COL = ['#22d3ee', '#f472b6', '#a78bfa', '#fbbf24', '#34d399', '#fb923c', '#60a5fa', '#e879f9'];
 const VIEWS = [['overview', 'Overview'], ['vs', 'Side by side'], ['exits', 'How trades ended'], ['signals', 'Signals'],
-               ['patterns', 'Patterns'], ['rules', 'Rules'], ['bot', 'Bot detail'], ['trades', 'Trades']];
+               ['patterns', 'Patterns'], ['brain', 'Brain'], ['rules', 'Rules'], ['bot', 'Bot detail'], ['trades', 'Trades']];
 const COINS = ['BTC', 'ETH', 'SOL', 'ZEC'];
 async function getJSON(u) { const r = await fetch(u, { cache: 'no-store' }); if (!r.ok) throw new Error(r.status); return r.json(); }
 const store = (k, v) => { localStorage.setItem(k, typeof v === 'string' ? v : JSON.stringify(v)); };
@@ -836,6 +905,7 @@ let ctab = localStorage.getItem('journalCoin') || 'all';
 let botSel = localStorage.getItem('journalTab') || 'b3';            // the bot shown on "Bot detail"
 let tradeBot = localStorage.getItem('dashTradeBot') || 'all';
 let vsSel = localStorage.getItem('dashVs') || '';
+let brainSel = localStorage.getItem('dashBrain') || 'b8';
 let hidden = new Set(JSON.parse(localStorage.getItem('dashHidden') || '[]'));   // bots switched off on the P&L chart
 if (!VIEWS.some(v => v[0] === view)) view = 'overview';
 const colorOf = k => BOT_COL[Math.max(0, data.bots.findIndex(b => b.key === k)) % BOT_COL.length];
@@ -986,6 +1056,59 @@ function patternsView(b) {
        1-minute candle touched both the stop and the target, it counts as a loss. Real trades of the Project copies include their stop moves and early exits.</div>`);
 }
 
+// ---------------- Brain: one bot's brain growing - what it learned, how honest its odds are, what its decisions were worth ----------------
+const STAGE_TXT = { watching: 'Watching: it takes every setup its rules allow while memory fills up.', acting: 'Acting: it uses memory to skip setups, place entries and manage trades.' };
+function brainView(b, bots) {
+  if (!b) return section('Brain', '', '<div class="empty">No bot with a brain is running. (Project never gets one: it is the control group.)</div>');
+  const t = b.brain_tab, nameOf = k => (bots.find(x => x.key === k) || {}).name || k;
+  const pctMem = Math.min(100, t.memory / t.need * 100);
+  const stage = `<div class="plain"><b>Stage: ${esc(t.stage)}.</b> ${esc(STAGE_TXT[t.stage] || 'It uses memory, but its model hasn\'t passed the check on newer data yet, so only the similar-setups rules act.')}
+    <div class="bar" style="margin-top:8px"><span style="width:${pctMem}%;background:#22d3ee"></span></div>
+    <span class="dim">${t.memory} finished setups in memory (acts from ${t.need}) · skipped ${t.skipped} setup${t.skipped === 1 ? '' : 's'} memory says lose</span></div>`;
+  const m = t.model;
+  const modelBox = !m ? '' : `<div><h4>Its model</h4>${m.state === 'checked' ? `<b class="up">checked</b><p>Trained on the older ${m.n_train} setups, it predicted the newer ${m.n_test}
+      it never saw ${pct(m.edge * 100)} better than a plain guess.</p>` : m.state === 'learning' ? `<b>learning</b><p>${m.n} of ${m.need} setups before the first check.</p>`
+      : `<b class="dim">not trusted</b><p>${esc(m.state)} on newer data it never saw, so it isn't used yet.</p>`}</div>`;
+  const learned = t.learned.length ? `<ul style="margin:0;padding-left:18px">${t.learned.slice(0, 10).map(l => `<li>${esc(l.text)} <span class="dim">· since ${dfmt(l.since)}</span></li>`).join('')}</ul>`
+    : '<p>Nothing proven yet. A pattern needs 30+ setups, a strict 99% check, and the same result in older and newer data.</p>';
+  const top = `<div class="big3"><div><h4>What it has learned</h4>${learned}</div>${modelBox || '<div><h4>Its odds</h4><p>Similar-setups estimate (no model for this bot).</p></div>'}
+    <div><h4>Diary</h4>${t.diary.length ? `<ul class="tl">${t.diary.slice(0, 8).map(d => `<li><span class="when" style="min-width:70px">${dfmt(d.t)}</span><span>${esc(d.what)}</span></li>`).join('')}</ul>` : '<p>Nothing yet.</p>'}</div></div>`;
+  const cal = t.calibration.map(c => `<tr><td>${c.band}</td><td>${c.n}</td><td>${pct(c.said * 100)}</td><td class="${Math.abs(c.hit - c.said) <= 0.1 ? 'up' : 'down'}">${pct(c.hit * 100)}</td></tr>`);
+  const honest = section('Is it honest?', 'when it gave a chance of hitting the target, how often the trade really did',
+    table(['it said', 'trades', 'average it said', 'really hit'], cal, 'appears once trades it estimated have closed')
+    + (t.brier != null ? `<div class="sub" style="margin-top:8px">Accuracy score (Brier) ${t.brier.toFixed(3)} over ${t.estimated} trades · lower is better · a plain coin-flip guess scores 0.250.</div>` : ''));
+  const PV2 = { take: 'good', avoid: 'bad', unclear: 'unclear', few: 'early' };
+  const drows = t.decisions.map(d => `<tr><td>${esc(nameOf(d.bot))}</td><td>${esc(d.rule === 'brain' ? 'its brain' : 'its rules')}</td><td style="white-space:normal">${esc(d.what)}</td><td>${d.n}</td>
+    <td class="${cls(d.avg)}">${sR(d.avg)}</td><td class="dim">${d.lo == null ? '--' : sR(d.lo) + ' to ' + sR(d.hi)}</td><td><span class="verd ${PV2[d.verdict]}">${esc(d.label)}</span></td></tr>`);
+  const decs = section('Did the decisions help?', `every stop/target move, early exit and close "hold" call by any bot, against what would have happened without it · ${t.decisions_total} known`,
+    `<div class="plain">Each decision is followed both ways on 1-minute candles: what it did, and what the old stop/target (or closing right then) would have done.
+     The difference, in R, is what the decision was worth. The Learned Filter manages its own trades from these.</div>`
+    + table(['bot', 'who decided', 'decision', 'times', 'worth on average', 'likely range', 'verdict'], drows, 'appears once the first decisions play out'));
+  const curve = section('Learning curve', `${esc(b.name)}'s running average per trade, against Project's (after costs)`, '<div class="pnl" id="brain_curve" style="height:260px"></div>');
+  return section(`Brain · ${esc(b.name)}`, coinWord(), stage + top + '<div class="dim" style="font-size:11px;margin:4px 0">memory growing: setups whose outcome is known (taken / skipped)</div><div id="brain_growth" style="height:200px"></div>')
+    + honest + decs + curve;
+}
+function lineChart(el, series) {
+  const ch = LightweightCharts.createChart(el, { autoSize: true, layout: { background: { color: 'transparent' }, textColor: '#8b97ab', fontSize: 11, attributionLogo: false },
+    grid: { vertLines: { color: 'rgba(148,163,184,.05)' }, horzLines: { color: 'rgba(148,163,184,.06)' } },
+    rightPriceScale: { borderColor: 'rgba(148,163,184,.12)' }, timeScale: { borderColor: 'rgba(148,163,184,.12)', timeVisible: true }, handleScroll: false, handleScale: false });
+  charts.push(ch);
+  const off = -new Date().getTimezoneOffset() * 60;
+  series.forEach(([pts, color, title, prec]) => { const s_ = ch.addLineSeries({ color, lineWidth: 2, title, priceFormat: { type: 'price', precision: prec, minMove: prec ? 0.01 : 1 } });
+    const seen = new Set(), data = [];
+    pts.forEach(([t, v]) => { let x = Math.floor(t / 1000); while (seen.has(x)) x++; seen.add(x); data.push({ time: x + off, value: v }); });
+    s_.setData(data.sort((a, c) => a.time - c.time)); });
+  ch.timeScale().fitContent();
+}
+function drawBrain(b) {
+  if (!b) return;
+  const t = b.brain_tab, g = $('brain_growth'), c = $('brain_curve');
+  if (g) { if (t.growth.length < 2) g.innerHTML = '<div class="empty">The chart fills in as setups play out.</div>';
+    else lineChart(g, [[t.growth.map(p => [p[0], p[1]]), '#26d0a5', 'taken', 0], [t.growth.map(p => [p[0], p[2]]), '#a78bfa', 'skipped', 0]]); }
+  if (c) { if (t.curve.bot.length < 2 && t.curve.project.length < 2) c.innerHTML = '<div class="empty">Appears after the first closed trades.</div>';
+    else lineChart(c, [[t.curve.bot, '#22d3ee', b.name, 2], [t.curve.project, '#94a3b8', 'Project', 2]].filter(x => x[0].length > 1)); }
+}
+
 // ---------------- Rules: each bot's settings and results under each version of them ----------------
 function rulesView(bots) {
   const fmtv = v => Array.isArray(v) ? v.join(', ') : (v && typeof v === 'object') ? Object.entries(v).map(([k, x]) => `${k}: ${x}`).join(', ') : String(v);
@@ -1091,25 +1214,29 @@ function render() {
   $('ctabs').innerHTML = [['all', 'All coins'], ...COINS.map(c => [c, c])].map(([k, n]) => `<button data-c="${k}" class="${k === ctab ? 'on' : ''}">${n}</button>`).join('');
   $('ctabs').querySelectorAll('button').forEach(b => b.onclick = () => { ctab = b.dataset.c; store('journalCoin', ctab); load(); });
   const bsel = $('bsel');
-  bsel.style.display = view === 'bot' || view === 'vs' || view === 'patterns' ? '' : 'none';
+  bsel.style.display = view === 'bot' || view === 'vs' || view === 'patterns' || view === 'brain' ? '' : 'none';
+  const brains = bots.filter(b => b.brain_tab);
+  if (!brains.some(b => b.key === brainSel)) brainSel = brains.length ? (brains.find(b => b.key === 'b8') || brains[0]).key : '';
   const clones = bots.filter(b => b.vs);
   if (!bots.some(b => b.key === botSel)) botSel = bots.length ? bots[0].key : '';
   if (!clones.some(b => b.key === vsSel)) vsSel = clones.length ? clones[0].key : '';
-  const pickList = view === 'vs' ? clones : bots, picked = view === 'vs' ? vsSel : botSel;
+  const pickList = view === 'vs' ? clones : view === 'brain' ? brains : bots, picked = view === 'vs' ? vsSel : view === 'brain' ? brainSel : botSel;
   bsel.innerHTML = `<label>${view === 'vs' ? 'Copy' : 'Bot'}</label>` + pickList.map(b => `<button data-k="${b.key}" class="${b.key === picked ? 'on' : ''}">${esc(b.name)}</button>`).join('');
-  bsel.querySelectorAll('button').forEach(x => x.onclick = () => { if (view === 'vs') { vsSel = x.dataset.k; store('dashVs', vsSel); } else { botSel = x.dataset.k; store('journalTab', botSel); } render(); });
+  bsel.querySelectorAll('button').forEach(x => x.onclick = () => { if (view === 'vs') { vsSel = x.dataset.k; store('dashVs', vsSel); } else if (view === 'brain') { brainSel = x.dataset.k; store('dashBrain', brainSel); } else { botSel = x.dataset.k; store('journalTab', botSel); } render(); });
   let html = '';
   if (view === 'overview') html = compare(bots) + pnlChart(bots);
   else if (view === 'vs') html = clones.length ? vsSummary(clones) + vsDetail(clones.find(b => b.key === vsSel)) : section('Side by side', '', '<div class="empty">No Project copies are running.</div>');
   else if (view === 'exits') html = exitsView(bots);
   else if (view === 'signals') html = signalsView(bots);
   else if (view === 'patterns') html = patternsView(bots.find(b => b.key === botSel));
+  else if (view === 'brain') html = brainView(brains.find(b => b.key === brainSel), bots);
   else if (view === 'rules') html = rulesView(bots);
   else if (view === 'bot') html = botView(bots.find(b => b.key === botSel));
   else html = tradesView(bots);
   $('sections').innerHTML = html;
   if (view === 'overview') drawPnl(bots);
   if (view === 'bot') drawBotEquity(bots.find(b => b.key === botSel));
+  if (view === 'brain') drawBrain(brains.find(b => b.key === brainSel));
   $('sections').querySelectorAll('tr.cmp[data-k]').forEach(r => r.onclick = () => go('bot', () => { botSel = r.dataset.k; store('journalTab', botSel); }));
   $('sections').querySelectorAll('tr.cmp[data-vs]').forEach(r => r.onclick = () => { vsSel = r.dataset.vs; store('dashVs', vsSel); render(); });
   $('sections').querySelectorAll('#pnlchips .chip').forEach(c => c.onclick = () => {
