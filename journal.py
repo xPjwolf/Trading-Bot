@@ -279,7 +279,8 @@ EXIT_KINDS = [("target", "Hit the target"), ("stop", "Hit the stop (full loss)")
 SKIP_KINDS = [("max_open", "Account already had its maximum trades open"), ("same", "Already in that same trade"),
               ("cooldown", "Cooldown after a recent trade"), ("exposure", "Account exposure cap (10x equity)"),
               ("rr", "Reward:risk got too poor at the fill price"), ("moved", "Price moved past the stop or target before it could fill"),
-              ("no_price", "No live price at the time"), ("blocked", "Turned down by a gate"), ("other", "Other")]
+              ("no_price", "No live price at the time"), ("blocked", "Turned down by a gate"),
+              ("brain", "Skipped by the bot's brain (memory says this kind of setup loses)"), ("other", "Other")]
 
 
 def coin_of(x):
@@ -295,7 +296,7 @@ def rules_fingerprint(cfg):
 def skip_kind(text):
     """Group the plain-language reason a signal wasn't taken (terminal.why_not / Book.reject) into one bucket."""
     s = (text or "").lower()
-    for key, words in (("max_open", ("trades open (max",)), ("same", ("already in a",)), ("cooldown", ("cooldown",)),
+    for key, words in (("brain", ("the brain:",)), ("max_open", ("trades open (max",)), ("same", ("already in a",)), ("cooldown", ("cooldown",)),
                        ("exposure", ("exposure cap",)), ("rr", ("reward:risk",)), ("moved", ("already moved past",)),
                        ("no_price", ("no live price",)), ("blocked", ("gate",))):
         if any(w in s for w in words):
@@ -537,8 +538,8 @@ def pattern_rows(closed, shadows, coin=None):
             continue
         rows.append(dict(f=x["features"], r=float(x.get("r", 0.0)), t=int(x.get("signal_time") or x["entry_time"]),
                          shadow=False, coin=coin_of(x), setup=x["setup"], side=x["side"]))
-    for x in shadows or []:
-        if x.get("r") is None or (coin and coin_of(x) != coin):
+    for x in shadows or []:                           # taken trades are in `closed` already (with their real result)
+        if x.get("r") is None or x.get("skip_kind") == "taken" or (coin and coin_of(x) != coin):
             continue
         rows.append(dict(f=x.get("features") or {}, r=float(x["r"]), t=int(x["time"]), shadow=True, coin=coin_of(x),
                          setup=x["setup"], side=x["side"], skip_kind=x.get("skip_kind")))
@@ -606,6 +607,22 @@ def pattern_report(rows):
     return out
 
 
+def brain_view(summary, closed, funnel, coin=None):
+    """What a bot's brain has done (None for Project, which has no brain): skips, early exits, and how its
+    target estimates compared with what really happened."""
+    if summary is None:
+        return None
+    mine = [x for x in closed if not coin or coin_of(x) == coin]
+    exits = [x for x in mine if str(x.get("exit_note", "")).startswith("the brain")]
+    est = [x for x in mine if (x.get("brain") or {}).get("state") == "ready"]
+    hit = [x for x in est if x.get("why") == "target"]
+    f = funnel_view(funnel, coin) or {}
+    return dict(summary, skipped=(f.get("skips") or {}).get("brain", 0), exits=len(exits),
+                exit_r=sum(x["r"] for x in exits), estimated=len(est),
+                avg_p_target=sum(x["brain"]["p_target"] for x in est) / len(est) if est else None,
+                hit_rate=len(hit) / len(est) if est else None)
+
+
 _PAT_MEMO = {}
 
 
@@ -663,13 +680,13 @@ def dashboard(bots, coin=None, now=None, max_rows=400):
             g["win_rate"] = g["wins"] / g["trades"] * 100
             g["avg_r"] = g["r"] / g["trades"]
         recent = sorted(closed, key=lambda x: -x["exit_time"])[:max_rows]
-        trades = [dict({k: v for k, v in x.items() if k not in ("reasons", "mgmt", "features")}, id=trade_id(x), coin=coin_of(x),
+        trades = [dict({k: v for k, v in x.items() if k not in ("reasons", "mgmt", "features", "brain")}, id=trade_id(x), coin=coin_of(x),
                        exit_kind=exit_kind(x), reasons=x.get("reasons", {}), moves=len(x.get("mgmt") or [])) for x in recent]
         cfg = b["cfg"]
         row = dict(key=b["key"], name=b["name"], strat=b.get("strat", ""), control=b.get("control"), start=b["start"],
                    equity=b["equity"], stats=st, by_setup=by, by_coin=by_coin, pnl_curve=pnl_curve(closed),
                    trades=trades, trades_total=len(closed),
-                   open=[dict({k: v for k, v in x.items() if k not in ("mgmt", "features")}, id=trade_id(x), coin=coin_of(x),
+                   open=[dict({k: v for k, v in x.items() if k not in ("mgmt", "features", "brain")}, id=trade_id(x), coin=coin_of(x),
                               moves=len(x.get("mgmt") or [])) for x in opened],
                    exits=exit_table(closed), funnel=funnel_view(b.get("funnel"), coin),
                    rules_ver=b.get("rules_ver"), versions=version_table(closed, b.get("versions"), b.get("rules_ver")),
@@ -677,6 +694,7 @@ def dashboard(bots, coin=None, now=None, max_rows=400):
                    max_open=cfg.get("max_open"), enabled=b.get("enabled", True),
                    events=[e for e in (b.get("events") or [])[-150:] if not coin or e.get("coin", "BTC") == coin],
                    patterns=patterns_for(b["key"], b["closed"], b.get("shadows"), coin),
+                   brain=brain_view(b.get("brain"), b["closed"], b.get("funnel"), coin),
                    shadows_open=sum(1 for x in (b.get("shadows_open") or []) if not coin or coin_of(x) == coin))
         ctl = by_key.get(b.get("control"))
         if ctl:
@@ -945,7 +963,7 @@ function patternsView(b) {
   const intro = `<div class="plain">Every setup this bot found is here: trades it took, <b>plus setups it skipped</b> (account full, cooldown, a copy's extra rule...)
     followed to the end on 1-minute candles as if they'd been taken, so you see what <b>would</b> have happened. Each group gets a verdict only with
     30+ trades, a strict 99% range clear of break-even, and the same result in the older and the newer half of the data, so a lucky spell
-    doesn't count. This page only shows; it never changes how any bot trades.</div>`;
+    doesn't count. Every bot except Project has a brain that uses this same memory when it enters and exits (see Bot detail).</div>`;
   if (!p.n) return section('Patterns', `${esc(b.name)} · ${coinWord()}`, intro + `<div class="empty">Nothing yet. Each setup is recorded from now on; skipped ones
     appear once they reach their stop, target or time limit${b.shadows_open ? ` (${b.shadows_open} being followed now)` : ''}.</div>`);
   const o = p.overall;
@@ -1001,12 +1019,20 @@ function botView(b) {
      <td>${x.moves ? x.moves + ' move' + (x.moves > 1 ? 's' : '') : '--'}</td></tr>`);
   const ev = (b.events || []).slice().reverse().map(e => `<tr><td class="dim">${tfmt(e.t)}</td><td><b>${e.coin}</b></td><td style="white-space:normal">${esc(e.text)}</td></tr>`);
   return section(esc(b.name), `${esc(b.strat)} · risk ${b.risk_pct}% per trade · equity ${usd(b.equity, 2)} · ${coinWord()}`,
-      `<div style="margin-bottom:10px">${verd(b.stats.confidence)}</div>${kpis(b)}
+      `<div style="margin-bottom:10px">${verd(b.stats.confidence)}</div>${brainLine(b)}${kpis(b)}
       <div class="two"><div>${table(['setup', 'trades', 'win rate', 'avg', 'P&L'], rows, 'no closed trades yet')}
       ${crow.length ? '<div style="height:10px"></div>' + table(['coin (all coins)', 'trades', 'win rate', 'avg', 'P&L'], crow, '') : ''}</div>
       <div><div class="dim" style="font-size:11px;margin-bottom:4px">running P&L ($)</div><div class="eq" id="eq_bot"></div></div></div>`)
     + section('Open trades', esc(b.name), table(['coin', 'setup', 'side', 'entered', 'entry', 'stop', 'target', 'adjusted'], open, 'no open trades'))
     + section('Activity', `${esc(b.name)} · entries, exits, stop/target moves and skipped signals · newest first`, table(['when', 'coin', 'what'], ev, 'nothing yet'));
+}
+function brainLine(b) {
+  const r = b.brain;
+  if (!r) return b.key === 'b3' ? '<div class="plain">No brain: Project is the control group and trades on its rules alone.</div>' : '';
+  if (!r.ready) return `<div class="plain"><b>Brain: learning.</b> ${r.memory} of ${r.need} finished setups in memory. Until then it only watches and takes every setup its rules allow.</div>`;
+  return `<div class="plain"><b>Brain: on.</b> ${r.memory} finished setups in memory. Skipped ${r.skipped} setup${r.skipped === 1 ? '' : 's'} memory says lose;
+    banked ${r.exits} trade${r.exits === 1 ? '' : 's'} early (${sR(r.exit_r)} in total).${r.estimated ? ` Its target estimates averaged ${pct(r.avg_p_target * 100)};
+    ${pct(r.hit_rate * 100)} of those trades really reached the target.` : ''}</div>`;
 }
 function drawBotEquity(b) {
   const el = $('eq_bot'); if (!el) return;
@@ -1100,7 +1126,7 @@ async function openTrade(bk, id, refresh = false) {
   const num = (lbl, v) => `<div><b>${v}</b><i>${lbl}</i></div>`;
   $('dbody').innerHTML = `<div class="dh">${res}<h3>${x.coin || 'BTC'} · ${bot ? bot.name : bk}${bot && (SETUP[x.setup] || x.setup).toLowerCase() === bot.name.toLowerCase() ? '' : ' · ' + (SETUP[x.setup] || x.setup)} · <span class="${x.side === 'long' ? 'up' : 'down'}">${x.side.toUpperCase()}</span></h3>
       <span class="dim">${tfmt(x.entry_time)}${a.open ? '' : ' → ' + tfmt(x.exit_time)} · held ${a.duration_min < 60 ? a.duration_min + ' min' : (a.duration_min / 60).toFixed(1) + 'h'}</span></div>
-    <div class="verdict">${esc(a.verdict)}</div>
+    <div class="verdict">${esc(a.verdict)}</div>${brainBox(x)}
     <div id="tchart"></div>
     <div class="legend"><span><i style="border-color:#e2e8f0"></i>entry</span><span><i style="border-color:#ff5b6b;border-top-style:dashed"></i>stop</span>
       <span><i style="border-color:#26d0a5;border-top-style:dashed"></i>target</span>${a.open ? '' : '<span><i style="border-color:#fbbf24"></i>exit</span>'}
@@ -1120,6 +1146,19 @@ async function openTrade(bk, id, refresh = false) {
     <div class="box" style="margin-top:14px"><h4>How it played out</h4><ul class="tl">${a.timeline.map(e => `<li><span class="when">${tfmt(e.t)}</span><span>${esc(e.what)}</span></li>`).join('')}</ul></div>`;
   document.body.classList.add('open');
   drawTrade(x, a);
+}
+function brainBox(x) {
+  const e = x.brain; if (!e) return '';
+  if (e.state !== 'ready') return `<div class="plain"><b>The brain's estimate at entry:</b> ${esc(e.text || 'none')}</div>`;
+  const rng = r => `${pct(r[0] * 100)}-${pct(r[1] * 100)}`;
+  const out = x.why === 'target' ? 'It reached the target.' : x.why === 'stop' ? 'It hit the stop.' : x.exit_time ? 'It closed another way.' : 'Still open.';
+  const g = (e.groups_take || []).length || (e.groups_avoid || []).length ? `<div class="sub" style="margin:6px 0 0">${(e.groups_take || []).length ? 'Proven winning conditions: '
+    + esc(e.groups_take.join('; ')) + '. ' : ''}${(e.groups_avoid || []).length ? 'Proven losing conditions: ' + esc(e.groups_avoid.join('; ')) + '.' : ''}</div>` : '';
+  return `<div class="plain"><b>The brain's estimate at entry</b> (from the ${e.similar} most similar past setups, lucky wins and unlucky losses counted as half):
+    <div class="big3" style="margin:8px 0 4px"><div><h4>Reaches target</h4><b class="up">${pct(e.p_target * 100)}</b><p>likely ${rng(e.target_range)}</p></div>
+    <div><h4>Hits stop</h4><b class="down">${pct(e.p_stop * 100)}</b><p>likely ${rng(e.stop_range)}</p></div>
+    <div><h4>Time limit</h4><b>${pct(e.p_time * 100)}</b><p>average ${sR(e.avg_r)} per trade</p></div></div>
+    <span class="dim">${out} These odds are for review only: they never change the trade's stop or target.</span>${g}</div>`;
 }
 function drawTrade(x, a) {
   if (detailChart) { detailChart.remove(); detailChart = null; }

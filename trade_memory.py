@@ -10,9 +10,12 @@ WHAT IT RECORDS
      stop, target and time limit - to see what WOULD have happened. If a candle touches both the stop and the target,
      it counts as a loss (the cautious choice). Results are in R after fees and slippage, like real trades.
 
+  3. Taken setups are followed the same plain way too (skip_kind "taken"), so the brain (trade_brain.py) learns
+     from one consistent outcome for every setup. The Patterns tab uses the real result for taken trades instead.
+
 WHAT IT NEVER DOES
-  It doesn't change any trade. The bots trade exactly as before; this only watches and writes things down.
-  Project (the control group) stays untouched.
+  It doesn't change any trade by itself; it only watches and writes things down. Each bot's brain (trade_brain.py)
+  reads it. Project has no brain, so Project (the control group) trades exactly as before.
 
 FILES (per bot, next to its account file in data/paper/)
   <account>_shadows.jsonl        finished shadow trades, one per line, never trimmed (reading it back is capped)

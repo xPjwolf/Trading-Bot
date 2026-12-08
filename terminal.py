@@ -42,10 +42,11 @@ try:
     import data_check as dchk           # interval check of the data the bots use (no extra requests)
     import backup_data as bk            # daily backup of data/ to backups/ and OneDrive
     import trade_memory as tmem         # each setup's numbers + what skipped setups would have done (Patterns tab)
+    import trade_brain as tbrain        # each bot's brain (not Project's): uses that memory for entries and exits
 except ImportError as e:
     raise SystemExit(f"Missing file: {e.name}.py - keep terminal.py in the same folder as "
                      "fetch_candles.py, record_orderbook.py, open_interest.py, strategy.py, strategy_vwap.py, project.py, project_clones.py, rsi_timing.py, "
-                     "journal.py, coins.py, data_check.py, backup_data.py and trade_memory.py.")
+                     "journal.py, coins.py, data_check.py, backup_data.py, trade_memory.py and trade_brain.py.")
 
 import ccxt
 import numpy as np
@@ -520,7 +521,7 @@ class PaperBot:
     SHARED_LOCK = threading.Lock()                        # out once per 5m candle for Project and all its copies
     GAP_MS = 30_000                                       # no step for this long (PC asleep, frozen) = a gap to replay
 
-    def __init__(self, key, name, rules, cfg, setups, filename, needs_futures, timing_cfg=None):
+    def __init__(self, key, name, rules, cfg, setups, filename, needs_futures, timing_cfg=None, brain=False):
         self.key, self.name, self.rules, self.cfg, self.setups = key, name, rules, cfg, setups
         self.timing_cfg = timing_cfg
         mem = getattr(rules, "USES_MEMORY", False)
@@ -561,7 +562,8 @@ class PaperBot:
         except Exception as e:
             print(f"  {name}: couldn't read saved account ({e}) - starting a fresh one")
         self.versions.setdefault(self.rules_ver, int(time.time() * 1000))
-        self.memory = tmem.SetupMemory(self.FILE, cfg)    # setups it didn't take, followed as "shadow trades" (watch only)
+        self.memory = tmem.SetupMemory(self.FILE, cfg)    # every setup's plain outcome, taken or not ("shadow trades")
+        self.brain = tbrain.Brain(self.memory, cfg) if brain else None   # Project has none: it's the control group
 
     KEEP = 500                                            # closed trades kept in the account file; older ones -> archive
 
@@ -831,12 +833,25 @@ class PaperBot:
             entry = dict(time=now, coin=coin, setup=sig.setup, side=sig.side, entry=sig.entry, stop=sig.stop,
                          target=sig.target, rr=round(sig.rr, 2), reasons=sig.reasons, taken=False)
             self.count(coin, "found")
-            if price and self.book.can_open(sig, coin):
+            ok, est = True, None
+            if price and self.book.can_open(sig, coin) and self.brain is not None:
+                try:
+                    ok, why, est = self.brain.judge(coin, sig, feats, now)
+                except Exception as e:                    # the brain must never stop the bot from trading
+                    ok, est = True, dict(state="error", text=f"brain error: {type(e).__name__}: {e}")
+                if not ok:
+                    self.brain.stats["skipped"] += 1
+            if price and not ok:
+                entry["skip"] = why
+            elif price and self.book.can_open(sig, coin):
                 pos = self.book.enter(sig, price, now, coin)
                 entry["taken"] = pos is not None
                 if pos:
                     pos["rules_ver"] = self.rules_ver     # which version of the settings took this trade
                     pos["features"] = feats               # the setup's numbers when it was taken (Patterns tab)
+                    if est is not None:
+                        pos["brain"] = est                # the brain's odds of target / stop at entry (trade review)
+                    self.memory.add(coin, sig, "taken", "taken", feats, self.rules_ver, price, now)
                     self.count(coin, "taken")
                     print(f"{time.strftime('%I:%M:%S %p')}  {self.name.upper()}: opened {coin} {sig.setup} {sig.side} at "
                           f"${C.fp(pos['entry'], coin)}  stop ${C.fp(sig.stop, coin)}  target ${C.fp(sig.target, coin)}  "
@@ -875,7 +890,26 @@ class PaperBot:
         return True
 
     def manage_open(self, coin, ctx, i, now, price):
-        """Bots that manage trades (Smart Exits, Breakeven) re-judge this coin's open trades on each 5m close."""
+        """Bots that manage trades (Smart Exits, Breakeven) re-judge this coin's open trades on each 5m close;
+        then a bot's brain checks whether to bank the profit (similar past trades usually came back to the stop)."""
+        self._manage_rules(coin, ctx, i, now, price)
+        if self.brain is None:
+            return
+        for p in [p for p in self.book.open if strat.coin_of(p) == coin]:
+            try:
+                why = self.brain.exit_check(p, price or float(ctx.c[i]), now)
+            except Exception:
+                traceback.print_exc()
+                continue
+            if why:
+                x = self.book.exit(p, price or float(ctx.c[i]), now, "managed exit")
+                x["exit_note"] = why
+                print(f"{time.strftime('%I:%M:%S %p')}  {self.name.upper()}: closed {coin} {x['setup']} {x['side']} early "
+                      f"at ${C.fp(x['exit'], coin)} {x['r']:+.2f}R - {why}")
+                self.log("close", coin, f"closed {x['setup'].lower()} {x['side']} early at ${C.fp(x['exit'], coin)} - "
+                         f"{why} {x['r']:+.2f}R (${x['pnl']:+,.2f})", x["exit_time"])
+
+    def _manage_rules(self, coin, ctx, i, now, price):
         if not hasattr(self.rules, "manage_candle"):
             return
         for p in [p for p in self.book.open if strat.coin_of(p) == coin]:
@@ -1008,7 +1042,8 @@ def journal_data(coin=None):
                             events=list(b.events), funnel=json.loads(json.dumps(b.funnel)), rules_ver=b.rules_ver,
                             versions=dict(b.versions), enabled=b.enabled, settings=bot_settings(k, b.cfg),
                             control="b3" if k in CLONE_KEYS else None,
-                            shadows=b.memory.finished(), shadows_open=list(b.memory.open)))
+                            shadows=b.memory.finished(), shadows_open=list(b.memory.open),
+                            brain=b.brain.summary() if b.brain is not None else None))
     return journal.dashboard(raw, coin, now=int(time.time() * 1000))
 
 
@@ -1033,13 +1068,14 @@ def make_bots():
     return {
         # Bot 1 was retired; its old trades stay in data/paper/account.json (old Bot 3: rsi_timing_account.json)
         "b2": PaperBot("b2", "VWAP Reversion", strat_vwap, strat_vwap.CONFIG, strat_vwap.SETUPS, "vwap_account.json",
-                       needs_futures=False),
+                       needs_futures=False, brain=True),
         # Project = your own strategy (project.py): reaction reversals + trend continuation, learned RSI timing + delta
         "b3": PaperBot("b3", "Project", proj, proj.CONFIG, proj.SETUPS, "project_account.json", needs_futures=True,
                        timing_cfg={}),
         # the experiment: copies of Project (b3 = the control group), each with one extra rule (project_clones.py).
         # Each has its own $10,000 paper account so the results compare fairly.
-        **{k: PaperBot(k, r.NAME, r, r.CONFIG, r.SETUPS, fname, needs_futures=True, timing_cfg={})
+        # Every bot except Project has a brain (trade_brain.py) that uses its memory for entries and exits.
+        **{k: PaperBot(k, r.NAME, r, r.CONFIG, r.SETUPS, fname, needs_futures=True, timing_cfg={}, brain=True)
            for k, r, fname, _, _ in clones.CLONES},
     }
 

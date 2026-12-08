@@ -143,7 +143,7 @@ check("patterns: 20,000 outcomes are worked out quickly", ms < 3000, f"{ms:.0f} 
 src = open(_setup.ROOT / "terminal.py").read()
 check("terminal: every new trade carries its snapshot", 'pos["features"] = feats' in src)
 check("terminal: skipped setups AND setups a copy's extra rule turned down are followed",
-      src.count("self.memory.add(") == 2 and '"blocked", self.features_of(' in src)
+      src.count("self.memory.add(") == 3 and '"blocked", self.features_of(' in src and "entry[\"skip\"], journal.skip_kind(" in src)
 check("terminal: shadow trades are moved forward in the bot's loop", "self.memory.step(self.candles_1m, now)" in src)
 check("terminal: the snapshot is taken after the decision, from the same candle (no effect on it)",
       src.index("for sig in ctx.evaluate(i):") < src.index("feats = self.features_of(ctx, i, sig, d)") < src.index("self.book.can_open(sig, coin)"))
