@@ -1,0 +1,357 @@
+"""
+fetch_candles.py - pull BTC candle history through CCXT, save it, and chart it.
+
+Usage:
+    Double-click this file, or run:  python fetch_candles.py
+    (missing libraries install themselves on the first run)
+    python fetch_candles.py                       # 1m to 1w candles (1m: 7 days, 15m-4h: 1 year, 1d/1w: 5 years)
+    python fetch_candles.py --exchange coinbase --symbol BTC/USD    # if Binance is blocked where you are
+
+Run it again any time: it only downloads candles newer than what's already saved.
+Output goes to ./data/<exchange>_<symbol>_<timeframe>.parquet plus a chart.html.
+No API key needed - candles are public market data.
+"""
+
+import argparse
+import subprocess
+import threading
+import time
+import sys
+import traceback
+from pathlib import Path
+
+# Install the needed libraries automatically if they're missing.
+try:
+    import ccxt
+    import pandas as pd
+    import pyarrow  # noqa: F401
+    import plotly  # noqa: F401
+except ImportError:
+    print("Installing the libraries this script needs (one time only)...")
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "ccxt", "pandas", "pyarrow", "plotly"])
+    import ccxt
+    import pandas as pd
+
+HERE = Path(__file__).resolve().parent      # save next to this script, wherever it's run from
+DATA_DIR = HERE / "data"
+TIMEFRAMES = ["1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w"]
+# How much history to keep per timeframe (small candles = lots of rows, so less history).
+HISTORY_DAYS = {"1m": 7, "5m": 60, "15m": 365, "30m": 365, "1h": 365, "4h": 365, "1d": 1825, "1w": 1825}
+# If the exchange doesn't offer a timeframe, build it from a smaller one.
+BUILD_FROM = {"4h": "1h", "1w": "1d", "30m": "15m", "1d": "1h"}
+WEEK_MS = 7 * 86_400_000
+MONDAY_OFFSET = 4 * 86_400_000          # epoch was a Thursday; weekly candles start Monday 00:00 UTC
+COLUMNS = ["timestamp", "open", "high", "low", "close", "volume"]
+NO_OLDER = set()          # (exchange, symbol, timeframe) with no history before what we have
+
+# ---- one shared request pace per exchange ----
+# Several threads talk to the same exchange (Coinbase: one candle thread per coin + its order-book thread).
+# CCXT paces each connection on its own (and allows Coinbase ~29 requests/s), but Coinbase only allows
+# ~10/s per computer for public data - so every connection to an exchange shares one pacer instead.
+SAFE_RATE = {"coinbase": 6.0, "coinbaseexchange": 5.0}     # requests per second, well under the exchange's limit
+PACERS = {}
+_PACER_LOCK = threading.Lock()
+
+
+class Pacer:
+    def __init__(self, name, per_second):
+        self.name, self.gap = name, 1.0 / per_second
+        self.lock, self.next_t, self.cool_until, self.warned = threading.Lock(), 0.0, 0.0, 0.0
+
+    def wait(self, cost=None):
+        with self.lock:
+            now = time.time()
+            t = max(now, self.next_t, self.cool_until)
+            self.next_t = t + self.gap
+        if t > now:
+            time.sleep(t - now)
+
+    def cool(self, seconds, why=""):
+        """The exchange said 'too fast': every thread using it pauses together, then carries on."""
+        with self.lock:
+            self.cool_until = max(self.cool_until, time.time() + seconds)
+            say = time.time() - self.warned > 60
+            if say:
+                self.warned = time.time()
+        if say:
+            print(f"{time.strftime('%I:%M:%S %p')}  {self.name} asked us to slow down{why} - pausing {seconds:.0f}s, "
+                  f"then continuing (no data lost)")
+
+
+def pace(exchange):
+    """Make this connection share its exchange's pacer. Safe to call more than once."""
+    with _PACER_LOCK:
+        p = PACERS.get(exchange.id)
+        if p is None:
+            own = max(1, getattr(exchange, "rateLimit", 100) or 100) / 1000
+            rate = min(SAFE_RATE.get(exchange.id, 1 / own), 1 / own)
+            p = PACERS[exchange.id] = Pacer(getattr(exchange, "name", exchange.id), rate)
+    exchange.rateLimit = max(exchange.rateLimit or 0, p.gap * 1000)
+    exchange.throttle = p.wait
+    exchange.pacer = p
+    return exchange
+
+
+def cool_down(exchange, seconds, why=""):
+    p = getattr(exchange, "pacer", None)
+    if p:
+        p.cool(seconds, why)
+    else:
+        time.sleep(seconds)
+
+
+def ohlcv(exchange, symbol, timeframe, since=None, limit=None, tries=8):
+    """fetch_ohlcv that waits and retries (same page) when the exchange is busy or rate-limits us,
+    so a long first download keeps its progress instead of starting over."""
+    for i in range(tries):
+        try:
+            return exchange.fetch_ohlcv(symbol, timeframe, since=since, limit=limit)
+        except ccxt.NetworkError as e:          # includes RateLimitExceeded / timeouts / exchange busy
+            if i == tries - 1:
+                raise
+            cool_down(exchange, min(30, 3 * (i + 1)), f" ({symbol} {timeframe} candles)" if isinstance(e, ccxt.RateLimitExceeded) else "")
+
+
+def make_exchange(name: str) -> ccxt.Exchange:
+    exchange = pace(getattr(ccxt, name)({"enableRateLimit": True}))  # shared pace per exchange
+    exchange.load_markets()
+    return exchange
+
+
+def file_for(exchange_id: str, symbol: str, timeframe: str) -> Path:
+    safe = symbol.replace("/", "-").replace(":", "_")
+    return DATA_DIR / f"{exchange_id}_{safe}_{timeframe}.parquet"
+
+
+def fetch_history(exchange, symbol, timeframe, since_ms, quiet=False, stop_ms=None):
+    """Page forward from since_ms until we reach the present (or stop_ms)."""
+    tf_ms = exchange.parse_timeframe(timeframe) * 1000
+    rows, cursor = [], since_ms
+    while True:
+        batch = ohlcv(exchange, symbol, timeframe, since=cursor, limit=1000)
+        end = stop_ms or exchange.milliseconds()
+        if not batch:
+            # nothing in this window (before the coin was listed, or a quiet stretch / exchange outage):
+            # step past it instead of giving up, so the recent candles still get downloaded
+            cursor += 300 * tf_ms                 # Coinbase's page size - never skips past real candles
+            if cursor + tf_ms >= end:
+                break
+            continue
+        rows += batch
+        last = batch[-1][0]
+        if not quiet:
+            print(f"  {timeframe}: {len(rows):>6} candles, up to {pd.to_datetime(last, unit='ms')}", end="\r")
+        if last + tf_ms >= end:
+            break
+        cursor = max(cursor + tf_ms, last + tf_ms)
+    if not quiet:
+        print()
+    return rows
+
+
+def update(exchange, symbol, timeframe, days, quiet=False):
+    path = file_for(exchange.id, symbol, timeframe)
+    old = pd.read_parquet(path) if path.exists() else pd.DataFrame(columns=COLUMNS)
+
+    days = days or HISTORY_DAYS.get(timeframe, 365)
+    tf_ms = exchange.parse_timeframe(timeframe) * 1000
+    target_start = exchange.milliseconds() - days * 24 * 60 * 60 * 1000
+    parts = [old]
+    if len(old):
+        key = (exchange.id, symbol, timeframe)
+        if int(old["timestamp"].min()) > target_start + tf_ms and key not in NO_OLDER:   # history shorter than wanted
+            older = fetch_history(exchange, symbol, timeframe, target_start, quiet,
+                                  stop_ms=int(old["timestamp"].min()))
+            parts.append(pd.DataFrame(older, columns=COLUMNS))
+            if not any(r[0] < int(old["timestamp"].min()) for r in older):
+                NO_OLDER.add(key)          # the exchange has nothing older (coin listed later) - stop asking this run
+        since = int(old["timestamp"].max()) + 1     # resume where we left off
+    else:
+        since = target_start
+
+    parts.append(pd.DataFrame(fetch_history(exchange, symbol, timeframe, since, quiet), columns=COLUMNS))
+    got = [p for p in parts if len(p)]
+    if not got:                                   # the exchange sent nothing (yet) - an empty file, not a crash
+        df = pd.DataFrame({c: pd.Series(dtype="int64" if c == "timestamp" else "float64") for c in COLUMNS})
+    else:
+        df = pd.concat(got).drop_duplicates("timestamp").sort_values("timestamp")
+
+    # Drop the candle that is still forming - using it would leak future info into backtests.
+    df = df[df["timestamp"] + tf_ms <= exchange.milliseconds()].reset_index(drop=True)
+
+    DATA_DIR.mkdir(exist_ok=True)
+    df.to_parquet(path, index=False)
+    if not quiet:
+        print(f"  saved {len(df)} closed candles -> {path}")
+    return df
+
+
+def resample(base: pd.DataFrame, tf_ms: int) -> pd.DataFrame:
+    """Combine small candles into bigger ones (4h buckets start at 00:00, 04:00, ... UTC;
+    weekly candles start Monday 00:00 UTC)."""
+    df = base.copy()
+    off = MONDAY_OFFSET if tf_ms == WEEK_MS else 0
+    df["bucket"] = (df["timestamp"] - off) // tf_ms * tf_ms + off
+    out = df.groupby("bucket").agg(open=("open", "first"), high=("high", "max"), low=("low", "min"),
+                                   close=("close", "last"), volume=("volume", "sum")).reset_index()
+    return out.rename(columns={"bucket": "timestamp"})[COLUMNS]
+
+
+def build_from(base: pd.DataFrame, exchange, symbol, timeframe, base_tf, quiet=False):
+    """Make bigger candles (e.g. 4h) from smaller ones (e.g. 1h) when the exchange doesn't offer them."""
+    tf_ms = exchange.parse_timeframe(timeframe) * 1000
+    out = resample(base, tf_ms)
+    out = out[out["timestamp"] + tf_ms <= exchange.milliseconds()]   # only finished candles
+    if len(out) and base["timestamp"].min() > out["timestamp"].iloc[0]:
+        out = out.iloc[1:]                                            # first bucket may be partial
+    out = out.reset_index(drop=True)
+    path = file_for(exchange.id, symbol, timeframe)
+    out.to_parquet(path, index=False)
+    if not quiet:
+        print(f"  {exchange.id} has no {timeframe} candles - built {len(out)} from {base_tf} -> {path}")
+    return out
+
+
+def with_live_candle(exchange, symbol, frames):
+    """For the chart only: add the candle that's still forming, so you see the current price.
+    One request (the latest 1-minute candles); every bigger timeframe's forming candle is built from 1-minute
+    candles, so refreshing the chart costs 1 request instead of 6. (Saved files never include it.)"""
+    live = pd.DataFrame(ohlcv(exchange, symbol, "1m", limit=3, tries=2), columns=COLUMNS)
+    base = frames.get("1m")
+    m1 = pd.concat([d for d in (base, live) if d is not None and len(d)]) if (len(live) or (base is not None and len(base))) \
+        else pd.DataFrame(columns=COLUMNS)
+    if len(m1):
+        m1 = m1.drop_duplicates("timestamp", keep="last").sort_values("timestamp").reset_index(drop=True)
+    shown = {}
+    for tf, df in frames.items():
+        if tf == "1m":
+            shown[tf] = m1
+            continue
+        tf_ms = exchange.parse_timeframe(tf) * 1000
+        start = int(df["timestamp"].max()) + tf_ms if df is not None and len(df) else 0
+        recent = m1[m1["timestamp"] >= start] if len(m1) else m1
+        if not len(recent):
+            shown[tf] = df
+            continue
+        forming = resample(recent, tf_ms)
+        parts = [d for d in (df, forming) if d is not None and len(d)]
+        shown[tf] = pd.concat(parts).drop_duplicates("timestamp", keep="last").sort_values("timestamp").reset_index(drop=True)
+    return shown
+
+def chart(frames, symbol, refresh_seconds=None, out=HERE / "chart.html"):
+    import plotly.graph_objects as go
+    from plotly.subplots import make_subplots
+
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, row_heights=[0.75, 0.25], vertical_spacing=0.03)
+    tfs = list(frames)
+    for i, tf in enumerate(tfs):
+        df = frames[tf].tail(300).copy()
+        df["time"] = pd.to_datetime(df["timestamp"], unit="ms", utc=True)
+        first = i == 0
+        fig.add_trace(go.Candlestick(x=df["time"], open=df["open"], high=df["high"], low=df["low"],
+                                     close=df["close"], name=tf, visible=first), row=1, col=1)
+        fig.add_trace(go.Bar(x=df["time"], y=df["volume"], name=f"{tf} volume", visible=first,
+                             marker_color="#5b8def"), row=2, col=1)
+
+    last = frames[tfs[0]].iloc[-1]
+    updated = pd.Timestamp.now(tz="America/Chicago").strftime("%I:%M:%S %p")
+    buttons = [dict(label=tf, method="update",
+                    args=[{"visible": [t == tf for t in tfs for _ in (0, 1)]}])
+               for tf in tfs]
+    fig.update_layout(
+        title=f"{symbol}  ${last['close']:,.2f}   ·   updated {updated} CT",
+        template="plotly_dark", xaxis_rangeslider_visible=False, showlegend=False, height=780,
+        updatemenus=[dict(type="buttons", direction="right", x=0, y=1.08, buttons=buttons)],
+        uirevision="keep",
+    )
+
+    # Remember which timeframe button you picked across the auto-refreshes.
+    remember = """
+    var gd = document.getElementById('{plot_id}');
+    var n = %d, KEY = 'chart_tf';
+    function show(i) {
+      var vis = []; for (var t = 0; t < n; t++) { vis.push(t === i, t === i); }
+      Plotly.update(gd, {visible: vis}, {'updatemenus[0].active': i});
+    }
+    try { var saved = parseInt(localStorage.getItem(KEY)); if (saved > 0 && saved < n) show(saved); } catch (e) {}
+    gd.on('plotly_buttonclicked', function (ev) {
+      try { localStorage.setItem(KEY, ev.active); } catch (e) {}
+    });
+    """ % len(tfs)
+
+    html = fig.to_html(include_plotlyjs="cdn", post_script=remember)
+    if refresh_seconds:
+        html = html.replace("<head>", f'<head><meta http-equiv="refresh" content="{refresh_seconds}">', 1)
+    Path(out).write_text(html, encoding="utf-8")
+    return out
+
+
+def refresh_all(exchange, symbol, days, quiet=False):
+    frames = {}
+    for tf in TIMEFRAMES:
+        if not quiet:
+            print(f"{exchange.id} {symbol} {tf}")
+        if tf in exchange.timeframes:
+            frames[tf] = update(exchange, symbol, tf, days, quiet=quiet)
+        else:
+            base = BUILD_FROM[tf]
+            frames[tf] = build_from(frames[base], exchange, symbol, tf, base, quiet=quiet)
+    return frames
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--exchange", default="binanceusdm", help="ccxt id: binanceusdm, bybit, coinbase, ...")
+    p.add_argument("--symbol", default="BTC/USDT:USDT", help="perp on Binance/Bybit; BTC/USD on Coinbase")
+    p.add_argument("--days", type=int, default=None, help="override history length (default: per timeframe)")
+    p.add_argument("--every", type=int, default=60, help="seconds between updates")
+    p.add_argument("--once", action="store_true", help="update once and exit instead of running live")
+    args = p.parse_args()
+
+    try:
+        exchange = make_exchange(args.exchange)
+    except ccxt.NetworkError as e:   # includes geo-blocks (HTTP 451) and connection failures
+        print(f"Couldn't reach {args.exchange} ({type(e).__name__}).")
+        if args.exchange == "coinbase":
+            raise SystemExit("Coinbase didn't answer either - check your internet connection.")
+        print("Binance/Bybit block some countries, including the US. Switching to Coinbase BTC/USD...")
+        args.exchange, args.symbol = "coinbase", "BTC/USD"
+        try:
+            exchange = make_exchange(args.exchange)
+        except ccxt.NetworkError:
+            raise SystemExit("Coinbase didn't answer either - check your internet connection.")
+
+    frames = refresh_all(exchange, args.symbol, args.days)
+    chart(with_live_candle(exchange, args.symbol, frames), args.symbol,
+          refresh_seconds=None if args.once else args.every)
+    if args.once:
+        print("\nDone! Open chart.html (in the same folder as this script) to see the chart.")
+        return
+
+    print(f"\nLIVE: updating every {args.every} seconds. Open chart.html - it refreshes itself.")
+    print("Leave this window open. Close it (or press Ctrl+C) to stop.\n")
+    while True:
+        time.sleep(args.every)
+        try:
+            frames = refresh_all(exchange, args.symbol, args.days, quiet=True)
+            shown = with_live_candle(exchange, args.symbol, frames)
+            chart(shown, args.symbol, refresh_seconds=args.every)
+            price = shown[TIMEFRAMES[0]]["close"].iloc[-1]
+            print(f"{time.strftime('%I:%M:%S %p')}  BTC ${price:,.2f}  "
+                  f"({len(frames[TIMEFRAMES[0]])} closed {TIMEFRAMES[0]} candles saved)")
+        except (ccxt.NetworkError, ccxt.ExchangeError) as e:
+            print(f"{time.strftime('%I:%M:%S %p')}  hiccup ({type(e).__name__}), trying again next minute")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nStopped.")
+    except SystemExit as e:
+        if e.code not in (None, 0):
+            print(f"\n{e.code}")
+    except Exception:
+        print("\nSomething went wrong. Copy everything below and send it to Claude:\n")
+        traceback.print_exc()
+    input("\nPress Enter to close this window...")

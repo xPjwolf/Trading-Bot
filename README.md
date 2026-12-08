@@ -1,0 +1,72 @@
+# Crypto Terminal
+
+A live trading terminal for **BTC, ETH, SOL and ZEC**, running locally in your browser.
+
+- Charts with RSI, futures delta, open interest, funding and liquidations.
+- Order books combined from Coinbase, Kraken, Bitstamp and Gemini, with a liquidity heatmap.
+- Two **paper-trading** bots, **VWAP Reversion** and **Project**. They share one fake-money account across all coins.
+- A trade journal, and a backtester.
+
+> Paper trading only. No real orders are placed, and no exchange login is needed.
+
+## Files
+
+| File | What it does |
+|---|---|
+| `terminal.py` | **Start here.** Runs the terminal: data collection, bots, and the web page at http://localhost:8765 |
+| `coins.py` | The coin list and per-coin settings (price steps, order-book sizes) |
+| `fetch_candles.py` | Downloads and updates candles, and paces requests so exchanges don't block you |
+| `record_orderbook.py` | Records order-book snapshots for each exchange |
+| `open_interest.py` | Futures data from Coinalyze: open interest, funding, liquidations, buy/sell volume |
+| `strategy.py` | Shared bot engine: the paper account, fees, slippage, stops and targets |
+| `project.py` | The **Project** strategy: reversals and continuations at 15m+ levels and imbalances |
+| `rsi_timing.py` | Project's learned RSI-turn timing and range detection |
+| `strategy_vwap.py` | The **VWAP Reversion** strategy |
+| `journal.py` | The trade journal page: every trade's reasoning, entry/exit and what went right or wrong |
+| `backtest.py` | Tests the strategies on saved history and writes `backtest_report.html` |
+| `backup_data.py` | Zips your `data/` folder into `backups/` |
+
+## Setup (once per computer)
+
+1. Install Python 3.11 or newer from python.org, and tick **"Add Python to PATH"** during install.
+2. In this folder, run:
+   ```
+   python -m pip install -r requirements.txt
+   ```
+3. **Coinalyze key (for the futures data).** Create a file named `coinalyze_key.txt` in this folder and paste only your key into it.
+   - It is listed in `.gitignore`, so it never goes to GitHub.
+   - Don't paste it into chats or share it.
+4. Run:
+   ```
+   python terminal.py
+   ```
+   The browser opens by itself. New coins take a few minutes to download the first time.
+
+## What is NOT on GitHub (and why)
+
+`.gitignore` keeps these files on your computer only:
+
+- `coinalyze_key.txt` and any other key or secret files. **Never upload these, even to a private repo.**
+- `data/`: candles, order books, futures data, and your paper accounts and journal. It's too big and grows daily, so back it up with `python backup_data.py` instead.
+- `backups/`, which holds the backup zips.
+- Generated files (`chart.html`, `backtest_report.html`, `backtest_trades.csv`) and Python cache files.
+- Windows duplicate downloads, like `fetch_candles (2).py`.
+
+If you ever use exchange API keys, never turn on **withdrawals** for them.
+
+## Backing up your data
+
+```
+python backup_data.py
+```
+This saves `backups/data-<date>.zip` and keeps the newest 10. Copy the newest one to OneDrive, Google Drive or a USB stick.
+
+To restore, unzip it into this folder so the `data/` folder comes back.
+
+## Updating the code (GitHub Desktop)
+
+1. Replace the changed `.py` files in this folder.
+2. In GitHub Desktop, the **Changes** tab lists exactly what changed. Check that `coinalyze_key.txt` and `data/` are **not** in the list.
+3. Type a short summary, like "fix SOL chart", then click **Commit to main**, then **Push origin**.
+
+To go back to an older version: **History** tab → right-click a commit → **Revert changes in commit**.

@@ -1,0 +1,43 @@
+# ============================================================
+#  What stays OFF GitHub (everything else in this folder is uploaded)
+# ============================================================
+
+# --- Secrets: never upload, not even to a private repo ---
+coinalyze_key.txt
+*_key.txt
+*.key
+*.pem
+.env
+.env.*
+secrets*
+api_keys*
+
+# --- Your data: too big, grows every day, back it up with backup_data.py instead ---
+# (candles, order books, futures data, and the paper trading accounts / trade journal)
+data/
+
+# --- Backup zips made by backup_data.py ---
+backups/
+*.zip
+
+# --- Files the scripts regenerate every run ---
+chart.html
+backtest_report.html
+backtest_trades.csv
+
+# --- Windows duplicate downloads, e.g. "fetch_candles (2).py" ---
+* (1).*
+* (2).*
+* (3).*
+* (4).*
+* (5).*
+
+# --- Python / system clutter ---
+__pycache__/
+*.pyc
+.venv/
+venv/
+.ipynb_checkpoints/
+Thumbs.db
+desktop.ini
+.DS_Store
