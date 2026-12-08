@@ -22,9 +22,9 @@ diff = subprocess.run(["git", "diff", "--stat", "HEAD", "--", "project.py", "rsi
                       capture_output=True, text=True).stdout.strip()
 check("Project (the control group) files are unchanged", diff == "", diff)
 names = [r.NAME for _, r, _, _, _ in X.CLONES]
-check("four copies named after their extra rule, plus the Learned Filter", names == ["Project + Smart Exits", "Project + Breakeven",
-      "Project + Trendlines", "Project + Floors/Ceilings", "Project + Learned Filter"], names)
-check("each copy has its own paper account file", len({f for _, _, f, _, _ in X.CLONES} | {"project_account.json"}) == 6)
+check("copies named after their extra rule (plus the Learned Filter and AMD)", names == ["Project + Smart Exits", "Project + Breakeven",
+      "Project + Trendlines", "Project + Floors/Ceilings", "Project + Learned Filter", "Project + AMD"], names)
+check("each copy has its own paper account file", len({f for _, _, f, _, _ in X.CLONES} | {"project_account.json"}) == len(X.CLONES) + 1)
 check("copies keep Project's entry settings (risk, R:R, max trades)", all(
     all(r.CONFIG[k] == P.CONFIG[k] for k in ("risk_pct", "min_rr", "default_rr", "max_open", "max_hold_h", "fee_pct", "slippage_pct"))
     for _, r, _, _, _ in X.CLONES))
@@ -33,7 +33,7 @@ src = open(_setup.ROOT / "terminal.py").read()
 ctx_call = src[src.index("ctx = self.rules.Context(c5, c15"):]
 ctx_call = ctx_call[:ctx_call.index(")\n")]
 check("terminal hands each bot its OWN settings when it judges a candle", "cfg=self.cfg" in ctx_call, ctx_call[-60:])
-check("terminal runs all the copies", "clones.CLONES" in src and all(k in src for k in ('data-b="b4"', 'data-b="b5"', 'data-b="b6"', 'data-b="b7"', 'data-b="b8"')))
+check("terminal runs all the copies", "clones.CLONES" in src and all(k in src for k in ('data-b="b4"', 'data-b="b5"', 'data-b="b6"', 'data-b="b7"', 'data-b="b8"', 'data-b="b9"')))
 
 # ---------- R helpers ----------
 b, pos = make_pos()

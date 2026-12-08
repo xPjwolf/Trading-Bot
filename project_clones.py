@@ -18,12 +18,24 @@ results can be compared side by side.
   Project + Floors/Ceilings  Project's entry rules PLUS: the reaction must happen at a higher-timeframe floor or
                              ceiling (4h / daily swing levels, grouped when they line up). Then it scales down and
                              enters on the 5m exactly like Project.
+  Project + AMD              Project finds the trade, but this copy doesn't enter yet. AMD = Accumulation,
+                             Manipulation, Distribution ("power of three"): price ranges (accumulation), then a quick
+                             push the WRONG way takes out the stops beyond the range (manipulation, a stop hunt), then
+                             the real move starts (distribution). So it waits for that stop hunt below the range (above
+                             it for shorts), checks Project's trade is still good (target not reached, RSI turn,
+                             delta, reward:risk with the stop beyond the hunt), and enters when price turns back and
+                             breaks the last 3 candles' highs (lows for shorts). If price just keeps going through the
+                             range (3 closes beyond it, or too deep), that was a real breakdown, not a hunt: the setup
+                             is dropped. If a trade is stopped out, it watches whether
+                             the stop-out was another hunt (price closes back inside within 3 candles) and re-enters
+                             once if the trade is still good; if not, it avoids that direction.
 
 Every adjustable number is in the TUNING blocks below (one per bot), with a plain note on each.
 Stops managed by these bots only ever TIGHTEN (never widen), so a loss is never bigger than the planned 1R and R
 stays comparable with Project. R is always measured against the risk at entry.
 """
 
+import copy
 import types
 
 import numpy as np
@@ -79,6 +91,19 @@ FLOORS = dict(
 LEARNED_FILTER = dict(
     lf_wait_min=30,            # waiting for a better entry (memory's call): give up after 30 minutes
     lf_uses_project_memory=True,   # learn from Project's taken + skipped setups too (same signals, twice the evidence)
+)
+
+AMD = dict(
+    amd_acc_bars=6,            # the accumulation range = highs/lows of the last 6 five-minute candles when Project finds
+                               # the trade (30 min: the reaction and the candles around it)
+    amd_wait_bars=36,          # wait up to 36 five-minute candles (3h) for the stop hunt, else forget the setup
+    amd_sweep_min_atr=0.1,     # a stop hunt = trading at least 0.1 x the 5m ATR beyond the range
+    amd_max_sweep_atr15=1.5,   # ...but more than 1.5 x the 15m ATR beyond it is a real move, not a hunt
+    amd_reclaim_bars=3,        # 3 five-minute closes in a row beyond the range = real breakdown/breakout, not a hunt
+    amd_dist_bars=12,          # after the hunt, the turn (distribution) must start within 12 candles (1h)
+    amd_struct_bars=3,         # distribution starts = a 5m close beyond the highs (longs) / lows (shorts) of the last 3
+    amd_max_reentries=1,       # after a stop-out that was a hunt, re-enter at most once per setup
+    amd_block_h=4,             # after a stop-out that wasn't a hunt (or a re-entry stopped too), no new trades that way for 4h
 )
 
 
@@ -580,6 +605,265 @@ class FloorsContext(P.Context):
 
 
 # =====================================================================================================================
+# 5) Project + AMD (accumulation, manipulation, distribution)
+# =====================================================================================================================
+class AMDContext(P.Context):
+    """Project finds the trade; this copy waits for the stop hunt (manipulation), re-checks the trade, and enters when
+    price starts the real move (distribution). Its state lives in the per-coin memory next to Project's watches:
+    mem["amd"] (setups being followed), mem["amd_block"] (side -> no new trades that way until), mem["trades"] (this
+    coin's recent trades, put there by the terminal before every candle - how it learns about a stop-out)."""
+
+    PHASES = {"acc": "waiting for the stop hunt", "sweep": "stop hunt seen - waiting for the turn",
+              "entered": "in the trade", "stopped": "stopped out - was it a hunt?"}
+
+    def _extra(self):
+        self.mem.setdefault("amd", [])
+        self.mem.setdefault("amd_block", {})
+        self.mem.setdefault("amd_last_t", None)
+        self.mem.setdefault("trades", [])
+        self.amd_cards = []
+
+    # ---- helpers (long/short mirrored: "beyond" = further in the losing direction of the trade) ----
+    @staticmethod
+    def _past(side, a, b):
+        """True if price a is beyond level b on the losing side (below for longs, above for shorts)."""
+        return a < b if side == "long" else a > b
+
+    def _far(self, side, j):
+        return float(self.l[j]) if side == "long" else float(self.h[j])
+
+    def _new_setup(self, i, sig):
+        k = self.cfg["amd_acc_bars"]
+        a = max(0, i - k + 1)
+        lo, hi = float(self.l[a:i + 1].min()), float(self.h[a:i + 1].max())
+        t_close = int(self.t5[i]) + M5
+        return dict(id=self._new_id(), setup=sig.setup, side=sig.side, found_t=t_close, plan_entry=sig.entry,
+                    plan_stop=sig.stop, target=sig.target, reasons=dict(sig.reasons), acc_lo=lo, acc_hi=hi,
+                    edge=lo if sig.side == "long" else hi, until=t_close + self.cfg["amd_wait_bars"] * M5,
+                    trend=self.trend(int(self.t5[i])), phase="acc", sweep=None, sweep_t=None, beyond=0, reentries=0,
+                    entry_t=None, note="")
+
+    def _block(self, side, t, why, s=None):
+        self.mem["amd_block"][side] = t + self.cfg["amd_block_h"] * H
+        if s is not None:
+            s["phase"], s["note"] = "done", why
+
+    def _walk(self, s, j):
+        """Move one setup forward by candle j (no entries here)."""
+        cfg, side = self.cfg, s["side"]
+        t0 = int(self.t5[j])
+        t_close = t0 + M5
+        if t_close <= s["found_t"] or s["phase"] in ("done", "entered"):
+            return
+        h, l, c = float(self.h[j]), float(self.l[j]), float(self.c[j])
+        if s["phase"] == "stopped":
+            if t_close <= s["stop_t"]:
+                return
+            s["phase"], s["sweep"], s["sweep_t"], s["beyond"] = "sweep", self._far(side, j), t0, 0
+            # the level the hunt went through is the trade's stop: price must close back inside it
+        if s["phase"] == "acc":
+            if (h >= s["target"]) if side == "long" else (l <= s["target"]):
+                s["phase"], s["note"] = "done", "went to the target without a stop hunt"
+                return
+            if t_close > s["until"]:
+                s["phase"], s["note"] = "done", "no stop hunt in time"
+                return
+            far = self._far(side, j)
+            if self._past(side, far, s["edge"] - (1 if side == "long" else -1) * cfg["amd_sweep_min_atr"] * float(self.atr[j])):
+                s["phase"], s["sweep"], s["sweep_t"], s["beyond"] = "sweep", far, t0, 0
+            else:                                         # still accumulating: the range can stretch away from the edge
+                s["acc_hi"], s["acc_lo"] = max(s["acc_hi"], h), min(s["acc_lo"], l)
+                return
+        # phase "sweep": follow the hunt
+        far = self._far(side, j)
+        if self._past(side, far, s["sweep"]):
+            s["sweep"] = far
+        deep = abs(s["sweep"] - s["edge"])
+        # not a hunt but a real move: before an entry the setup is just dropped; after a stop-out (re-entry watch)
+        # that direction is also avoided for a while - as you asked
+        end = (lambda why: self._block(side, t_close, why + " - avoiding this direction", s)) if s["reentries"] else \
+              (lambda why: s.update(phase="done", note=why))
+        if deep > cfg["amd_max_sweep_atr15"] * self.atr15_at(t_close):
+            end(f"pushed {fp(deep)} through the {'stop' if s['reentries'] else 'range'} - a real move, not a stop hunt")
+            return
+        s["beyond"] = s["beyond"] + 1 if self._past(side, c, s["edge"]) else 0
+        if s["beyond"] >= cfg["amd_reclaim_bars"]:
+            end(f"{cfg['amd_reclaim_bars']} closes beyond the {'stop' if s['reentries'] else 'range'} - a real "
+                f"{'breakdown' if side == 'long' else 'breakout'}, not a stop hunt")
+            return
+        if (t_close - s["sweep_t"]) // M5 > cfg["amd_dist_bars"]:
+            if s["reentries"]:                            # stopped out and price never turned: avoid this direction
+                self._block(side, t_close, "stopped out and price never turned - avoiding this direction", s)
+            else:
+                s["phase"], s["note"] = "done", "price never turned after the stop hunt"
+            return
+        if (h >= s["target"]) if side == "long" else (l <= s["target"]):
+            s["phase"], s["note"] = "done", "reached the target without us"
+
+    def _judge_amd(self, i, s):
+        """Checklist for one setup on candle i (the distribution entry) + the signal if everything passes."""
+        cfg, side = self.cfg, s["side"]
+        short = side == "short"
+        t0 = int(self.t5[i])
+        t_close = t0 + M5
+        o, h, l, c = (float(x[i]) for x in (self.o, self.h, self.l, self.c))
+        checks = [_chk("Project found the trade", True, f"{s['setup'].lower()} {side} at {base.time_utc(s['found_t'])} UTC "
+                       f"- plan {fp(s['plan_entry'])}, stop {fp(s['plan_stop'])}, target {fp(s['target'])}")]
+        hunted = s["phase"] == "sweep"
+        checks.append(_chk(f"Manipulation: stop hunt {'below' if not short else 'above'} the range", hunted,
+                           (f"traded to {fp(s['sweep'])} through {fp(s['edge'])}" if hunted else
+                            f"waiting for price to trade {'below' if not short else 'above'} {fp(s['edge'])} until "
+                            f"{base.time_utc(s['until'])} UTC")))
+        k = cfg["amd_struct_bars"]
+        prev = self.h[max(0, i - k):i] if not short else self.l[max(0, i - k):i]
+        lvl = (float(prev.max()) if not short else float(prev.min())) if len(prev) else (h if not short else l)
+        back = (c > s["edge"]) if not short else (c < s["edge"])
+        broke = (c > o and c > lvl) if not short else (c < o and c < lvl)
+        held = s.get("turned") and ((c > o) if not short else (c < o))   # turned earlier, still pushing our way
+        turn = hunted and back and (broke or held)
+        if hunted and back and broke:
+            s["turned"] = True                            # remembered: a later candle may pass the other checks
+        checks.append(_chk(f"Distribution: 5m close back inside the range and {'above' if not short else 'below'} the last "
+                           f"{k} candles' {'highs' if not short else 'lows'}", turn,
+                           f"close {fp(c)} vs {fp(lvl)} and range edge {fp(s['edge'])}"))
+        if self.timing is not None:
+            key = ("gate", t_close, side, c)
+            if key not in self._memo:
+                self._memo[key] = self.timing.check(t_close, side, price=c)
+            gok, why = self._memo[key]
+            checks.append(_chk("Still viable: 15m RSI turning at least as fast as learned", gok,
+                               f"{why.get('15m_rsi', '')} · {why.get('mode', '')} mode"))
+        else:
+            why = {}
+        d = self.delta.get(t0)
+        if self.use_delta:
+            checks.append(_chk(f"Still viable: futures delta {'negative' if short else 'positive'} on this candle",
+                               d is not None and (d < 0 if short else d > 0), "no data" if d is None else f"{d:+.1f} {self.coin}"))
+        if s["setup"] == "CONTINUATION":
+            tr = self.trend(t0)
+            checks.append(_chk("Still viable: higher-timeframe trend unchanged", tr == s["trend"],
+                               {1: "UP", -1: "DOWN", 0: "unclear"}[tr]))
+        ext = s["sweep"] if hunted else (l if not short else h)
+        stop = self.widen(i, c, ext + self.sbuf(c) if short else ext - self.sbuf(c), side)
+        rr = base.net_rr(c, float(stop), float(s["target"]), cfg)
+        good = (stop > c > s["target"]) if short else (stop < c < s["target"])
+        checks.append(_chk(f"Still viable: reward:risk >= {cfg['min_rr']} after costs (stop beyond the hunt, Project's target)",
+                           good and rr >= cfg["min_rr"], f"{rr:.2f} - stop {fp(stop)}, target {fp(s['target'])}"))
+        ready = all(x["ok"] is True for x in checks)
+        sig = None
+        if ready:
+            reasons = dict(s["reasons"], amd=f"stop hunt to {fp(s['sweep'])} through {fp(s['edge'])}, then the turn",
+                           found=f"Project's trade from {base.time_utc(s['found_t'])} UTC",
+                           waited=f"{(t_close - s['found_t']) // 60_000} min")
+            if s["reentries"]:
+                reasons["reentry"] = f"re-entry #{s['reentries']} after a stop-out that was a stop hunt"
+            if d is not None:
+                reasons["delta"] = round(d, 1)
+            reasons.update({k2: v for k2, v in why.items() if k2 in ("mode", "15m_rsi")})
+            sig = base.Signal(s["setup"], side, t_close, c, float(stop), float(s["target"]), reasons)
+        return checks, ready, sig
+
+    def _follow_trade(self, s, t_close):
+        """Where did the trade this setup entered go? (the terminal puts this coin's recent trades in mem["trades"])"""
+        tr = next((x for x in self.mem.get("trades", []) if x.get("signal_time") == s["entry_t"]), None)
+        if tr is None:
+            if t_close - s["entry_t"] > 2 * M5:           # never opened (account full, cooldown, brain said no...)
+                s["phase"], s["note"] = "done", "the account didn't take the entry"
+            return
+        if not tr.get("exit_time"):
+            return                                        # still open
+        if tr.get("why") != "stop":
+            s["phase"], s["note"] = "done", f"trade closed ({tr.get('why')})"
+            return
+        if s["reentries"] >= self.cfg["amd_max_reentries"]:
+            self._block(s["side"], tr["exit_time"], "stopped out again - avoiding this direction", s)
+            return
+        s["reentries"] += 1
+        s["phase"], s["stop_t"], s["edge"] = "stopped", int(tr["exit_time"]), float(tr["stop"])
+        s["sweep"], s["sweep_t"], s["beyond"], s["turned"] = None, None, 0, False
+        s["note"] = f"stopped at {fp(tr['stop'])} - watching whether that was a stop hunt"
+
+    def evaluate(self, i, commit=True):
+        mem = self.mem if commit else copy.deepcopy(self.mem)
+        real = self.mem
+        self.mem = mem
+        self.blocked = []                                 # diagnose() runs this too: report each turned-down setup once
+        try:
+            found = super().evaluate(i, commit=True)      # Project's own entries (on this bot's copy of the memory)
+            t_i = int(self.t5[i])
+            t_close = t_i + M5
+            last = mem["amd_last_t"]
+            start = i if last is None or last > t_i else i + 1 if last == t_i else \
+                max(int(np.searchsorted(self.t5, last, side="right")), i - self.cfg["catchup_max"])
+            for s in mem["amd"]:
+                if s["phase"] == "entered":
+                    self._follow_trade(s, t_close)
+            for j in range(start, i + 1):
+                for s in mem["amd"]:
+                    self._walk(s, j)
+            mem["amd_last_t"] = t_i
+            blocked = {sd for sd, until in mem["amd_block"].items() if until > t_close}
+            for sig in found:                             # Project's entry = the trade idea this copy follows
+                if sig.side in blocked:
+                    self.blocked.append(base.Signal(sig.setup, sig.side, sig.time, sig.entry, sig.stop, sig.target,
+                                                    dict(sig.reasons, amd="direction avoided after a real breakdown/stop-out")))
+                    continue
+                if any(s["side"] == sig.side and s["phase"] in ("acc", "sweep", "entered", "stopped") for s in mem["amd"]):
+                    continue                              # already following a trade this way
+                mem["amd"].append(self._new_setup(i, sig))
+            out, cards = [], []
+            for s in mem["amd"]:
+                if s["phase"] not in ("acc", "sweep"):
+                    continue
+                checks, ready, sig = self._judge_amd(i, s)
+                cards.append(dict(setup="AMD", side=s["side"], title=f"AMD {s['side']} ({s['setup'].lower()})", checks=checks,
+                                  ready=ready and s["side"] not in {x.side for x in out},
+                                  note=self.PHASES[s["phase"]] + (f" · {s['note']}" if s["note"] else "")))
+                if ready and s["side"] not in blocked and s["side"] not in {x.side for x in out}:
+                    out.append(sig)
+                    s["phase"], s["entry_t"], s["note"] = "entered", sig.time, ""
+            # keep finished setups for an hour (the panel shows why they ended), then forget them
+            mem["amd"] = [s for s in mem["amd"] if s["phase"] != "done" or t_close - s.get("done_t", t_close) < H]
+            for s in mem["amd"]:
+                if s["phase"] == "done":
+                    s.setdefault("done_t", t_close)
+            # Project's cards: an entry there only starts this bot's wait
+            pcards = []
+            for cd in self.cards or []:
+                if cd.get("ready"):
+                    cd = dict(cd, ready=False, note="Project's entry - this copy now waits for the stop hunt and the turn")
+                pcards.append(cd)
+            self.cards = cards + pcards
+            return out
+        finally:
+            self.mem = real
+
+    def drawings(self, i):
+        out = []
+        for s in self.mem.get("amd", []):
+            if s["phase"] not in ("acc", "sweep", "entered", "stopped"):
+                continue
+            lab = f"AMD {s['side']}"
+            out.append(dict(type="level", price=s["acc_hi"], role="amd", label=f"{lab} range high"))
+            out.append(dict(type="level", price=s["acc_lo"], role="amd", label=f"{lab} range low"))
+            if s.get("sweep") is not None:
+                out.append(dict(type="level", price=s["sweep"], role="amd_hunt", label=f"{lab} stop hunt"))
+        return out
+
+
+def amd_waiting(mem):
+    """Project's watches plus the setups the AMD copy is following (for 'looking for an entry')."""
+    out = P.waiting_summary(mem)
+    for s in (mem or {}).get("amd", []):
+        if s["phase"] in ("acc", "sweep", "stopped"):
+            out.append(dict(kind="AMD", side=s["side"], origin=f"{s['setup'].lower()} - {AMDContext.PHASES[s['phase']]}",
+                            since=s["found_t"], until=s["until"] if s["phase"] == "acc" else
+                            (s["sweep_t"] or s.get("stop_t", s["found_t"])) + AMD["amd_dist_bars"] * M5,
+                            active=s["phase"] == "sweep", phase=s["phase"]))
+    return out
+
+
+# =====================================================================================================================
 # the rule sets, in the shape terminal.py expects (like a module: Context, SETUPS, ...)
 # =====================================================================================================================
 def _rules(name, Context, cfg, **hooks):
@@ -595,6 +879,8 @@ FLOOR = _rules("Project + Floors/Ceilings", FloorsContext, dict(P.CONFIG, **FLOO
 # Project's exact rules; its brain (trade_brain.LearnedFilter, set up in terminal.make_bots) decides whether, where and
 # how to enter and exit from memory of past taken and skipped setups.
 LEARN = _rules("Project + Learned Filter", P.Context, dict(P.CONFIG, **LEARNED_FILTER))
+AMDR = _rules("Project + AMD", AMDContext, dict(P.CONFIG, **AMD), SEES_TRADES=True)
+AMDR.waiting_summary = amd_waiting
 
 # key, rules, saved account file, one-line description (journal), short tag on the chart
 CLONES = [
@@ -608,4 +894,6 @@ CLONES = [
      "Project entries, but only after a reaction at a 4h/daily floor or ceiling", "FLOOR"),
     ("b8", LEARN, "project_learned_filter_account.json",
      "Project entries · a learned filter uses past taken + skipped setups to decide whether, where and how to enter and exit", "LEARN"),
+    ("b9", AMDR, "project_amd_account.json",
+     "Project's trade, entered only after a stop hunt (manipulation) and the turn (distribution) · re-enters once after a hunted stop", "AMD"),
 ]

@@ -11,7 +11,7 @@ Needs: `pip install playwright && playwright install chromium`, plus Node's `npm
     python tests/ui/ui_price_axis.py         # price axis re-fits on coin/timeframe switch
     python tests/ui/ui_data_check.py         # data-check panel, live-dot badge, "check now"
     python tests/ui/ui_backup.py             # daily backup: zip + fake-OneDrive copy, no key inside, "back up now"
-    python tests/ui/ui_bots.py               # bot tabs (Project + its 4 copies), slim panel, quick switching, every dashboard tab, phone width
+    python tests/ui/ui_bots.py               # bot tabs (Project + its copies), slim panel, quick switching, every dashboard tab, phone width
     python tests/ui/ui_bot_lines.py          # entry/stop/target lines show only for the bot whose tab is open
     python tests/ui/ui_patterns.py           # Patterns tab with planted data (needs no fake world)
     python tests/ui/ui_brain.py              # brain status on Bot detail, its odds in a trade review, the Brain tab (needs no fake world)

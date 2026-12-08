@@ -827,6 +827,10 @@ class PaperBot:
             if d is None and now - close_ms < 4 * 60_000:
                 per["status"] = f"waiting for this candle's futures delta ({(now - close_ms) // 1000}s after close)"
                 return False
+        if getattr(self.rules, "SEES_TRADES", False):      # the AMD copy follows its own trades (re-entry after a hunt)
+            per["armed"]["trades"] = [dict(signal_time=p.get("signal_time"), side=p["side"], why=p.get("why"),
+                                           exit_time=p.get("exit_time"), stop=p["stop"])
+                                      for p in self.book.closed[-40:] + self.book.open if strat.coin_of(p) == coin]
         ctx, i = self.context(coin, last_closed, d)
         if (ctx is None or i is None) and now - (last_closed + self.M5) < 2 * 60_000:
             per["status"] = "waiting for the candle to arrive"
@@ -2044,7 +2048,7 @@ PAGE = r"""<!DOCTYPE html>
     <div id="botsec">
       <div class="hdr"><span class="ttl violet">Paper bots</span>
         <button class="x" data-close="bot" title="close" style="margin-left:auto">×</button></div>
-      <div style="padding:6px 10px 0"><span class="seg" id="bottabs"><button data-b="b3" title="Your strategy: reaction reversals + trend continuation (the control group)">Project <em id="bt_b3"></em></button><button data-b="b4" title="Project + Smart Exits: same entries, moves stop/target with 15m RSI, 1h/4h closes, delta and liquidity levels">Smart Exits <em id="bt_b4"></em></button><button data-b="b5" title="Project + Breakeven: same entries, stop to breakeven once in profit">Breakeven <em id="bt_b5"></em></button><button data-b="b6" title="Project + Trendlines: needs a 1h/4h trendline bounce or breakout">Trendlines <em id="bt_b6"></em></button><button data-b="b7" title="Project + Floors/Ceilings: only after a reaction at a 4h/daily floor or ceiling">Floors/Ceilings <em id="bt_b7"></em></button><button data-b="b8" title="Project + Learned Filter: same entries; its brain uses past taken + skipped setups to decide whether, where and how to enter and exit">Learned Filter <em id="bt_b8"></em></button><button data-b="b2" title="VWAP mean reversion">VWAP Reversion <em id="bt_b2"></em></button></span></div>
+      <div style="padding:6px 10px 0"><span class="seg" id="bottabs"><button data-b="b3" title="Your strategy: reaction reversals + trend continuation (the control group)">Project <em id="bt_b3"></em></button><button data-b="b4" title="Project + Smart Exits: same entries, moves stop/target with 15m RSI, 1h/4h closes, delta and liquidity levels">Smart Exits <em id="bt_b4"></em></button><button data-b="b5" title="Project + Breakeven: same entries, stop to breakeven once in profit">Breakeven <em id="bt_b5"></em></button><button data-b="b6" title="Project + Trendlines: needs a 1h/4h trendline bounce or breakout">Trendlines <em id="bt_b6"></em></button><button data-b="b7" title="Project + Floors/Ceilings: only after a reaction at a 4h/daily floor or ceiling">Floors/Ceilings <em id="bt_b7"></em></button><button data-b="b8" title="Project + Learned Filter: same entries; its brain uses past taken + skipped setups to decide whether, where and how to enter and exit">Learned Filter <em id="bt_b8"></em></button><button data-b="b9" title="Project + AMD: Project's trade, entered only after a stop hunt (manipulation) and the turn (distribution); re-enters once after a hunted stop">AMD <em id="bt_b9"></em></button><button data-b="b2" title="VWAP mean reversion">VWAP Reversion <em id="bt_b2"></em></button></span></div>
       <div style="display:flex;align-items:center;gap:8px;padding:6px 10px 0"><span id="botstrat" style="font:600 10.5px var(--sans);color:var(--text);white-space:nowrap"></span><span id="botstatus" class="off">starting</span>
         <button class="tbtn" id="bottoggle" style="margin-left:auto">pause</button></div>
       <div id="botkpi"><div><i>equity</i><b id="bk_eq">--</b></div><div><i>today</i><b id="bk_day">--</b></div>
@@ -2865,11 +2869,11 @@ async function loadHeat() {
 }
 
 // ---------- paper bots: tabbed panel, trade markers and position lines on the chart ----------
-const BOT_PANEL = { b3: 'trades3', b4: 'trades4', b5: 'trades5', b6: 'trades6', b7: 'trades7', b8: 'trades8', b2: 'trades2' };
-const BOT_TAG = { b2: 'VWAP', b3: 'PRJ', b4: 'SMART', b5: 'BE', b6: 'TREND', b7: 'FLOOR', b8: 'LEARN' };
+const BOT_PANEL = { b3: 'trades3', b4: 'trades4', b5: 'trades5', b6: 'trades6', b7: 'trades7', b8: 'trades8', b9: 'trades9', b2: 'trades2' };
+const BOT_TAG = { b2: 'VWAP', b3: 'PRJ', b4: 'SMART', b5: 'BE', b6: 'TREND', b7: 'FLOOR', b8: 'LEARN', b9: 'AMD' };
 const BOT_STRAT = { b2: 'VWAP reversion', b3: 'Reversal + continuation (control)', b4: 'Project + Smart Exits', b5: 'Project + Breakeven',
-                    b6: 'Project + Trendlines', b7: 'Project + Floors/Ceilings', b8: 'Project + Learned Filter' };
-const BOT_DRAW = { b6: 'draw6', b7: 'draw7' };            // bots that draw lines/levels on the chart
+                    b6: 'Project + Trendlines', b7: 'Project + Floors/Ceilings', b8: 'Project + Learned Filter', b9: 'Project + AMD' };
+const BOT_DRAW = { b6: 'draw6', b7: 'draw7', b9: 'draw9' };            // bots that draw lines/levels on the chart
 let botsData = null, botLines = [], botTab = localStorage.getItem('botTab');
 if (!BOT_PANEL[botTab]) botTab = 'b3';                    // Bot 1 was retired - fall back to Project
 const SHORT = { SWEEP: 'SWP', REVERSAL: 'REV', CONTINUATION: 'CONT' };
@@ -2913,7 +2917,8 @@ function drawBotShapes() {
   const first = bars[0].time, last = bars[bars.length - 1].time;
   for (const it of items) {
     if (it.type === 'level') {
-      shapeLines.push(candles.createPriceLine({ price: it.price, color: it.role === 'ceiling' ? 'rgba(251,146,60,.8)' : 'rgba(45,212,191,.8)',
+      shapeLines.push(candles.createPriceLine({ price: it.price, color: it.role === 'amd' ? 'rgba(167,139,250,.75)' : it.role === 'amd_hunt' ? 'rgba(244,114,182,.85)'
+        : it.role === 'ceiling' ? 'rgba(251,146,60,.8)' : 'rgba(45,212,191,.8)',
         lineWidth: 1, lineStyle: 3, axisLabelVisible: false, title: it.label }));
       continue;
     }
@@ -3001,7 +3006,9 @@ function gateHtml(d) {
     ? `<span class="mode range">RANGE MODE</span> ${px(g.range.bot)} – ${px(g.range.top)} since ${timeShort(g.range.since)} · needs ${(g.range_factor * 100).toFixed(0)}% <span class="blk">(${g.range_factor_src})</span>`
     : `<span class="mode normal">NORMAL</span> <span class="blk">full requirement · range mode at ${(g.range_factor * 100).toFixed(0)}% (${g.range_factor_src})</span>`;
   const until = ms => timeShort(ms).split(' ').slice(2).join(' ');
-  const waiting = (g.waiting || []).map(w => w.kind === 'CONTINUATION'
+  const waiting = (g.waiting || []).map(w => w.kind === 'AMD'
+    ? `<span title="${w.origin}">AMD ${w.side} ${w.active ? '<b>stop hunt seen</b>' : w.phase === 'stopped' ? 'stopped - hunt?' : 'waiting for a stop hunt'} · until ${until(w.until)}</span>`
+    : w.kind === 'CONTINUATION'
     ? `<span title="${w.origin}">CONT ${w.side} ${w.active ? '<b>correction reached</b>' : 'waiting for a correction'} · until ${until(w.until)}</span>`
     : `<span title="${w.origin}">REV ${w.side} @ ${w.origin.replace(/^.* (?=[\d,.]+(-[\d,.]+)?$)/, '')} · until ${until(w.until)}</span>`);
   const shown = waiting.slice(-3).reverse(), more = waiting.length - shown.length;
@@ -3251,6 +3258,7 @@ const PANELS = [
   { id: 'trades',   label: "Open bot tab's trades", apply: () => drawBotOnChart() },
   { id: 'draw6',    label: 'Trendlines (1h/4h lines)', apply: () => { shapeKey = ''; drawBotShapes(); } },
   { id: 'draw7',    label: 'Floors & ceilings (4h/daily)', apply: () => { shapeKey = ''; drawBotShapes(); } },
+  { id: 'draw9',    label: 'AMD ranges and stop hunts', apply: () => { shapeKey = ''; drawBotShapes(); } },
   { id: 'bot',      label: 'Paper bots',   apply: on => { $('botsec').classList.toggle('off', !on); sideLayout(); } },
   { id: 'walls',    label: 'Walls',       apply: on => { $('wallsec').classList.toggle('off', !on); sideLayout(); } },
   { id: 'book',     label: 'Order book',  apply: on => { $('booksec').classList.toggle('off', !on); sideLayout(); } },
@@ -3269,7 +3277,7 @@ function setPanel(id, on) {
   $('panelsbtn').textContent = `Panels ${n}/${PANELS.length} ▾`;
 }
 (() => {                                  // build the Panels menu: chart indicators, then layout panels
-  const groups = [['On the chart', ['volume', 'futvol', 'sessions', 'vwap', 'draw6', 'draw7', 'trades']], ['Indicator panels', ['rsi', 'delta', 'oi', 'funding', 'liq']],
+  const groups = [['On the chart', ['volume', 'futvol', 'sessions', 'vwap', 'draw6', 'draw7', 'draw9', 'trades']], ['Indicator panels', ['rsi', 'delta', 'oi', 'funding', 'liq']],
                   ['Layout', ['bot', 'heat', 'walls', 'book']]];
   $('panelsmenu').innerHTML = groups.map(([title, ids]) => `<div class="sec">${title}</div>` + ids.map(id => {
     const p = PANELS.find(x => x.id === id);

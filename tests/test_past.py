@@ -77,11 +77,11 @@ for c in T.C.ORDER:
     T.COIN[c]["loading"] = None
 bots = T.make_bots()
 lf = bots["b8"]
-check("the Learned Filter reads every Project-family bot's memory (not VWAP's) plus its past trades",
-      all(bots[k].memory in lf.brain.others for k in ("b3", "b4", "b5", "b6", "b7")) and bots["b2"].memory not in lf.brain.others
+check("the Learned Filter reads every Project-family bot's memory (not VWAP's or AMD's) plus its past trades",
+      all(bots[k].memory in lf.brain.others for k in ("b3", "b4", "b5", "b6", "b7")) and bots["b2"].memory not in lf.brain.others and bots["b9"].memory not in lf.brain.others
       and lf.past in lf.brain.others)
 check("every other brain reads its own past trades too; Project gets none (no brain)",
-      all(bots[k].past in bots[k].brain.others for k in ("b2", "b4", "b5", "b6", "b7")) and bots["b3"].past is None)
+      all(bots[k].past in bots[k].brain.others for k in ("b2", "b4", "b5", "b6", "b7", "b9")) and bots["b3"].past is None)
 bots["b3"].book.closed += [t_old, t_new]
 bots["b4"].book.closed += [dict(t_old), t_feat]         # Smart Exits took the same setup as Project, plus another
 bots["b5"].book.closed += [t_mgd]
@@ -89,7 +89,7 @@ v_trade = dict(trade(old_i + 300), setup="VWAP")
 bots["b2"].book.closed += [v_trade]
 bots["b8"].book.closed += [trade(old_i + 400)]
 n = T.study_past(bots, wait_s=1)
-check("each brain studies its OWN bot's past trades", n == {"b2": 1, "b4": 2, "b5": 1, "b6": 0, "b7": 0, "b8": 5}, n)
+check("each brain studies its OWN bot's past trades", n == {"b2": 1, "b4": 2, "b5": 1, "b6": 0, "b7": 0, "b8": 5, "b9": 0}, n)
 fin = lf.brain.finished()
 check("the Learned Filter studies Project's, every copy's and its own (each setup once), never VWAP's",
       sum(x.get("source") == "history" for x in fin) == 5 and not any(x["setup"] == "VWAP" for x in fin))

@@ -11,7 +11,7 @@ PLANT = """(() => {
                                      qty: 1, unrealized: 0, unrealized_r: 0, price: px });
   const done = (k, tag) => ({ coin, setup: 'REVERSAL', side: 'short', entry: px, stop: px * 1.01, target: px * 0.98,
                               entry_time: bars[bars.length - 40].time * 1000, exit_time: bars[bars.length - 30].time * 1000, pnl: 10, r: 1 });
-  for (const k of ['b2', 'b3', 'b4', 'b5', 'b6', 'b7', 'b8']) { botsData[k].closed = [done()]; botsData[k].open = []; }
+  for (const k of ['b2', 'b3', 'b4', 'b5', 'b6', 'b7', 'b8', 'b9']) { botsData[k].closed = [done()]; botsData[k].open = []; }
   botsData.b3.open = [trade(px * 0.99, px * 1.02)];                // Project
   botsData.b4.open = [trade(px * 0.995, px * 1.01)];               // Smart Exits moved its stop and target
   botsData.b5.open = [trade(px, px * 1.02)];                       // Breakeven
