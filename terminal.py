@@ -39,10 +39,11 @@ try:
     import journal                      # the Trade Journal page (/journal)
     import coins as C                   # the coin list + per-coin settings (bucket size, decimals, wall sizes)
     import data_check as dchk           # interval check of the data the bots use (no extra requests)
+    import backup_data as bk            # daily backup of data/ to backups/ and OneDrive
 except ImportError as e:
     raise SystemExit(f"Missing file: {e.name}.py - keep terminal.py in the same folder as "
                      "fetch_candles.py, record_orderbook.py, open_interest.py, strategy.py, strategy_vwap.py, project.py, rsi_timing.py, "
-                     "journal.py, coins.py and data_check.py.")
+                     "journal.py, coins.py, data_check.py and backup_data.py.")
 
 import ccxt
 import numpy as np
@@ -864,7 +865,9 @@ def health():
     now_ms = int(time.time() * 1000)
     st = oi.STATUS
     out = dict(now=now_ms, futures=dict(state=st.get("state"), message=st.get("message", "")), coins=[],
-               datacheck=dict(report=DATACHECK["report"], running=DATACHECK["running"] or bool(DATACHECK["asked"])))
+               datacheck=dict(report=DATACHECK["report"], running=DATACHECK["running"] or bool(DATACHECK["asked"])),
+               backup=dict(status=BACKUP["status"], running=BACKUP["running"] or bool(BACKUP["asked"]),
+                           every_h=bk.EVERY_S // 3600))
     for coin in C.ORDER:
         with LOCK:
             cs = COIN[coin]
@@ -942,6 +945,29 @@ def data_check_worker():
         time.sleep(2)
 
 
+BACKUP = {"status": None, "running": False, "asked": 0.0}
+
+
+def backup_worker():
+    """Backs up data/ once a day (zip in backups/, copy in OneDrive), first check 10 minutes after start,
+    or right away when asked from the page. Never includes key files."""
+    BACKUP["status"] = bk.load_status()
+    next_check = time.time() + bk.FIRST_CHECK_S
+    while True:
+        asked = BACKUP["asked"]
+        if asked or (time.time() >= next_check and bk.is_due()):
+            BACKUP["running"], BACKUP["asked"] = True, 0.0
+            try:
+                BACKUP["status"] = bk.make_backup(say=lambda *_: None)
+                print(f"{time.strftime('%I:%M:%S %p')}  {bk.describe(BACKUP['status'])}")
+            except Exception:
+                traceback.print_exc()
+            BACKUP["running"] = False
+        if time.time() >= next_check:
+            next_check = time.time() + 15 * 60          # see if a backup is due every 15 minutes
+        time.sleep(2)
+
+
 def all_open_trades():
     """Every bot's open trades across all coins, with live P&L (for the list under the chart)."""
     prices = {c: PaperBot.price(c) for c in C.ORDER}
@@ -991,6 +1017,11 @@ class Handler(BaseHTTPRequestHandler):
                 rep_ = DATACHECK["report"]
                 if not DATACHECK["running"] and (not rep_ or time.time() * 1000 - rep_["at"] > 60_000):
                     DATACHECK["asked"] = time.time()
+                self.send(json.dumps({"ok": True}))
+            elif url.path == "/api/backup/run":
+                st = BACKUP["status"]
+                if not BACKUP["running"] and (not st or time.time() * 1000 - st["at"] > 60_000):
+                    BACKUP["asked"] = time.time()
                 self.send(json.dumps({"ok": True}))
             elif url.path == "/api/open":
                 self.send(safe_json(all_open_trades()))
@@ -1131,6 +1162,7 @@ def main():
         print(f"  order books: {SHORT_NAMES.get(exid, ex_b.name)} ({', '.join(listed)})")
     threading.Thread(target=oi.worker, daemon=True).start()
     threading.Thread(target=data_check_worker, daemon=True).start()
+    threading.Thread(target=backup_worker, daemon=True).start()
     BOTS.update(make_bots())
     for b in BOTS.values():
         threading.Thread(target=b.run, daemon=True).start()
@@ -1320,6 +1352,11 @@ PAGE = r"""<!DOCTYPE html>
   #dcbox .dci .lv { font-weight:700; } #dcbox .dci.bad .lv { color:var(--down); } #dcbox .dci.warn .lv { color:#fbbf24; }
   #dcbox .dci.info { color:var(--dim); } #dcbox .dci.info .lv { color:var(--dim); }
   #dcbox .dcl { max-height:190px; overflow:auto; }
+  #bkbox { margin-top:8px; padding-top:8px; border-top:1px solid var(--line-2); font:11px var(--sans); display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+  #bkbox b { font-weight:700; color:var(--text); } #bkbox .dim { color:var(--dim); }
+  #bkbox button { margin-left:auto; font:600 10.5px var(--sans); color:var(--text); background:rgba(255,255,255,.05);
+    border:1px solid var(--line-2); border-radius:5px; padding:3px 9px; cursor:pointer; }
+  #bkbox button:disabled { opacity:.5; cursor:default; }
   #botact { padding:0 6px 4px; max-height:150px; overflow-y:auto; }
   .act { display:grid; grid-template-columns:52px 34px 1fr; gap:6px; padding:2px 2px; font-size:10.5px; line-height:1.4; }
   .act .tm { color:var(--dim); font-family:var(--mono); } .act .cn { font-weight:700; }
@@ -2469,9 +2506,24 @@ async function loadHealth() {
     return `<tr><td class="c">${c.coin}</td><td>${candles}</td><td>${books}</td><td>${fd}</td>${bots}</tr>`;
   }).join('') + `</table><div class="note">Bots judge each finished 5-minute candle a few seconds after it closes (once the exchange has finalized it);
     Project also waits for that candle's futures delta, which Coinalyze delivers ~40-60s after the close. Exits are checked against
-    live prices every 2 seconds. The coin on screen refreshes every 2s, the others every 15s.</div>` + dataCheckBox(h);
+    live prices every 2 seconds. The coin on screen refreshes every 2s, the others every 15s.</div>` + dataCheckBox(h) + backupBox(h);
   const b = document.getElementById('dcrun');
   if (b) b.onclick = e => { e.stopPropagation(); b.disabled = true; b.textContent = 'checking...'; getJSON('/api/datacheck/run').then(() => setTimeout(() => tick(loadHealth), 1500)); };
+  const bb = document.getElementById('bkrun');
+  if (bb) bb.onclick = e => { e.stopPropagation(); bb.disabled = true; bb.textContent = 'backing up...'; getJSON('/api/backup/run').then(() => setTimeout(() => tick(loadHealth), 1500)); };
+}
+// the daily data backup (zip on this PC + copy in OneDrive)
+function backupBox(h) {
+  const d = h.backup || {}, s = d.status;
+  const when = t => (new Date(t).toDateString() === new Date().toDateString() ? '' : new Date(t).toLocaleDateString([], { month: 'short', day: 'numeric' }) + ' ') + clock(new Date(t));
+  const btn = `<button id="bkrun" ${d.running || (s && h.now - s.at < 60000) ? 'disabled' : ''}>${d.running ? 'backing up...' : 'back up now'}</button>`;
+  let msg;
+  if (d.running) msg = '<span class="dim">backing up...</span>';
+  else if (!s) msg = `<span class="dim">no backup yet - the first one runs ~10 min after start, then every ${d.every_h || 24}h</span>`;
+  else if (!s.ok) msg = `<span class="r">failed ${when(s.at)}: ${s.error || 'unknown error'}</span>`;
+  else msg = `<span class="${s.cloud_file ? 'g' : 'y'}">${s.cloud_file ? 'saved + copied to OneDrive' : 'saved on this PC only'}</span>`
+    + `<span class="dim">${when(s.at)} · ${s.mb} MB${s.skipped ? ' · ' + s.skipped + ' file(s) skipped (busy)' : ''}${s.cloud_error ? ' · ' + s.cloud_error : ''}</span>`;
+  return `<div id="bkbox"><b>Backup</b>${msg}${btn}</div>`;
 }
 // the interval data check: problems in the data the bots trade on
 function dataCheckBox(h) {

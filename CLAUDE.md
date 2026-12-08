@@ -11,7 +11,7 @@
 ## Hard rules
 - **Never read, print, commit or ask for `coinalyze_key.txt`** or any other key, even in a private repo. The owner must never paste keys into chat.
 - Never suggest turning on withdrawals for exchange API keys.
-- `data/` (candles, order books, futures, paper accounts and journal) never goes to GitHub. It's backed up with `backup_data.py` and OneDrive.
+- `data/` (candles, order books, futures, paper accounts and journal) never goes to GitHub. The terminal backs it up daily with `backup_data.py` (zip in `backups/` + copy in `OneDrive/Trading-Bot backups`, never key files).
 - Never run the fake world or tests against the owner's real `data/`. `tests/ui/run_fake.py` copies the code into a sandbox for this reason.
 
 ## Delivering changes (do all of this every time)
@@ -34,6 +34,7 @@
 | `strategy_vwap.py` | **VWAP Reversion** bot. |
 | `journal.py` | Trade journal page (`/journal`) with per-trade reasoning and excursions in after-cost R. |
 | `data_check.py` | Runs every 30 min inside the terminal and on demand. Reads memory and disk only, sends **no requests**, and writes `data/data_check.json`. |
+| `backup_data.py` | Daily backup worker inside the terminal (first check 10 min after start) plus `python backup_data.py`. Zips `data/` without key files, copies to OneDrive (found via the `OneDrive` env var or `~/OneDrive*`), keeps 10 local / 7 cloud, writes `data/backup_status.json`. The fake world sets `BACKUP_CLOUD_DIR` to a sandbox folder. |
 | `backtest.py` | Multi-coin shared-account backtest that writes `backtest_report.html`. |
 
 Key behaviours to preserve:
@@ -44,11 +45,10 @@ Key behaviours to preserve:
 - An empty chart loads in full as soon as candles exist.
 
 ## Tests
-- `tests/run_all.py` runs the unit tests (about 157 checks). They use **generated practice candles** from `tests/_setup.py`, so they need no data or keys. This is what CI runs.
+- `tests/run_all.py` runs the unit tests (about 178 checks). They use **generated practice candles** from `tests/_setup.py`, so they need no data or keys. This is what CI runs.
 - `tests/ui/` holds browser tests against a fake world (fake exchanges plus fake Coinalyze). Run them by hand, as their README explains.
 - When fixing a bug: reproduce it first (a fake-world flag or a planted fault), and prove the old code fails and the new code passes.
 
 ## Open ideas (only when the owner asks)
 - **Phone view:** see the chart and open trades from a phone while away. View-only. Tailscale or Chrome Remote Desktop were suggested, plus a phone layout.
 - **Avellaneda-Stoikov market maker:** reviewed, but needs data we don't collect (trade prints / L2 deltas, queue position).
-- **Save backups to OneDrive automatically**, once the OneDrive app is signed in on the PC.

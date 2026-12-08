@@ -24,6 +24,8 @@ if "--slow-sol" in FLAGS:                                   # make it a first-ru
     for f in (SANDBOX / "data").glob("coinbase_SOL-USD_*"):
         f.unlink()
 os.environ.setdefault("DC_FIRST", "25")                    # data check runs 25s after start (instead of 3 min)
+os.environ.setdefault("BACKUP_FIRST", "40")                # first backup 40s after start (instead of 10 min)
+os.environ["BACKUP_CLOUD_DIR"] = str(SANDBOX / "fake_onedrive")   # never the real OneDrive
 print(f"fake world running from {SANDBOX}")
 import ccxt, terminal as T, record_orderbook as rob
 BASE = {'BTC/USD': 90000.0, 'ETH/USD': 3100.0, 'SOL/USD': 145.0, 'ZEC/USD': 520.0}

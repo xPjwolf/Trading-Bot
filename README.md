@@ -25,7 +25,7 @@ A live trading terminal for **BTC, ETH, SOL and ZEC**, running locally in your b
 | `journal.py` | The trade journal page: every trade's reasoning, entry/exit and what went right or wrong |
 | `backtest.py` | Tests the strategies on saved history and writes `backtest_report.html` |
 | `data_check.py` | Checks the data the bots trade on, every 30 min inside the terminal (or run it yourself) |
-| `backup_data.py` | Zips your `data/` folder into `backups/` |
+| `backup_data.py` | Backs up your `data/` folder once a day (inside the terminal) to `backups/` and OneDrive |
 | `tests/` | Automatic checks of the bots and data handling, run by GitHub on every update (`python tests/run_all.py` runs them yourself) |
 
 ## Setup (once per computer)
@@ -49,7 +49,7 @@ A live trading terminal for **BTC, ETH, SOL and ZEC**, running locally in your b
 `.gitignore` keeps these files on your computer only:
 
 - `coinalyze_key.txt` and any other key or secret files. **Never upload these, even to a private repo.**
-- `data/`: candles, order books, futures data, and your paper accounts and journal. It's too big and grows daily, so back it up with `python backup_data.py` instead.
+- `data/`: candles, order books, futures data, and your paper accounts and journal. It's too big and grows daily, so it's backed up to `backups/` and OneDrive instead (see below).
 - `backups/`, which holds the backup zips.
 - Generated files (`chart.html`, `backtest_report.html`, `backtest_trades.csv`) and Python cache files.
 - Windows duplicate downloads, like `fetch_candles (2).py`.
@@ -58,12 +58,19 @@ If you ever use exchange API keys, never turn on **withdrawals** for them.
 
 ## Backing up your data
 
+**Automatic:** while the terminal runs, it backs up `data/` once a day (first check ~10 minutes after start):
+- a zip in `backups/` on this PC (the newest 10 are kept), and
+- a copy in **OneDrive, in a folder called `Trading-Bot backups`** (the newest 7 are kept).
+
+OneDrive is found by itself once the OneDrive app is signed in on this PC. Until then backups stay on this PC only.
+Key files (`coinalyze_key.txt` and the like) are never put in a backup.
+
+Click the live dot at the top to see the last backup, or press **back up now**. You can also run it yourself:
 ```
 python backup_data.py
 ```
-This saves `backups/data-<date>.zip` and keeps the newest 10. Copy the newest one to OneDrive, Google Drive or a USB stick.
 
-To restore, unzip it into this folder so the `data/` folder comes back.
+To restore, unzip a backup into this folder so the `data/` folder comes back.
 
 ## Data check
 
