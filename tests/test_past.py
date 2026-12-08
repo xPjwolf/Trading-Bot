@@ -70,26 +70,41 @@ check("a trade with no candles to replay it isn't learned from (and isn't retrie
       past3.study([("b3", t_far)], set(), lambda c: None, lambda c: {"1m": c1, "5m": c5}, now) == 0 and past3.finished() == [] and len(past3.rows) == 1)
 
 # ---------- in the terminal ----------
+import strategy_vwap as V
 T.HERE = Path(tempfile.mkdtemp())
 for c in T.C.ORDER:
     T.COIN[c]["candles"].update({"5m": c5, "15m": frames["15m"], "1h": frames["1h"], "4h": frames["4h"], "1m": c1})
     T.COIN[c]["loading"] = None
 bots = T.make_bots()
 lf = bots["b8"]
-check("the Learned Filter's memory includes past trades", lf.past in lf.brain.others and bots["b3"].memory in lf.brain.others)
+check("the Learned Filter reads every Project-family bot's memory (not VWAP's) plus its past trades",
+      all(bots[k].memory in lf.brain.others for k in ("b3", "b4", "b5", "b6", "b7")) and bots["b2"].memory not in lf.brain.others
+      and lf.past in lf.brain.others)
+check("every other brain reads its own past trades too; Project gets none (no brain)",
+      all(bots[k].past in bots[k].brain.others for k in ("b2", "b4", "b5", "b6", "b7")) and bots["b3"].past is None)
 bots["b3"].book.closed += [t_old, t_new]
 bots["b4"].book.closed += [dict(t_old), t_feat]         # Smart Exits took the same setup as Project, plus another
-bots["b2"].book.closed += [dict(trade(old_i + 300), setup="VWAP")]
+bots["b5"].book.closed += [t_mgd]
+v_trade = dict(trade(old_i + 300), setup="VWAP")
+bots["b2"].book.closed += [v_trade]
 bots["b8"].book.closed += [trade(old_i + 400)]
 n = T.study_past(bots, wait_s=1)
+check("each brain studies its OWN bot's past trades", n == {"b2": 1, "b4": 2, "b5": 1, "b6": 0, "b7": 0, "b8": 5}, n)
 fin = lf.brain.finished()
-check("on start it studies Project's and its copies' closed trades (each setup once)", n == 3 and sum(x.get("source") == "history" for x in fin) == 3, n)
-check("...not VWAP Reversion's (a different strategy) and not its own", not any(x["setup"] == "VWAP" for x in fin)
-      and not any(x["time"] == int(c5["timestamp"].iloc[old_i + 400]) + M5 for x in fin))
-check("the Brain tab's diary says what it studied", any("studied 3 past trades" in d["what"] for d in lf.brain.diary))
+check("the Learned Filter studies Project's, every copy's and its own (each setup once), never VWAP's",
+      sum(x.get("source") == "history" for x in fin) == 5 and not any(x["setup"] == "VWAP" for x in fin))
+check("Smart Exits' brain has only Smart Exits' trades", sorted(x["time"] for x in bots["b4"].brain.finished())
+      == sorted([t_old["signal_time"], t_feat["signal_time"]]))
+vw = bots["b2"].brain.finished()
+sig = M._Sig(side="long", setup="VWAP", time=v_trade["signal_time"], entry=v_trade["entry"], stop=v_trade["stop"], target=v_trade["target"],
+             rr=1.5, reasons=v_trade["reasons"])
+check("VWAP's own brain studies VWAP's trades, with numbers from VWAP's candles (no look-ahead)", len(vw) == 1
+      and vw[0]["features"] == M.features(V.Context(c5.iloc[:old_i + 301], cfg=V.CONFIG), old_i + 300, sig), vw[0]["features"])
+check("each Brain tab diary says what it studied", any("studied 5 past trades from Project and its copies" in d["what"] for d in lf.brain.diary)
+      and any("studied 2 past trades from this bot" in d["what"] for d in bots["b4"].brain.diary))
 lf.brain.refresh(int(time.time() * 1000))
-check("they count as finished memory for its brain", len(lf.brain.rows) >= 3)
-check("next start: nothing studied twice", T.study_past(bots, wait_s=1) == 0)
+check("they count as finished memory for its brain", len(lf.brain.rows) >= 5)
+check("next start: nothing studied twice", not any(T.study_past(bots, wait_s=1).values()))
 check("Project still has no brain (control group)", bots["b3"].brain is None)
 src = open(_setup.ROOT / "terminal.py").read()
 check("runs in the background on start", "threading.Thread(target=study_past" in src)

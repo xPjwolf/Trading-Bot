@@ -81,7 +81,8 @@ b3 = bots["b3"]
 b3.book.open.append(dict(pos(entry_time=now - 60 * M1, risk_usd=100.0, fees=0.0, qty=100.0)))
 b3.manage_open("BTC", ctx, i, now, 101.2)
 check("Project writes no decisions (no management, no brain - it's the control)", not b3.decisions.open and b3.brain is None)
-check("the Learned Filter learns trade management from every bot's decision log", bots["b8"].brain.decision_logs == [b.decisions for b in bots.values()])
+check("the Learned Filter learns trade management from every Project-family bot's decision log (not VWAP's)",
+      bots["b8"].brain.decision_logs == [bots[k].decisions for k in ("b3", "b4", "b5", "b6", "b7", "b8")])
 src = open(_setup.ROOT / "terminal.py").read()
 check("quiet: recording a decision never prints to the console", "def decide(" in src
       and "print(" not in src[src.index("def decide("):src.index("def hold_check(")])

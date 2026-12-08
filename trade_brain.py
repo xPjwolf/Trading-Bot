@@ -81,6 +81,7 @@ class Brain:
 
     def __init__(self, memory, cfg, path=None):
         self.memory, self.cfg, self.path = memory, cfg, path
+        self.others = []                                  # extra memories read too (e.g. its own past trades), deduped
         self._sig = None
         self.rows, self.X, self.cats = [], None, []
         self.report = None
@@ -95,7 +96,15 @@ class Brain:
 
     # ---------- the memory, as numbers ----------
     def finished(self):
-        return self.memory.finished()
+        """Its own memory first, then the others; a setup seen in more than one counts once."""
+        seen, out = set(), []
+        for m in [self.memory] + self.others:
+            for x in m.finished():
+                k = (x.get("coin", "BTC"), x["setup"], x["side"], int(x["time"]))
+                if k not in seen:
+                    seen.add(k)
+                    out.append(x)
+        return out
 
     def refresh(self, now):
         done = [x for x in self.finished() if x.get("result") in ("target", "stop", "time")
@@ -376,16 +385,6 @@ class LearnedFilter(Brain):
         self.manage_stats = dict(moves=0, exits=0)
         self.model = dict(state="learning", n=0)
         self._fit_n = -1
-
-    def finished(self):
-        seen, out = set(), []
-        for m in [self.memory] + self.others:
-            for x in m.finished():
-                k = (x.get("coin", "BTC"), x["setup"], x["side"], int(x["time"]))
-                if k not in seen:
-                    seen.add(k)
-                    out.append(x)
-        return out
 
     def on_refresh(self):
         n = len(self.rows)

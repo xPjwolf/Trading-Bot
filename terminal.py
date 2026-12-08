@@ -1206,25 +1206,34 @@ def make_bots():
                        brain="learned" if k == "b8" else True)
            for k, r, fname, _, _ in clones.CLONES},
     }
+    for b in bots.values():                               # every brain also studies the trades its bot closed in the past
+        b.past = tmem.PastTrades(b.FILE, b.cfg) if b.brain is not None else None
     if "b8" in bots and bots["b8"].cfg.get("lf_uses_project_memory"):
-        bots["b8"].brain.others.append(bots["b3"].memory)
+        # the Learned Filter reads every Project-family bot's memory (read only), not VWAP's (a different strategy)
+        bots["b8"].brain.others += [bots[k].memory for k in PAST_FAMILY if k in bots]
+    for b in bots.values():
+        if b.past is not None:
+            b.brain.others.append(b.past)
     if "b8" in bots:                                      # it learns trade management from every bot's decisions
-        bots["b8"].brain.decision_logs = [b.decisions for b in bots.values()]
-        # ...and studies the trades the Project family closed before it (or the memory) existed
-        bots["b8"].past = tmem.PastTrades(bots["b8"].FILE, bots["b8"].cfg)
-        bots["b8"].brain.others.append(bots["b8"].past)
+        bots["b8"].brain.decision_logs = [b.decisions for k, b in bots.items() if k in PAST_FAMILY + ("b8",)]  # not VWAP's
     return bots
 
 
 PAST_FAMILY = ("b3", "b4", "b5", "b6", "b7")              # Project + its copies: the same setups the Learned Filter judges
 
 
+def past_sources(key):
+    """Whose closed trades a bot's brain studies: its own; the Learned Filter: Project and all its copies (Project's
+    plan first, so it wins when two bots took the same setup) plus its own."""
+    return PAST_FAMILY + ("b8",) if key == "b8" else (key,)
+
+
 def study_past(bots, wait_s=1800, poll_s=10):
-    """Background, once per start: hand the Learned Filter every trade Project and its copies have closed that it
-    hasn't learned from yet. Waits for the candle history to load first. Quiet apart from one line."""
-    lf = bots.get("b8")
-    if lf is None or getattr(lf, "past", None) is None:
-        return 0
+    """Background, once per start: give every brain the trades its bot (for the Learned Filter: Project and every copy)
+    closed that it hasn't learned from yet. Waits for the candle history to load first. Quiet apart from one line each."""
+    todo = [b for b in bots.values() if getattr(b, "past", None) is not None]
+    if not todo:
+        return {}
     tf_ms = {"5m": 300_000, "15m": 900_000, "1h": 3_600_000, "4h": 14_400_000}
     t_end = time.time() + wait_s
     while time.time() < t_end:
@@ -1237,47 +1246,56 @@ def study_past(bots, wait_s=1800, poll_s=10):
     now = int(time.time() * 1000)
     ctxs = {}
 
-    def ctx_for(coin):
-        if coin not in ctxs:
-            try:
-                with LOCK:
-                    cs = COIN[coin]["candles"]
-                    fr = {tf: cs.get(tf) for tf in tf_ms}
-                if any(f is None or f.empty for f in fr.values()):
-                    ctxs[coin] = None
-                else:
-                    fr = {tf: f[f["timestamp"] + tf_ms[tf] <= now] for tf, f in fr.items()}
-                    delta = {int(r[0]): 2 * r[2] - r[1] for r in oi.volume_series("5m", coin)}
-                    funding = [tuple(x) for x in oi.funding_series("5m", coin)]
-                    ctxs[coin] = proj.Context(fr["5m"], fr["15m"], fr["1h"], fr["4h"], delta=delta, funding=funding,
-                                              timing=None, armed={}, cfg=proj.CONFIG, coin=coin)
-            except Exception as e:
-                print(f"  Learned Filter: couldn't rebuild {coin} history for past trades ({type(e).__name__}: {e})")
-                ctxs[coin] = None
-        return ctxs[coin]
+    def ctx_maker(vwap):
+        def ctx_for(coin):
+            if (coin, vwap) not in ctxs:
+                try:
+                    with LOCK:
+                        cs = COIN[coin]["candles"]
+                        fr = {tf: cs.get(tf) for tf in tf_ms}
+                    if any(f is None or f.empty for f in fr.values()):
+                        ctxs[(coin, vwap)] = None
+                    else:
+                        fr = {tf: f[f["timestamp"] + tf_ms[tf] <= now] for tf, f in fr.items()}
+                        if vwap:
+                            ctxs[(coin, vwap)] = strat_vwap.Context(fr["5m"], cfg=strat_vwap.CONFIG)
+                        else:
+                            delta = {int(r[0]): 2 * r[2] - r[1] for r in oi.volume_series("5m", coin)}
+                            funding = [tuple(x) for x in oi.funding_series("5m", coin)]
+                            ctxs[(coin, vwap)] = proj.Context(fr["5m"], fr["15m"], fr["1h"], fr["4h"], delta=delta,
+                                                              funding=funding, timing=None, armed={}, cfg=proj.CONFIG, coin=coin)
+                except Exception as e:
+                    print(f"  couldn't rebuild {coin} history for past trades ({type(e).__name__}: {e})")
+                    ctxs[(coin, vwap)] = None
+            return ctxs[(coin, vwap)]
+        return ctx_for
 
     def candles_for(coin):
         with LOCK:
             cs = COIN[coin]["candles"]
             return {"1m": cs.get("1m"), "5m": cs.get("5m")}
 
-    trades, known = [], set()
-    for k in PAST_FAMILY:
-        b = bots.get(k)
-        if b is None:
-            continue
-        with b.lock:
-            trades += [(k, dict(x)) for x in b.book.closed]
-    for b in (lf, bots.get("b3")):
-        if b is not None:
+    out = {}
+    for b in todo:
+        trades = []
+        for k in past_sources(b.key):
+            src = bots.get(k)
+            if src is not None:
+                with src.lock:
+                    trades += [(k, dict(x)) for x in src.book.closed]
+        known = set()
+        for m in [b.memory] + [o for o in b.brain.others if isinstance(o, tmem.SetupMemory)]:
+            owner = next((x for x in bots.values() if x.memory is m), b)
+            with owner.lock:
+                known |= {tmem.SetupMemory.key(x) for x in m.done + m.open}
+        n = b.past.study(trades, known, ctx_maker(not b.needs_futures), candles_for, now)
+        out[b.key] = n
+        if n:
+            who = "Project and its copies" if b.key == "b8" else "this bot"
             with b.lock:
-                known |= {tmem.SetupMemory.key(x) for x in b.memory.done + b.memory.open}
-    n = lf.past.study(trades, known, ctx_for, candles_for, now)
-    if n:
-        with lf.lock:
-            lf.brain.note(now, f"studied {n} past trades from Project and its copies (closed before it could watch them)")
-        print(f"  Learned Filter: studied {n} past trades from Project and its copies")
-    return n
+                b.brain.note(now, f"studied {n} past trades from {who} (closed before it could watch them)")
+            print(f"  {b.name}: its brain studied {n} past trades")
+    return out
 
 
 # ---------------- web server ----------------
