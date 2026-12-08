@@ -41,10 +41,11 @@ try:
     import coins as C                   # the coin list + per-coin settings (bucket size, decimals, wall sizes)
     import data_check as dchk           # interval check of the data the bots use (no extra requests)
     import backup_data as bk            # daily backup of data/ to backups/ and OneDrive
+    import trade_memory as tmem         # each setup's numbers + what skipped setups would have done (Patterns tab)
 except ImportError as e:
     raise SystemExit(f"Missing file: {e.name}.py - keep terminal.py in the same folder as "
                      "fetch_candles.py, record_orderbook.py, open_interest.py, strategy.py, strategy_vwap.py, project.py, project_clones.py, rsi_timing.py, "
-                     "journal.py, coins.py, data_check.py and backup_data.py.")
+                     "journal.py, coins.py, data_check.py, backup_data.py and trade_memory.py.")
 
 import ccxt
 import numpy as np
@@ -560,6 +561,7 @@ class PaperBot:
         except Exception as e:
             print(f"  {name}: couldn't read saved account ({e}) - starting a fresh one")
         self.versions.setdefault(self.rules_ver, int(time.time() * 1000))
+        self.memory = tmem.SetupMemory(self.FILE, cfg)    # setups it didn't take, followed as "shadow trades" (watch only)
 
     KEEP = 500                                            # closed trades kept in the account file; older ones -> archive
 
@@ -599,6 +601,7 @@ class PaperBot:
             self.archived = 0
             self.versions = {self.rules_ver: int(time.time() * 1000)}
             self.funnel = self.new_funnel()
+            self.memory.reset()
             self.save()
 
     def log(self, kind, coin, text, t=None):
@@ -759,6 +762,10 @@ class PaperBot:
                         self.log("manage", strat.coin_of(p), f"{p['setup'].lower()} {p['side']}: {note}")
             if len(self.book.closed) != before or moved:
                 self.save()
+            try:
+                self.memory.step(self.candles_1m, now)    # follow the shadow trades (at most every 20s)
+            except Exception:
+                traceback.print_exc()
             if not self.enabled:
                 self.status = self.paused_text()
                 return
@@ -820,6 +827,7 @@ class PaperBot:
             return True
         self.manage_open(coin, ctx, i, now, price)
         for sig in ctx.evaluate(i):
+            feats = self.features_of(ctx, i, sig, d)
             entry = dict(time=now, coin=coin, setup=sig.setup, side=sig.side, entry=sig.entry, stop=sig.stop,
                          target=sig.target, rr=round(sig.rr, 2), reasons=sig.reasons, taken=False)
             self.count(coin, "found")
@@ -828,6 +836,7 @@ class PaperBot:
                 entry["taken"] = pos is not None
                 if pos:
                     pos["rules_ver"] = self.rules_ver     # which version of the settings took this trade
+                    pos["features"] = feats               # the setup's numbers when it was taken (Patterns tab)
                     self.count(coin, "taken")
                     print(f"{time.strftime('%I:%M:%S %p')}  {self.name.upper()}: opened {coin} {sig.setup} {sig.side} at "
                           f"${C.fp(pos['entry'], coin)}  stop ${C.fp(sig.stop, coin)}  target ${C.fp(sig.target, coin)}  "
@@ -843,12 +852,15 @@ class PaperBot:
             if entry.get("skip"):
                 self.log("skip", coin, f"{sig.setup.lower()} {sig.side} signal not taken - {entry['skip']}")
                 self.count(coin, "skip", journal.skip_kind(entry["skip"]))
+                self.memory.add(coin, sig, entry["skip"], journal.skip_kind(entry["skip"]), feats, self.rules_ver, price, now)
             self.signals.append(entry)
         for sig in getattr(ctx, "blocked", []):            # setups a gate turned down (if the rules report any)
             self.signals.append(dict(time=now, coin=coin, setup=sig.setup, side=sig.side, entry=sig.entry, stop=sig.stop,
                                      target=sig.target, rr=round(sig.rr, 2), reasons=sig.reasons, taken=False, blocked=True))
             self.count(coin, "found")
             self.count(coin, "skip", "blocked")
+            self.memory.add(coin, sig, "turned down by this bot's extra rule", "blocked", self.features_of(ctx, i, sig, d),
+                            self.rules_ver, price, now)
         if hasattr(ctx, "drawings"):                      # lines/levels this bot draws on the chart
             try:
                 per["drawings"] = dict(candle=last_closed, items=ctx.drawings(i))
@@ -882,6 +894,19 @@ class PaperBot:
                          f"{res[1]} {x['r']:+.2f}R (${x['pnl']:+,.2f})", x["exit_time"])
             elif res:
                 self.log("manage", coin, f"{p['setup'].lower()} {p['side']}: {res}")
+
+    @staticmethod
+    def features_of(ctx, i, sig, d):
+        """The setup's numbers (trade_memory.features) - never allowed to stop the bot from trading."""
+        try:
+            return tmem.features(ctx, i, sig, d)
+        except Exception as e:
+            return dict(error=f"{type(e).__name__}: {e}")
+
+    @staticmethod
+    def candles_1m():
+        with LOCK:
+            return {c: COIN[c]["candles"].get("1m") for c in C.ORDER}
 
     def why_not(self, sig, coin):
         """Which account rule stopped a valid signal."""
@@ -982,7 +1007,8 @@ def journal_data(coin=None):
                             closed=list(b.book.closed), open=[dict(x) for x in b.book.open], cfg=b.cfg,
                             events=list(b.events), funnel=json.loads(json.dumps(b.funnel)), rules_ver=b.rules_ver,
                             versions=dict(b.versions), enabled=b.enabled, settings=bot_settings(k, b.cfg),
-                            control="b3" if k in CLONE_KEYS else None))
+                            control="b3" if k in CLONE_KEYS else None,
+                            shadows=b.memory.finished(), shadows_open=list(b.memory.open)))
     return journal.dashboard(raw, coin, now=int(time.time() * 1000))
 
 

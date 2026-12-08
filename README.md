@@ -25,6 +25,7 @@ A live trading terminal for **BTC, ETH, SOL and ZEC**, running locally in your b
 | `project_clones.py` | The four Project copies for the experiment (Project itself is the control group). All their settings are at the top |
 | `strategy_vwap.py` | The **VWAP Reversion** strategy |
 | `journal.py` | The trade journal page: every trade's reasoning, entry/exit and what went right or wrong |
+| `trade_memory.py` | The bots' memory: each setup's numbers, plus what skipped setups would have done (the dashboard's Patterns tab) |
 | `backtest.py` | Tests the strategies on saved history and writes `backtest_report.html` |
 | `data_check.py` | Checks the data the bots trade on, every 30 min inside the terminal (or run it yourself) |
 | `backup_data.py` | Backs up your `data/` folder once a day (inside the terminal) to `backups/` and OneDrive |

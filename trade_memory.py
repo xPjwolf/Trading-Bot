@@ -1,0 +1,292 @@
+"""
+trade_memory.py - the bots' memory of every setup they found, so you can see which conditions win.
+
+WHAT IT RECORDS
+  1. A SNAPSHOT of each setup's numbers at the moment the bot judged it (RSI, futures delta, trend, the move before,
+     volume, volatility, session...). Every number comes from candles that had already closed - nothing from later.
+     Taken trades carry their snapshot on the trade itself (trade["features"]).
+  2. SHADOW TRADES: setups a bot found but did NOT take (account full, cooldown, already in one, a copy's extra rule
+     turned it down...). Each one is followed on 1-minute candles exactly as if it had been taken - same entry,
+     stop, target and time limit - to see what WOULD have happened. If a candle touches both the stop and the target,
+     it counts as a loss (the cautious choice). Results are in R after fees and slippage, like real trades.
+
+WHAT IT NEVER DOES
+  It doesn't change any trade. The bots trade exactly as before; this only watches and writes things down.
+  Project (the control group) stays untouched.
+
+FILES (per bot, next to its account file in data/paper/)
+  <account>_shadows.jsonl        finished shadow trades, one per line, never trimmed (reading it back is capped)
+  <account>_shadows_open.json    shadow trades still being followed
+"""
+
+import json
+import math
+import re
+import time
+from datetime import datetime, timezone
+
+import numpy as np
+
+H = 3_600_000
+M1, M5 = 60_000, 300_000
+READ_CAP = 20_000                     # finished shadow trades read back at start (newest)
+OPEN_CAP = 400                        # shadow trades followed at once (oldest dropped beyond this)
+
+
+# ---------------- the snapshot ----------------
+
+def _num(x):
+    try:
+        v = float(x)
+        return v if math.isfinite(v) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _session(hour):
+    return "Asia" if hour < 7 else "London" if hour < 13 else "New York" if hour < 21 else "Late US"
+
+
+def _level_type(origin):
+    s = (origin or "").lower()
+    if not s:
+        return None
+    if s.startswith("correction"):
+        return "correction (continuation)"
+    if "imbalance" in s or "fair value gap" in s:
+        return "imbalance / gap zone"
+    for tf in ("4h", "1h", "15m"):
+        if tf in s:
+            return f"{tf} swing level" if "swing" in s else f"{tf} level"
+    return "session / day high-low"
+
+
+_RSI_RE = re.compile(r"RSI\s+(\d+(?:\.\d+)?)->(\d+(?:\.\d+)?):\s+([\d.]+)\s+pts/candle\s+[<>]=?\s+needed\s+([\d.]+)")
+
+
+def features(ctx, i, sig, delta=None):
+    """Numbers describing setup `sig` at 5m candle i of `ctx`. Side-relative where it matters (+ = in the trade's
+    favour), so longs and shorts share one meaning. Any number that can't be worked out is simply left out."""
+    s = 1 if sig.side == "long" else -1
+    t = int(sig.time)
+    f = {}
+    dt = datetime.fromtimestamp(t / 1000, tz=timezone.utc)
+    f["hour_utc"] = dt.hour
+    f["weekend"] = dt.weekday() >= 5
+    f["rr"] = _num(getattr(sig, "rr", None))
+    reasons = getattr(sig, "reasons", None) or {}
+    try:
+        c, atr = ctx.c, ctx.atr
+        price = float(c[i])
+        a5 = float(atr[i]) if atr[i] > 0 else None
+        a1h = None
+        if hasattr(ctx, "atr1h_at"):
+            a1h = _num(ctx.atr1h_at(int(ctx.t5[i])))
+        if not a1h and a5:
+            a1h = a5 * math.sqrt(12)                     # rough 1h ATR from the 5m one
+        if a1h:
+            f["stop_atr1h"] = abs(float(sig.entry) - float(sig.stop)) / a1h
+            if i >= 12:
+                f["move_1h_atr1h"] = s * (price - float(c[i - 12])) / a1h
+        if a5 and i >= 60:
+            base = float(np.median(atr[max(0, i - 288):i]))
+            if base > 0:
+                f["volatility"] = a5 / base
+        rng = float(ctx.h[i] - ctx.l[i])
+        if rng > 0:
+            f["candle_body"] = s * float(c[i] - ctx.o[i]) / rng   # +1 = full candle in the trade's direction
+        r5 = _num(ctx.rsi[i])
+        if r5 is not None:
+            f["rsi5_against"] = r5 if s > 0 else 100 - r5        # low = stretched against the trade (oversold for a long)
+    except Exception:
+        pass
+    try:
+        vol = ctx.c5["volume"].to_numpy(dtype=float)
+        if i >= 20:
+            avg = float(vol[i - 20:i].mean())
+            if avg > 0:
+                f["volume_ratio"] = float(vol[i]) / avg
+    except Exception:
+        pass
+    try:
+        d = delta if delta is not None else (getattr(ctx, "delta", None) or {}).get(int(ctx.t5[i]))
+        if d is not None:
+            past = [abs(v) for k, v in (getattr(ctx, "delta", None) or {}).items()
+                    if int(ctx.t5[i]) - 48 * M5 <= k < int(ctx.t5[i]) and v is not None]
+            typ = float(np.median(past)) if len(past) >= 12 else None
+            if typ:
+                f["delta_strength"] = s * float(d) / typ        # + = futures flow agreeing, in "typical candles"
+    except Exception:
+        pass
+    try:
+        if hasattr(ctx, "trend"):
+            tr = int(ctx.trend(int(ctx.t5[i])))
+            f["trend"] = "with" if tr == s else "against" if tr == -s else "unclear"
+    except Exception:
+        pass
+    try:
+        fr = ctx.funding_at(t) if hasattr(ctx, "funding_at") else None
+        if fr is not None:
+            f["funding_side"] = s * float(fr)                    # + = traders on the trade's side are paying
+    except Exception:
+        pass
+    m = _RSI_RE.search(str(reasons.get("15m_rsi", "")))
+    if m:
+        ext, now, speed, need = (float(x) for x in m.groups())
+        f["rsi15_extreme"] = ext if s < 0 else 100 - ext         # high = was very stretched before turning
+        if need > 0:
+            f["rsi15_margin"] = speed / need                     # 1.0 = turned exactly as fast as learned
+    if reasons.get("mode"):
+        f["mode"] = "range" if str(reasons["mode"]).upper() == "RANGE" else "trending"
+    lt = _level_type(reasons.get("origin"))
+    if lt:
+        f["level"] = lt
+    w = re.match(r"(\d+)\s*min", str(reasons.get("waited", "")))
+    if w:
+        f["waited_min"] = int(w.group(1))
+    return {k: (round(v, 4) if isinstance(v, float) else v) for k, v in f.items() if v is not None}
+
+
+# ---------------- shadow trades ----------------
+
+def _cost(price, cfg):
+    return price * (2 * cfg["fee_pct"] + 2 * cfg["slippage_pct"]) / 100
+
+
+def r_at(sh, exit_price, cfg):
+    """R after fees and slippage for a shadow trade closed at exit_price (same maths as the account's trades)."""
+    s = 1 if sh["side"] == "long" else -1
+    cost = _cost(sh["entry"], cfg)
+    risk = abs(sh["entry"] - sh["stop"]) + cost
+    return (s * (exit_price - sh["entry"]) - cost) / risk if risk > 0 else 0.0
+
+
+def follow(sh, c1, cfg, now):
+    """Move one shadow trade forward on 1m candles (DataFrame or None). Returns True once it has finished.
+    Sets sh['result'] ('target' / 'stop' / 'time'), sh['r'], sh['exit_time'], sh['exit'] and best/worst points."""
+    if c1 is None or not len(c1):
+        return False
+    start = int(sh.get("checked_to") or sh.get("start") or sh["time"])
+    ts = c1["timestamp"].to_numpy(dtype=np.int64)
+    a = int(np.searchsorted(ts, start, side="left"))
+    end_t = int(sh.get("start") or sh["time"]) + int(cfg["max_hold_h"] * H)
+    s = 1 if sh["side"] == "long" else -1
+    hi, lo, cl = (c1[k].to_numpy(dtype=float) for k in ("high", "low", "close"))
+    for j in range(a, len(ts)):
+        tj = int(ts[j])
+        if tj + M1 > now:                                 # only finished 1m candles
+            break
+        fav, adv = (hi[j], lo[j]) if s > 0 else (lo[j], hi[j])
+        sh["best"] = round(max(sh.get("best", 0.0), float(s * (fav - sh["entry"]))), 8)    # price distance, not R
+        sh["worst"] = round(max(sh.get("worst", 0.0), float(s * (sh["entry"] - adv))), 8)
+        hit_stop = (lo[j] <= sh["stop"]) if s > 0 else (hi[j] >= sh["stop"])
+        hit_tgt = (hi[j] >= sh["target"]) if s > 0 else (lo[j] <= sh["target"])
+        if hit_stop or hit_tgt:                           # both in one candle -> count it as the stop (cautious)
+            res, px = ("stop", sh["stop"]) if hit_stop else ("target", sh["target"])
+            sh.update(result=res, exit=float(px), exit_time=tj + M1, r=round(float(r_at(sh, px, cfg)), 4))
+            return True
+        if tj + M1 >= end_t:
+            sh.update(result="time", exit=float(cl[j]), exit_time=tj + M1, r=round(float(r_at(sh, cl[j], cfg)), 4))
+            return True
+        sh["checked_to"] = tj + M1
+    if now - end_t > 6 * H and int(sh.get("checked_to") or 0) < end_t:   # candles for its window never arrived
+        sh.update(result="no data", r=None, exit_time=now)
+        return True
+    return False
+
+
+class SetupMemory:
+    """One bot's shadow trades. Thread safety: the bot calls everything while holding its own lock."""
+
+    def __init__(self, account_file, cfg):
+        self.cfg = cfg
+        self.DONE = account_file.with_name(account_file.stem + "_shadows.jsonl")
+        self.OPEN = account_file.with_name(account_file.stem + "_shadows_open.json")
+        self.open, self.done = [], []
+        self._last_follow = 0.0
+        try:
+            self.open = json.loads(self.OPEN.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            print(f"  couldn't read {self.OPEN.name} ({e}) - starting fresh")
+        try:
+            lines = self.DONE.read_text(encoding="utf-8").splitlines()[-READ_CAP:]
+            for ln in lines:
+                try:
+                    self.done.append(json.loads(ln))
+                except ValueError:
+                    pass                                  # a half-written last line after a crash
+        except FileNotFoundError:
+            pass
+        self._seen = {self.key(x) for x in self.open + self.done[-2000:]}
+
+    @staticmethod
+    def key(x):
+        return (x.get("coin", "BTC"), x["setup"], x["side"], int(x["time"]))
+
+    def add(self, coin, sig, why, kind, feats, rules_ver=None, price=None, now=None):
+        """Start following a setup that wasn't taken, entered like a real trade would have been: at the live price
+        when the bot judged it (else the candle's close), from that moment on. Returns True if it's new."""
+        entry = float(price or sig.entry)
+        sh = dict(coin=coin, setup=sig.setup, side=sig.side, time=int(sig.time), start=int(now or sig.time),
+                  entry=entry, stop=float(sig.stop), target=float(sig.target), skip=why, skip_kind=kind,
+                  features=feats or {}, rules_ver=rules_ver)
+        long_ = sig.side == "long"
+        if not ((sh["stop"] < entry < sh["target"]) if long_ else (sh["target"] < entry < sh["stop"])):
+            return False                                  # price was already past the stop or target: couldn't be traded
+        sh["rr"] = round(r_at(sh, sh["target"], self.cfg), 3)
+        k = self.key(sh)
+        if k in self._seen:
+            return False
+        self._seen.add(k)
+        self.open.append(sh)
+        del self.open[:-OPEN_CAP]
+        self.save_open()
+        return True
+
+    def step(self, candles_1m, now, every_s=20):
+        """Follow every open shadow trade. candles_1m: coin -> 1m DataFrame (or a function returning that).
+        Cheap: runs at most every `every_s` seconds, and not at all while nothing is being followed."""
+        if not self.open or time.time() - self._last_follow < every_s:
+            return 0
+        self._last_follow = time.time()
+        if callable(candles_1m):
+            candles_1m = candles_1m()
+        finished = []
+        for sh in self.open:
+            try:
+                if follow(sh, candles_1m.get(sh.get("coin", "BTC")), self.cfg, now):
+                    finished.append(sh)
+            except Exception as e:
+                sh.update(result="no data", r=None, exit_time=now, error=f"{type(e).__name__}: {e}")
+                finished.append(sh)
+        if finished:
+            ids = {id(x) for x in finished}
+            self.open = [x for x in self.open if id(x) not in ids]
+            for x in finished:
+                x.pop("checked_to", None)
+            self.DONE.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.DONE, "a", encoding="utf-8") as f:
+                f.write("".join(json.dumps(x) + "\n" for x in finished))
+            self.done += finished
+            del self.done[:-READ_CAP]
+        self.save_open()
+        return len(finished)
+
+    def save_open(self):
+        self.OPEN.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.OPEN.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self.open), encoding="utf-8")
+        tmp.replace(self.OPEN)
+
+    def reset(self):
+        """Account reset: keep the old shadow history aside rather than deleting it."""
+        stamp = int(time.time())
+        for p in (self.DONE, self.OPEN):
+            if p.exists():
+                p.replace(p.with_name(f"{p.stem}_reset_{stamp}{p.suffix}"))
+        self.open, self.done, self._seen = [], [], set()
+
+    def finished(self):
+        return [x for x in self.done if x.get("r") is not None]

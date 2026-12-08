@@ -49,7 +49,7 @@ with sync_playwright() as p:
     check("dashboard: clicking a bot opens its detail with the activity log", 'Activity' in pg.inner_text('#sections')
           and pg.locator('#views button.on').inner_text() == 'Bot detail')
     for v, word in (('vs', 'The experiment at a glance'), ('exits', 'How trades ended'), ('signals', 'why some weren'),
-                    ('rules', 'settings version'), ('trades', 'Trades')):
+                    ('patterns', 'would have happened'), ('rules', 'settings version'), ('trades', 'Trades')):
         pg.click(f'#views button[data-v="{v}"]'); pg.wait_for_timeout(600)
         txt = pg.inner_text('#sections')
         check(f"dashboard: '{v}' tab shows its content", word in txt, txt[:80])

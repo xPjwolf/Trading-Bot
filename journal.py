@@ -466,6 +466,161 @@ def version_table(trades, versions, current):
     return rows
 
 
+# ---------------- Patterns: which conditions win (taken trades + what skipped setups WOULD have done) ----------------
+
+PATTERN_MIN = 30                   # trades in a group before it gets a verdict
+PATTERN_Z = 2.58                   # 99% range, stricter than usual: many groups are checked at once, so luck shows up somewhere
+
+
+def _cuts(edges, names):
+    """Bucket a number by edges: _cuts([30, 45], ['a', 'b', 'c']) -> a below 30, b 30-45, c 45 and up."""
+    def f(v):
+        if v is None:
+            return None
+        for e, n in zip(edges, names):
+            if v < e:
+                return n
+        return names[-1]
+    f.order = names
+    return f
+
+
+def _cats(names=None):
+    def f(v):
+        return None if v is None else str(v)
+    f.order = names
+    return f
+
+
+SESS = _cuts([7, 13, 21], ["Asia (0-7 UTC)", "London (7-13 UTC)", "New York (13-21 UTC)", "Late US (21-24 UTC)"])
+PATTERN_FEATURES = [
+    # key, title, what it means, bucketer (returns the group's name, or None to leave the trade out)
+    ("coin", "Coin", "which coin", _cats(["BTC", "ETH", "SOL", "ZEC"])),
+    ("setup", "Setup", "which kind of setup", _cats()),
+    ("side", "Direction", "long or short", _cats(["long", "short"])),
+    ("hour_utc", "Session", "time of day the setup appeared", SESS),
+    ("weekend", "Weekday or weekend", "", lambda v: None if v is None else ("weekend" if v else "weekday")),
+    ("trend", "Higher-timeframe trend", "the 4h/1h trend compared with the trade's direction",
+     _cats(["with", "against", "unclear"])),
+    ("level", "Where the reaction happened", "the kind of level or zone price reacted at", _cats()),
+    ("mode", "Market mode", "the RSI timing's range/trending read", _cats(["trending", "range"])),
+    ("delta_strength", "Futures delta strength", "this candle's buy-minus-sell, compared with a typical candle (+ = agreeing with the trade)",
+     _cuts([0, 0.5, 1.5], ["against the trade", "weak (0-0.5x typical)", "normal (0.5-1.5x)", "strong (1.5x+)"])),
+    ("rsi15_margin", "How fast the 15m RSI turned", "compared with the learned speed it needed (1x = just enough)",
+     _cuts([1.25, 2], ["just enough (1-1.25x)", "faster (1.25-2x)", "much faster (2x+)"])),
+    ("rsi15_extreme", "How stretched the 15m RSI was", "how far RSI had gone against the trade before turning",
+     _cuts([60, 70, 80], ["mild (under 60)", "60-70", "70-80", "extreme (80+)"])),
+    ("rsi5_against", "5m RSI at entry", "flipped for shorts: low = stretched against the trade",
+     _cuts([30, 45, 55, 70], ["under 30", "30-45", "45-55", "55-70", "70+"])),
+    ("move_1h_atr1h", "Move in the hour before", "price move over the last hour in 1h ATRs (+ = already going the trade's way)",
+     _cuts([-1, 0, 1], ["sharp move against (< -1)", "against (-1 to 0)", "with (0 to 1)", "sharp move with (> 1)"])),
+    ("stop_atr1h", "Stop distance", "entry to stop, in 1h ATRs", _cuts([0.5, 1, 2], ["tight (< 0.5)", "0.5-1", "1-2", "wide (2+)"])),
+    ("rr", "Planned reward:risk", "after costs", _cuts([1.75, 2, 3], ["1.5-1.75", "1.75-2", "2-3", "3+"])),
+    ("volume_ratio", "Volume on the entry candle", "compared with the 20 candles before",
+     _cuts([0.7, 1.5, 3], ["quiet (< 0.7x)", "normal (0.7-1.5x)", "busy (1.5-3x)", "spike (3x+)"])),
+    ("volatility", "Volatility", "5m ATR compared with its past day",
+     _cuts([0.8, 1.25], ["calm (< 0.8x)", "normal (0.8-1.25x)", "wild (1.25x+)"])),
+    ("candle_body", "Entry candle", "how much of the candle moved in the trade's direction",
+     _cuts([0.3, 0.6], ["small body (< 30%)", "medium (30-60%)", "strong (60%+)"])),
+    ("funding_side", "Funding", "+ = traders on the trade's side are paying",
+     _cuts([0, 0.01], ["trade's side is paid", "small (0-0.01%)", "trade's side pays (0.01%+)"])),
+    ("waited_min", "Wait before entry", "minutes from the reaction to the entry",
+     _cuts([15, 45, 120], ["under 15 min", "15-45 min", "45 min-2h", "2h+"])),
+]
+
+
+def pattern_rows(closed, shadows, coin=None):
+    """One row per finished outcome: real trades that carry a snapshot, plus finished shadow trades."""
+    rows = []
+    for x in closed:
+        if x.get("features") is None or (coin and coin_of(x) != coin):
+            continue
+        rows.append(dict(f=x["features"], r=float(x.get("r", 0.0)), t=int(x.get("signal_time") or x["entry_time"]),
+                         shadow=False, coin=coin_of(x), setup=x["setup"], side=x["side"]))
+    for x in shadows or []:
+        if x.get("r") is None or (coin and coin_of(x) != coin):
+            continue
+        rows.append(dict(f=x.get("features") or {}, r=float(x["r"]), t=int(x["time"]), shadow=True, coin=coin_of(x),
+                         setup=x["setup"], side=x["side"], skip_kind=x.get("skip_kind")))
+    rows.sort(key=lambda z: z["t"])
+    return rows
+
+
+def _group_stats(g, split_t):
+    n = len(g)
+    rs = [z["r"] for z in g]
+    avg = sum(rs) / n
+    sd = math.sqrt(sum((r - avg) ** 2 for r in rs) / (n - 1)) if n > 1 else 0.0
+    half = PATTERN_Z * sd / math.sqrt(n) if n > 1 else None
+    lo, hi = (avg - half, avg + half) if half is not None else (None, None)
+    old = [z["r"] for z in g if z["t"] < split_t]
+    new = [z["r"] for z in g if z["t"] >= split_t]
+    o_avg = sum(old) / len(old) if old else None
+    n_avg = sum(new) / len(new) if new else None
+    if n < PATTERN_MIN:
+        verdict, label = "few", f"too few to tell ({n} of {PATTERN_MIN})"
+    elif lo is not None and lo > 0:
+        verdict, label = "take", "wins beyond luck"
+    elif hi is not None and hi < 0:
+        verdict, label = "avoid", "loses beyond luck"
+    else:
+        verdict, label = "unclear", "can't tell from break-even yet"
+    if verdict in ("take", "avoid"):                      # must hold in the older AND the newer half of the data
+        sign = 1 if verdict == "take" else -1
+        if o_avg is None or n_avg is None or o_avg * sign <= 0 or n_avg * sign <= 0:
+            verdict, label = "unclear", label + ", but not in both halves of the time - could be one lucky spell"
+    return dict(n=n, real=sum(not z["shadow"] for z in g), shadow=sum(z["shadow"] for z in g),
+                win_rate=sum(r > 0 for r in rs) / n * 100, avg_r=avg, lo=lo, hi=hi, older_avg=o_avg, newer_avg=n_avg,
+                verdict=verdict, label=label)
+
+
+def pattern_report(rows):
+    """For each condition (RSI, delta, trend, session...), how its groups did. Verdicts are strict on purpose:
+    at least PATTERN_MIN trades, a 99% range clear of break-even, and the same result in the older and newer half."""
+    if not rows:
+        return dict(n=0, real=0, shadow=0, features=[], take=[], avoid=[])
+    split_t = rows[len(rows) // 2]["t"]
+    out = dict(overall=_group_stats(rows, split_t), n=len(rows), real=sum(not z["shadow"] for z in rows),
+               shadow=sum(z["shadow"] for z in rows), first=rows[0]["t"], last=rows[-1]["t"], features=[], take=[], avoid=[])
+    for key, title, about, bucket in PATTERN_FEATURES:
+        groups = {}
+        for z in rows:
+            v = z.get(key) if key in ("coin", "setup", "side") else z["f"].get(key)
+            name = bucket(v)
+            if name is not None:
+                groups.setdefault(name, []).append(z)
+        if not groups:
+            continue
+        order = getattr(bucket, "order", None) or sorted(groups)
+        names = [n for n in order if n in groups] + sorted(n for n in groups if n not in order)
+        gs = []
+        for name in names:
+            st = _group_stats(groups[name], split_t)
+            st["name"] = name
+            gs.append(st)
+            if st["verdict"] in ("take", "avoid") and len(names) > 1:    # one group = just the overall result
+                out[st["verdict"]].append(dict(feature=title, group=name, n=st["n"], avg_r=st["avg_r"], win_rate=st["win_rate"]))
+        out["features"].append(dict(key=key, title=title, about=about, groups=gs, covered=sum(g["n"] for g in gs)))
+    out["take"].sort(key=lambda g: -g["avg_r"])
+    out["avoid"].sort(key=lambda g: g["avg_r"])
+    return out
+
+
+_PAT_MEMO = {}
+
+
+def patterns_for(key, closed, shadows, coin=None):
+    """pattern_report for one bot, re-worked only when its trades or shadow trades change (the page asks every 15s)."""
+    sig = (key, coin, len(closed), closed[-1].get("exit_time") if closed else 0, len(shadows or []),
+           (shadows or [{}])[-1].get("exit_time") if shadows else 0)
+    hit = _PAT_MEMO.get((key, coin))
+    if hit and hit[0] == sig:
+        return hit[1]
+    rep = pattern_report(pattern_rows(closed, shadows, coin))
+    _PAT_MEMO[(key, coin)] = (sig, rep)
+    return rep
+
+
 def pnl_curve(trades):
     """Running P&L in $ (the simple chart): one point per closed trade, starting at 0."""
     tr = sorted(trades, key=lambda x: x["exit_time"])
@@ -508,19 +663,21 @@ def dashboard(bots, coin=None, now=None, max_rows=400):
             g["win_rate"] = g["wins"] / g["trades"] * 100
             g["avg_r"] = g["r"] / g["trades"]
         recent = sorted(closed, key=lambda x: -x["exit_time"])[:max_rows]
-        trades = [dict({k: v for k, v in x.items() if k not in ("reasons", "mgmt")}, id=trade_id(x), coin=coin_of(x),
+        trades = [dict({k: v for k, v in x.items() if k not in ("reasons", "mgmt", "features")}, id=trade_id(x), coin=coin_of(x),
                        exit_kind=exit_kind(x), reasons=x.get("reasons", {}), moves=len(x.get("mgmt") or [])) for x in recent]
         cfg = b["cfg"]
         row = dict(key=b["key"], name=b["name"], strat=b.get("strat", ""), control=b.get("control"), start=b["start"],
                    equity=b["equity"], stats=st, by_setup=by, by_coin=by_coin, pnl_curve=pnl_curve(closed),
                    trades=trades, trades_total=len(closed),
-                   open=[dict({k: v for k, v in x.items() if k not in ("mgmt",)}, id=trade_id(x), coin=coin_of(x),
+                   open=[dict({k: v for k, v in x.items() if k not in ("mgmt", "features")}, id=trade_id(x), coin=coin_of(x),
                               moves=len(x.get("mgmt") or [])) for x in opened],
                    exits=exit_table(closed), funnel=funnel_view(b.get("funnel"), coin),
                    rules_ver=b.get("rules_ver"), versions=version_table(closed, b.get("versions"), b.get("rules_ver")),
                    settings=b.get("settings") or [], risk_pct=cfg.get("risk_pct"), max_hold_h=cfg.get("max_hold_h"),
                    max_open=cfg.get("max_open"), enabled=b.get("enabled", True),
-                   events=[e for e in (b.get("events") or [])[-150:] if not coin or e.get("coin", "BTC") == coin])
+                   events=[e for e in (b.get("events") or [])[-150:] if not coin or e.get("coin", "BTC") == coin],
+                   patterns=patterns_for(b["key"], b["closed"], b.get("shadows"), coin),
+                   shadows_open=sum(1 for x in (b.get("shadows_open") or []) if not coin or coin_of(x) == coin))
         ctl = by_key.get(b.get("control"))
         if ctl:
             row["vs"] = side_by_side([x for x in ctl["closed"] + ctl["open"] if coin_ok(x)], closed + opened,
@@ -650,7 +807,7 @@ const EXIT_COL = { target: '#26d0a5', stop: '#ff5b6b', 'moved stop': '#fbbf24', 
 const EXIT_SHORT = { target: 'target', stop: 'stop', 'moved stop': 'moved stop', 'managed exit': 'closed early', time: 'time limit', other: 'other', open: 'open' };
 const BOT_COL = ['#22d3ee', '#f472b6', '#a78bfa', '#fbbf24', '#34d399', '#fb923c', '#60a5fa', '#e879f9'];
 const VIEWS = [['overview', 'Overview'], ['vs', 'Side by side'], ['exits', 'How trades ended'], ['signals', 'Signals'],
-               ['rules', 'Rules'], ['bot', 'Bot detail'], ['trades', 'Trades']];
+               ['patterns', 'Patterns'], ['rules', 'Rules'], ['bot', 'Bot detail'], ['trades', 'Trades']];
 const COINS = ['BTC', 'ETH', 'SOL', 'ZEC'];
 async function getJSON(u) { const r = await fetch(u, { cache: 'no-store' }); if (!r.ok) throw new Error(r.status); return r.json(); }
 const store = (k, v) => { localStorage.setItem(k, typeof v === 'string' ? v : JSON.stringify(v)); };
@@ -781,6 +938,35 @@ function signalsView(bots) {
      Setups a Project copy's extra rule turned down don't show here: they're on the Side by side tab as "Only Project took it".</div><div class="cards">${cards}</div>`);
 }
 
+// ---------------- Patterns: which conditions win, from real trades + what skipped setups WOULD have done ----------------
+const PV = { take: 'good', avoid: 'bad', unclear: 'unclear', few: 'early' };
+function patternsView(b) {
+  const p = b.patterns || { n: 0, features: [], take: [], avoid: [] };
+  const intro = `<div class="plain">Every setup this bot found is here: trades it took, <b>plus setups it skipped</b> (account full, cooldown, a copy's extra rule...)
+    followed to the end on 1-minute candles as if they'd been taken, so you see what <b>would</b> have happened. Each group gets a verdict only with
+    30+ trades, a strict 99% range clear of break-even, and the same result in the older and the newer half of the data, so a lucky spell
+    doesn't count. This page only shows; it never changes how any bot trades.</div>`;
+  if (!p.n) return section('Patterns', `${esc(b.name)} · ${coinWord()}`, intro + `<div class="empty">Nothing yet. Each setup is recorded from now on; skipped ones
+    appear once they reach their stop, target or time limit${b.shadows_open ? ` (${b.shadows_open} being followed now)` : ''}.</div>`);
+  const o = p.overall;
+  const li = (arr, empty) => arr.length ? `<ul style="margin:0;padding-left:18px">${arr.slice(0, 6).map(g => `<li>${esc(g.feature)}: <span style="font-weight:600;color:var(--text)">${esc(g.group)}</span>
+    <span class="${cls(g.avg_r)}">${sR(g.avg_r)}</span> <span class="dim">(${g.n})</span></li>`).join('')}</ul>` : `<p>${empty}</p>`;
+  const head = `<div class="big3">
+      <div><h4>All setups</h4><b class="${cls(o.avg_r)}">${sR(o.avg_r)}</b><p>${p.n} outcomes: ${p.real} real trades + ${p.shadow} skipped setups followed to the end
+        ${b.shadows_open ? `· ${b.shadows_open} still being followed` : ''} · ${pct(o.win_rate)} won</p></div>
+      <div><h4>Take more like these</h4>${li(p.take, 'none proven yet')}</div>
+      <div><h4>Avoid these</h4>${li(p.avoid, 'none proven yet')}</div></div>`;
+  const cards = p.features.map(f => {
+    const rows = f.groups.map(g => `<tr><td style="white-space:normal">${esc(g.name)}</td><td>${g.n} <span class="dim">(${g.real} real · ${g.shadow} would-have)</span></td>
+      <td>${pct(g.win_rate)}</td><td class="${cls(g.avg_r)}">${sR(g.avg_r)}</td><td class="dim">${g.lo == null ? '--' : sR(g.lo) + ' to ' + sR(g.hi)}</td>
+      <td><span class="verd ${PV[g.verdict]}">${esc(g.label)}</span></td></tr>`);
+    return `<div class="card"><h3>${esc(f.title)}</h3><div class="sub">${esc(f.about)}${f.covered < p.n ? ` · ${f.covered} of ${p.n} have this number` : ''}</div>
+      ${table(['group', 'trades', 'won', 'avg', 'likely range', 'verdict'], rows, '')}</div>`; }).join('');
+  return section('Patterns', `${esc(b.name)} · ${coinWord()} · ${dfmt(p.first)} to ${dfmt(p.last)}`, intro + head + `<div class="cards" style="grid-template-columns:repeat(auto-fill,minmax(min(600px,100%),1fr))">${cards}</div>`
+    + `<div class="sub" style="margin-top:10px">"Would-have" results use the same entry, stop, target and time limit as a real trade, after fees and slippage; if one
+       1-minute candle touched both the stop and the target, it counts as a loss. Real trades of the Project copies include their stop moves and early exits.</div>`);
+}
+
 // ---------------- Rules: each bot's settings and results under each version of them ----------------
 function rulesView(bots) {
   const fmtv = v => Array.isArray(v) ? v.join(', ') : (v && typeof v === 'object') ? Object.entries(v).map(([k, x]) => `${k}: ${x}`).join(', ') : String(v);
@@ -871,7 +1057,7 @@ function render() {
   $('ctabs').innerHTML = [['all', 'All coins'], ...COINS.map(c => [c, c])].map(([k, n]) => `<button data-c="${k}" class="${k === ctab ? 'on' : ''}">${n}</button>`).join('');
   $('ctabs').querySelectorAll('button').forEach(b => b.onclick = () => { ctab = b.dataset.c; store('journalCoin', ctab); load(); });
   const bsel = $('bsel');
-  bsel.style.display = view === 'bot' || view === 'vs' ? '' : 'none';
+  bsel.style.display = view === 'bot' || view === 'vs' || view === 'patterns' ? '' : 'none';
   const clones = bots.filter(b => b.vs);
   if (!bots.some(b => b.key === botSel)) botSel = bots.length ? bots[0].key : '';
   if (!clones.some(b => b.key === vsSel)) vsSel = clones.length ? clones[0].key : '';
@@ -883,6 +1069,7 @@ function render() {
   else if (view === 'vs') html = clones.length ? vsSummary(clones) + vsDetail(clones.find(b => b.key === vsSel)) : section('Side by side', '', '<div class="empty">No Project copies are running.</div>');
   else if (view === 'exits') html = exitsView(bots);
   else if (view === 'signals') html = signalsView(bots);
+  else if (view === 'patterns') html = patternsView(bots.find(b => b.key === botSel));
   else if (view === 'rules') html = rulesView(bots);
   else if (view === 'bot') html = botView(bots.find(b => b.key === botSel));
   else html = tradesView(bots);
