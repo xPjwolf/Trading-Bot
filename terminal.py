@@ -2875,7 +2875,7 @@ const reasonTxt = r => Object.entries(r || {}).map(([k, v]) => `${k}: ${v}`).joi
 document.querySelectorAll('#bottabs button[data-b]').forEach(b => {
   b.classList.toggle('on', b.dataset.b === botTab);
   b.onclick = () => { botTab = b.dataset.b; localStorage.setItem('botTab', botTab);
-    document.querySelectorAll('#bottabs button[data-b]').forEach(x => x.classList.toggle('on', x === b)); renderBot(); tick(loadBot); };
+    document.querySelectorAll('#bottabs button[data-b]').forEach(x => x.classList.toggle('on', x === b)); renderBot(); drawBotOnChart(); tick(loadBot); };
 });
 async function loadBot() {
   const myCoin = coin, myTab = botTab;               // only this coin + the open tab's checklist (keeps it small)
@@ -3027,13 +3027,16 @@ function drawBotOnChart() {
                                       color: x.pnl >= 0 ? UP : DOWN, text: `${tag} ${x.r >= 0 ? '+' : ''}${x.r.toFixed(1)}R` });
       }
     }
-    for (const p of d.open) {
-      if (p.coin !== coin) continue;
-      const t2 = `${tag} ${shortSetup(p.setup)} ${p.side === 'long' ? 'L' : 'S'}`;
-      botLines.push(candles.createPriceLine({ price: p.entry, color: '#e2e8f0', lineWidth: 1, lineStyle: 1, axisLabelVisible: true, title: `${t2} entry` }));
-      botLines.push(candles.createPriceLine({ price: p.stop, color: DOWN, lineWidth: 1, lineStyle: 1, axisLabelVisible: true, title: `${t2} stop` }));
-      botLines.push(candles.createPriceLine({ price: p.target, color: UP, lineWidth: 1, lineStyle: 1, axisLabelVisible: true, title: `${t2} target` }));
-    }
+  }
+  // entry/stop/target lines: only the bot whose tab is open (some copies move their stop/target), even if its
+  // trade markers are hidden - the other bots' lines would pile on top of each other
+  const d = botsData[botTab];
+  for (const p of (d && d.open) || []) {
+    if (p.coin !== coin) continue;
+    const t2 = `${BOT_TAG[botTab]} ${shortSetup(p.setup)} ${p.side === 'long' ? 'L' : 'S'}`;
+    botLines.push(candles.createPriceLine({ price: p.entry, color: '#e2e8f0', lineWidth: 1, lineStyle: 1, axisLabelVisible: true, title: `${t2} entry` }));
+    botLines.push(candles.createPriceLine({ price: p.stop, color: DOWN, lineWidth: 1, lineStyle: 1, axisLabelVisible: true, title: `${t2} stop` }));
+    botLines.push(candles.createPriceLine({ price: p.target, color: UP, lineWidth: 1, lineStyle: 1, axisLabelVisible: true, title: `${t2} target` }));
   }
   marks.sort((a, b) => a.time - b.time);
   candles.setMarkers(marks);
