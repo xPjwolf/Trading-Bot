@@ -33,8 +33,8 @@ check("Learned Filter is a Project copy with Project's exact rules", X.LEARN.Con
 T.HERE = Path(tempfile.mkdtemp())
 bots = T.make_bots()
 check("the terminal runs it as b8, with the harder-working brain", isinstance(bots["b8"].brain, TB.LearnedFilter))
-check("it reads Project's memory too (read only), and Project still has no brain",
-      bots["b8"].brain.others == [bots["b3"].memory] and bots["b3"].brain is None)
+check("it reads Project's memory too (read only) plus past trades it studied, and Project still has no brain",
+      bots["b8"].brain.others == [bots["b3"].memory, bots["b8"].past] and bots["b3"].brain is None)
 check("its own paper account file", bots["b8"].FILE.name == "project_learned_filter_account.json")
 
 # ---------- memory: its own + Project's, each setup once ----------

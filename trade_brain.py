@@ -157,7 +157,17 @@ class Brain:
             self.diary.append(dict(t=int(now), what=f"started acting: {len(self.rows)} finished setups in memory"))
             changed = True
         del self.diary[:-200]
-        if changed and self.path is not None:
+        if changed:
+            self._save_diary()
+
+    def note(self, now, what):
+        """Add one line to the diary (e.g. past trades it studied)."""
+        self.diary.append(dict(t=int(now), what=what))
+        del self.diary[:-200]
+        self._save_diary()
+
+    def _save_diary(self):
+        if self.path is not None:
             try:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 tmp = self.path.with_suffix(".tmp")

@@ -164,9 +164,11 @@ def r_at(sh, exit_price, cfg):
     return (s * (exit_price - sh["entry"]) - cost) / risk if risk > 0 else 0.0
 
 
-def follow(sh, c1, cfg, now):
+def follow(sh, c1, cfg, now, bar=None):
     """Move one shadow trade forward on 1m candles (DataFrame or None). Returns True once it has finished.
-    Sets sh['result'] ('target' / 'stop' / 'time'), sh['r'], sh['exit_time'], sh['exit'] and best/worst points."""
+    Sets sh['result'] ('target' / 'stop' / 'time'), sh['r'], sh['exit_time'], sh['exit'] and best/worst points.
+    bar: candle length in ms (default 1 minute; past trades older than the 1m history are replayed on 5m)."""
+    M1 = bar or globals()["M1"]
     if c1 is None or not len(c1):
         return False
     start = int(sh.get("checked_to") or sh.get("start") or sh["time"])
@@ -303,6 +305,100 @@ class SetupMemory:
 
     def finished(self):
         return [x for x in self.done if x.get("r") is not None]
+
+
+# =====================================================================================================================
+# PAST TRADES - trades the Project family closed before the memory existed (or before the Learned Filter did), turned
+# into the same kind of memory rows so the Learned Filter can study them from day one. Each one is replayed exactly like
+# a shadow trade: the ORIGINAL plan (entry, first stop, first target, time limit) on 1-minute candles, or on 5-minute
+# candles where the 1-minute history doesn't reach back that far (stop wins if one candle touches both: cautious).
+# The setup's numbers are re-worked from the candles that had closed at that moment (no look-ahead). Quiet; one file:
+#   <account>_history.jsonl
+# =====================================================================================================================
+
+class _Sig:
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+def _bars_from(df, t0):
+    if df is None or not len(df):
+        return None
+    ts = df["timestamp"].to_numpy(dtype=np.int64)
+    return df.iloc[int(np.searchsorted(ts, t0, side="left")):] if ts[0] <= t0 else None
+
+
+class PastTrades:
+    def __init__(self, account_file, cfg):
+        self.cfg = cfg
+        self.FILE = account_file.with_name(account_file.stem + "_history.jsonl")
+        self.rows = []
+        try:
+            for ln in self.FILE.read_text(encoding="utf-8").splitlines():
+                try:
+                    self.rows.append(json.loads(ln))
+                except ValueError:
+                    pass
+        except FileNotFoundError:
+            pass
+        self._keys = {SetupMemory.key(x) for x in self.rows}
+        self.studied_at = None
+
+    def finished(self):
+        return [x for x in self.rows if x.get("r") is not None]
+
+    def study(self, trades, known, ctx_for, candles_for, now):
+        """trades: [(bot key, closed trade)], oldest bots' plans first (Project first, so its plan wins a tie).
+        known: memory keys already learned from (never counted twice). ctx_for(coin) -> Context over the whole
+        history (or None); candles_for(coin) -> {"1m": df, "5m": df}. Returns how many new trades it studied."""
+        new = []
+        for bot, t in trades:
+            try:
+                coin = t.get("coin", "BTC")
+                sig_t = int(t.get("signal_time") or t["entry_time"])
+                k = (coin, t["setup"], t["side"], sig_t)
+                if k in known or k in self._keys:
+                    continue
+                self._keys.add(k)
+                stop, target = float(t.get("orig_stop", t["stop"])), float(t.get("orig_target", t["target"]))
+                row = dict(coin=coin, setup=t["setup"], side=t["side"], time=sig_t, start=int(t["entry_time"]),
+                           entry=float(t["entry"]), stop=stop, target=target, skip="studied from a past trade",
+                           skip_kind="taken", source="history", bot=bot, rules_ver=t.get("rules_ver"))
+                long_ = t["side"] == "long"
+                if not ((stop < row["entry"] < target) if long_ else (target < row["entry"] < stop)):
+                    continue
+                row["rr"] = round(r_at(row, target, self.cfg), 3)
+                feats = t.get("features")
+                if not feats or "error" in feats:
+                    feats, ctx = {}, ctx_for(coin)
+                    if ctx is not None:
+                        idx = np.where(ctx.t5 == sig_t - M5)[0]
+                        if len(idx):
+                            sig = _Sig(side=t["side"], setup=t["setup"], time=sig_t, entry=row["entry"], stop=stop,
+                                       target=target, rr=t.get("rr") or row["rr"], reasons=t.get("reasons") or {})
+                            feats = features(ctx, int(idx[0]), sig)
+                row["features"] = feats
+                cs = candles_for(coin) or {}
+                for tf, bar in (("1m", M1), ("5m", M5)):
+                    c = _bars_from(cs.get(tf), row["start"])
+                    if c is not None and follow(row, c, self.cfg, now, bar=bar) and row.get("r") is not None:
+                        row["replayed_on"] = tf
+                        break
+                    for f in ("result", "r", "exit", "exit_time", "best", "worst", "checked_to"):
+                        row.pop(f, None)
+                if row.get("r") is None:
+                    row.update(result="no data", r=None)
+                row.pop("checked_to", None)
+                new.append(row)
+            except Exception as e:                        # one odd old trade must never stop the rest
+                print(f"  couldn't study a past trade ({type(e).__name__}: {e})")
+        if new:
+            self.FILE.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.FILE, "a", encoding="utf-8") as f:
+                f.write("".join(json.dumps(x) + "\n" for x in new))
+            self.rows += new
+        self.studied_at = int(now)
+        return sum(1 for x in new if x.get("r") is not None)
 
 
 # =====================================================================================================================
