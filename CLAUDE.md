@@ -1,0 +1,54 @@
+# CLAUDE.md: briefing for working on this repo
+
+## Who / what
+- The owner runs a **paper-trading crypto terminal** on a Windows PC: `C:\Users\pwolf\Downloads\cmd`.
+  - It covers BTC, ETH, SOL and ZEC, with live charts, combined order books, futures data, 2 bots and a journal.
+  - It's paper money only. No exchange keys or real orders.
+- The owner isn't a programmer. Explain in plain language. Give **finished, tested files**, not snippets or instructions to edit code.
+- Mobile-friendly replies: lead with the outcome, keep it short, and use bullets for lists.
+- GitHub: `xPjwolf/trading-bot` (private). This repo holds the code; the owner's folder holds code plus data.
+
+## Hard rules
+- **Never read, print, commit or ask for `coinalyze_key.txt`** or any other key, even in a private repo. The owner must never paste keys into chat.
+- Never suggest turning on withdrawals for exchange API keys.
+- `data/` (candles, order books, futures, paper accounts and journal) never goes to GitHub. It's backed up with `backup_data.py` and OneDrive.
+- Never run the fake world or tests against the owner's real `data/`. `tests/ui/run_fake.py` copies the code into a sandbox for this reason.
+
+## Delivering changes (do all of this every time)
+1. Edit and test in a clone of this repo.
+2. Run `python tests/run_all.py`; all of it must pass. If the page changed, also run the browser tests in `tests/ui/` (see their README).
+3. Write the changed files into the owner's folder. This needs folder access via the device tools: request `C:\Users\pwolf\Downloads\cmd`, then write with the commit tool, using the mtime guard. Windows renames duplicate downloads, e.g. "fetch_candles (2).py", which is why we write files in place.
+4. Commit and push to `main` with a plain-language message. GitHub Actions runs the tests, and the result shows as a green check or red X.
+5. Tell the owner to restart `terminal.py` if Python files changed.
+
+## How it works (one process, `python terminal.py`, page at http://localhost:8765)
+| File | Role |
+|---|---|
+| `terminal.py` | Threads: a candle worker per coin, a book worker per exchange, the Coinalyze worker, a PaperBot per bot, and the data-check worker. It's an HTTP server with the whole page embedded as HTML/JS (Lightweight Charts 4.2.3 + Plotly). |
+| `coins.py` | Coin list and per-coin settings. Bucket size is decided once and saved in `data/coins.json`. Wall tiers: BTC fixed, others learned from order-book percentiles. |
+| `fetch_candles.py` | Coinbase candles, with a **shared pacer per exchange** (Coinbase 6 requests/s; its real limit is about 10/s per IP). Retries keep download progress. Skips empty windows. A live refresh is one 1m request, and the forming candles of higher timeframes are built from 1m. |
+| `record_orderbook.py` | Order-book bucketing, walls and hourly storage. |
+| `open_interest.py` | Coinalyze data within a budget of 36/40 calls a minute (each symbol counts as 1). BTC: 8 markets plus 1-minute data. Others: top 4 stablecoin perps. 5m pulls happen 40s after each close. |
+| `strategy.py` | Shared engine: a Book (one account across all coins, 10× exposure cap, `max_open=4` in total), fees, slippage, after-cost reward:risk, and `Book.reject` reasons. |
+| `project.py` + `rsi_timing.py` | **Project** (the owner's strategy): a reaction at a 15m+ level or imbalance, then a 5m close in the reversal direction, with the learned RSI turn and futures delta agreeing. Plus continuation after a ≥1× 1h-ATR correction. Targets are 1h+ levels at most 2R. Range mode uses a learned 50–90% factor. |
+| `strategy_vwap.py` | **VWAP Reversion** bot. |
+| `journal.py` | Trade journal page (`/journal`) with per-trade reasoning and excursions in after-cost R. |
+| `data_check.py` | Runs every 30 min inside the terminal and on demand. Reads memory and disk only, sends **no requests**, and writes `data/data_check.json`. |
+| `backtest.py` | Multi-coin shared-account backtest that writes `backtest_report.html`. |
+
+Key behaviours to preserve:
+- Bots judge each 5m candle only after it's final, with no look-ahead.
+- `evaluate()` and `diagnose()` run in one pass, so the checklist always matches the decision.
+- Unrealized P&L includes exit costs.
+- Switching coins re-fits the price axes.
+- An empty chart loads in full as soon as candles exist.
+
+## Tests
+- `tests/run_all.py` runs the unit tests (about 157 checks). They use **generated practice candles** from `tests/_setup.py`, so they need no data or keys. This is what CI runs.
+- `tests/ui/` holds browser tests against a fake world (fake exchanges plus fake Coinalyze). Run them by hand, as their README explains.
+- When fixing a bug: reproduce it first (a fake-world flag or a planted fault), and prove the old code fails and the new code passes.
+
+## Open ideas (only when the owner asks)
+- **Phone view:** see the chart and open trades from a phone while away. View-only. Tailscale or Chrome Remote Desktop were suggested, plus a phone layout.
+- **Avellaneda-Stoikov market maker:** reviewed, but needs data we don't collect (trade prints / L2 deltas, queue position).
+- **Save backups to OneDrive automatically**, once the OneDrive app is signed in on the PC.

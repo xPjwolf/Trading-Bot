@@ -41,3 +41,6 @@ venv/
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# --- browser-test chart library cache ---
+tests/ui/.cache/
