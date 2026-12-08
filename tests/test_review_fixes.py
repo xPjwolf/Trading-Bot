@@ -220,7 +220,7 @@ check("Sleep: a stop hit while the PC slept closes at the stop when it wakes (pr
       x is not None and x["why"] == "stop" and abs(x["exit"] - 95.0) < 0.1, x and (x["why"], x["exit"]))
 check("Sleep: ...with the time of the candle that hit it, not the wake-up time", x is not None and x["exit_time"] < now - 5 * 60_000,
       x and (now - x["exit_time"]) // 60_000)
-check("Sleep: the activity log says it checked the missed candles", any("paused" in e["text"] for e in b.events))
+check("Sleep: the activity log says it checked the missed candles", any("checking the missed candles" in e["text"] and "asleep or busy" in e["text"] for e in b.events))
 b = sleepy_bot(now - 30 * 60_000, live=90.0)              # candles for the gap aren't in yet, live price is under the stop
 b.step()
 check("Sleep: waits for the missed candles before closing at a live price", not b.book.closed and b.gap is not None)

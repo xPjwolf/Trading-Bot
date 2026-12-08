@@ -218,6 +218,39 @@ while i < n5 - 200:
 check("Smart Exits: makes adjustments on real-looking price action", notes > 0, f"{notes} adjustments, {exits} early exits, {n_pos} trades")
 check("Smart Exits: the stop never widens past the planned stop", widened == 0, widened)
 check(f"Smart Exits: target never pushed past {cf['se_max_target_r']}R", beyond_cap == 0, beyond_cap)
+# a weak move must never pull the target in to a loss, and tiny nudges are skipped (the old code did both)
+def pull_stats(cfx):
+    bad, tiny, pulls = 0, 0, 0
+    i = a0
+    while i < n5 - 200:
+        side = "long" if (i // 50) % 2 else "short"
+        e = float(sctx.c[i]); atr = float(sctx.atr[i]) * 3
+        b, pos = make_pos(side, e, e - atr if side == "long" else e + atr, e + 3 * atr if side == "long" else e - 3 * atr,
+                          int(sctx.t5[i]) + M5)
+        if pos is None:
+            i += 97; continue
+        pos["coin"] = "BTC"
+        for j in range(i + 1, i + 150):
+            b.on_candle(int(sctx.t5[j]) + M5, sctx.h[j], sctx.l[j], sctx.c[j], "BTC")
+            if not b.open: break
+            st0, tg0 = pos["stop"], pos["target"]
+            res = X.se_manage_candle(sctx, j, pos, cfx)
+            if isinstance(res, tuple):
+                b.exit(pos, float(sctx.c[j]), int(sctx.t5[j]) + M5, "managed exit"); break
+            if not res: continue
+            if "pulled in" in res:
+                pulls += 1
+                bad += X.profit_r(pos, pos["target"], cfx) < cfx["se_min_pull_r"] - 1e-6 if cfx["se_min_pull_r"] > -1 \
+                    else X.profit_r(pos, pos["target"], cfx) < 0
+            small = 0.1 * abs(pos["entry"] - pos["orig_stop"])
+            tiny += (0 < abs(pos["stop"] - st0) < small) or (0 < abs(pos["target"] - tg0) < small)
+        i += 97
+    return bad, tiny, pulls
+bad_old, tiny_old, _ = pull_stats(dict(cf, se_min_pull_r=-99, se_min_move_r=0))
+bad_new, tiny_new, pulls_new = pull_stats(cf)
+check("Smart Exits (old rule, for proof): pulled targets in to a loss or made tiny nudges", bad_old + tiny_old > 0, (bad_old, tiny_old))
+check(f"Smart Exits: a weak move never pulls the target closer than +{cf['se_min_pull_r']}R", bad_new == 0, (bad_new, pulls_new))
+check("Smart Exits: no tiny stop/target nudges", tiny_new == 0, tiny_new)
 check("Smart Exits: nothing happens on the entry candle itself", X.se_manage_candle(sctx, a0, make_pos(t=int(sctx.t5[a0]) + M5 + 60_000)[1], cf) is None)
 # invalidation: a long, while 1h/4h close against it and heavy selling hits the tape
 j = n5 - 10

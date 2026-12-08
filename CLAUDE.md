@@ -42,6 +42,7 @@
 
 Key behaviours to preserve:
 - Bots judge each 5m candle only after it's final, with no look-ahead.
+- A candle's futures delta only counts once a Coinalyze pull made 15s+ after the bar closed brought it in (`oi.settled_until`); Coinalyze also sends the still-forming bar, which must never be judged (`tests/test_delta_timing.py`).
 - `evaluate()` and `diagnose()` run in one pass, so the checklist always matches the decision.
 - Unrealized P&L includes exit costs.
 - Switching coins re-fits the price axes.

@@ -636,11 +636,14 @@ class PaperBot:
 
     def delta_5m(self, coin, t):
         """Futures buy-minus-sell for the 5m candle starting at t. Uses Coinalyze's 5-minute bar (pulled ~40s after
-        the candle closes), or for BTC the five 1-minute bars if those arrive first. None until it's complete."""
-        for row in reversed(oi.volume_series("5m", coin)[-6:]):
-            if row[0] == t:
-                return 2 * row[2] - row[1]
-        if C.COINS[coin]["futures_1m"]:
+        the candle closes), or for BTC the five 1-minute bars if those arrive first. None until it's complete:
+        Coinalyze also sends the bar that is still forming, so a bar only counts once a pull made after it closed
+        has brought it in (oi.settled_until) - before this check, bots judged candles on 1-40s of trades."""
+        if t + self.M5 <= oi.settled_until("volume", "5min", coin):
+            for row in reversed(oi.volume_series("5m", coin)[-6:]):
+                if row[0] == t:
+                    return 2 * row[2] - row[1]
+        if C.COINS[coin]["futures_1m"] and t + self.M5 <= oi.settled_until("volume", "1min", coin):
             mins = {r[0]: 2 * r[2] - r[1] for r in oi.volume_series("1m", coin) if t <= r[0] < t + self.M5}
             if len(mins) == 5:
                 return sum(mins.values())
@@ -717,8 +720,10 @@ class PaperBot:
             g0 = last if self.gap is None else self.gap[0]
             self.gap = (g0, now)
             for c in sorted({strat.coin_of(p) for p in self.book.open}):
-                self.log("info", c, f"terminal was paused {(now - last) // 60_000} min (sleep?) - checking the missed "
-                         f"candles for this coin's open trades")
+                gap_s = (now - last) // 1000
+                took = (f"the PC was asleep or busy for {gap_s // 60} min" if gap_s >= 120 else
+                        f"the bots were held up for {gap_s}s (PC busy)")
+                self.log("info", c, f"{took} - checking the missed candles for this coin's open trades")
         if self.gap is None:
             return set()
         g0, g1 = self.gap

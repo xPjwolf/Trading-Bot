@@ -53,6 +53,8 @@ SMART_EXITS = dict(
     se_be_after_r=0.5,         # on a weak move, once >= 0.5R in profit, the stop goes to at least breakeven
     se_near_target_r=0.25,     # within 0.25R of the target and the move still supportive (score >= 1)...
     se_hold_score=1,           # ...push the target to the next level and lock in half the open profit
+    se_min_pull_r=0.3,         # a weak move never pulls the target closer than +0.3R after costs (no "target" wins at a loss)
+    se_min_move_r=0.1,         # ignore stop/target nudges smaller than 0.1R (of the risk at entry)
 )
 BREAKEVEN = dict(
     be_trigger_r=0.75,         # you said 0.5R-1.0R: starts in the middle. Measured after costs, like the journal.
@@ -267,7 +269,9 @@ def se_manage_candle(ctx, i, pos, cfg):
                     new_stop = trail
                     notes.append("strong move - trailed the stop behind the last 15m swing")
     elif score <= cfg["se_weak_score"]:
-        ahead = [p for p, _ in levels if beyond(p, c + sg * (cost + tbuf)) and beyond(pos["target"], p)]
+        floor = price_at_r(pos, cfg["se_min_pull_r"], cfg)      # a pulled-in target must still be a real win
+        ahead = [p for p, _ in levels if beyond(p - sg * tbuf, c + sg * cost) and beyond(p - sg * tbuf, floor)
+                 and beyond(pos["target"], p)]
         if ahead:
             p = min(ahead, key=lambda x: abs(x - c)) - sg * tbuf
             new_tgt = p
@@ -285,8 +289,14 @@ def se_manage_candle(ctx, i, pos, cfg):
                 if beyond(c, tight) and tighter(pos, tight):
                     new_stop = tight
                     notes.append("weak move - stop tightened to the last 15m swing")
+    small = cfg["se_min_move_r"] * risk0                       # tiny nudges every candle only clutter the log
+    if new_stop is not None and abs(new_stop - pos["stop"]) < small:
+        new_stop = None
+    if new_tgt is not None and abs(new_tgt - pos["target"]) < small:
+        new_tgt = None
     if new_stop is None and new_tgt is None:
         return None
+    notes = [n for n in notes if ("target p" in n and new_tgt is not None) or ("target p" not in n and new_stop is not None)]
     return move(pos, t, stop=new_stop, target=new_tgt, why="; ".join(notes) + f" [{why}]")
 
 

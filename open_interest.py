@@ -85,6 +85,9 @@ _lock = threading.Lock()
 _key_generation = [0]          # bumps every time Save is clicked, so even the same key gets re-checked
 _cache = {}                    # (coin, feed, interval) -> DataFrame(t, symbol, *cols)
 _stamp = {}                    # (coin, feed, interval) -> bumped every time that table is replaced (new data)
+_settled = {}                  # (coin, feed, interval) -> bars ending at or before this time (ms) were already over
+                               # when we last pulled them; the newest bar of a pull is usually still being filled in
+SETTLE_S = 15                  # a bar counts as finished only if it closed at least this long before the pull
 _calls = collections.deque()   # timestamps of recent API calls (for pacing)
 _funding_scale = [None]        # 100 if Coinalyze sends fractions (0.0001), 1 if already percent (0.01)
 
@@ -259,7 +262,16 @@ def fetch(key, symbols, feed, interval, coin="BTC"):
     with _lock:
         _cache[(coin, feed, interval)] = df
         _stamp[(coin, feed, interval)] = _stamp.get((coin, feed, interval), 0) + 1
+        _settled[(coin, feed, interval)] = (now - SETTLE_S) * 1000
     return len(new)
+
+
+def settled_until(feed, interval, coin="BTC"):
+    """Bars that END at or before this time (ms) were complete when we last pulled them. Coinalyze also returns the
+    bar that is still forming (a 5-minute bar pulled 40s after the last close holds just 40s of trades), so a bot
+    must never judge a candle on a bar that ends after this. 0 = not pulled since the terminal started."""
+    with _lock:
+        return _settled.get((coin, feed, interval), 0)
 
 
 # ---------------- background worker ----------------
