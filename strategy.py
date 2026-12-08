@@ -73,6 +73,17 @@ def _chk(name, ok, detail):
     return dict(name=name, ok=None if ok is None else bool(ok), detail=detail)
 
 
+def _rsi_max(a, b):
+    """Highest of two RSI values, ignoring a missing one (NaN when both are missing - no warning)."""
+    vals = [v for v in (a, b) if not np.isnan(v)]
+    return max(vals) if vals else np.nan
+
+
+def _rsi_min(a, b):
+    vals = [v for v in (a, b) if not np.isnan(v)]
+    return min(vals) if vals else np.nan
+
+
 def time_utc(ms):
     return f"{(ms // H) % 24:02d}:{(ms // 60_000) % 60:02d}"
 
@@ -127,14 +138,15 @@ class Context:
     """Everything the rules need, built from data frames. Works the same for history and live.
 
     c5/c15/c1h/c4h: closed candles with columns timestamp, open, high, low, close, volume.
-    delta: dict {5m candle start ms: futures buy-minus-sell BTC}
+    delta: dict {5m candle start ms: futures buy-minus-sell, in coins of `coin`}
     funding: sorted list of (ms, % per 8h)
     book_at(t_ms, price): list of (side, bucket_price, btc) for the order book around time t, or None
     """
 
     def __init__(self, c5, c15, c1h, c4h, delta=None, funding=None, book_at=None, use_walls=True, use_delta=True,
-                 use_funding=True, cfg=CONFIG, timing=None, armed=None):
+                 use_funding=True, cfg=CONFIG, timing=None, armed=None, coin="BTC"):
         self.cfg = cfg
+        self.coin = coin              # which coin these candles are (delta is measured in this coin)
         self.timing = timing          # optional rsi_timing.RsiTiming gate (Bot 3); None = Bot 1 exactly as before
         self.armed = armed if armed is not None else []   # Bot 3: setups waiting for the RSI turn (owner keeps this list)
         self.blocked = []             # setups the gate gave up on during the last evaluate() call
@@ -432,7 +444,7 @@ class Context:
                 if not swept:
                     continue
                 L = max(swept)
-                if not (np.nanmax([r_now, r_prev]) >= cfg["rsi_overbought"]):
+                if not (_rsi_max(r_now, r_prev) >= cfg["rsi_overbought"]):
                     continue
                 if self.use_delta and not d < 0:
                     continue
@@ -456,7 +468,7 @@ class Context:
                 if not swept:
                     continue
                 L = min(swept)
-                if not (np.nanmin([r_now, r_prev]) <= cfg["rsi_oversold"]):
+                if not (_rsi_min(r_now, r_prev) <= cfg["rsi_oversold"]):
                     continue
                 if self.use_delta and not d > 0:
                     continue
@@ -476,7 +488,7 @@ class Context:
                 stop, target = self._sweep_plan(i, "long", wall)
             sig = Signal("SWEEP", side, t_close, float(c), float(stop), float(target),
                          dict(level=round(L, 1), wall=f"{wall[1]:.1f} BTC @ {wall[0]:,.0f}" if wall else "n/a",
-                              rsi=round(float(np.nanmax([r_now, r_prev]) if side == "short" else np.nanmin([r_now, r_prev])), 1),
+                              rsi=round(float(_rsi_max(r_now, r_prev) if side == "short" else _rsi_min(r_now, r_prev)), 1),
                               delta=round(d, 1) if d is not None else None))
             if abs(sig.entry - sig.stop) > 0 and sig.rr >= cfg["min_rr"] and (
                     (side == "short" and sig.target < sig.entry) or (side == "long" and sig.target > sig.entry)):
@@ -499,7 +511,7 @@ class Context:
         d = self.delta.get(t0)
         if self.use_delta:
             common.append(_chk("Futures delta reported for this candle", d is not None,
-                               f"{d:+.1f} BTC" if d is not None else "no data for this candle"))
+                               f"{d:+.1f} {self.coin}" if d is not None else "no data for this candle"))
         cards = [self._diag_fvg(i, t0, t_close, d, common)] + [self._diag_sweep(i, t0, d, common, sd) for sd in ("short", "long")]
         for card in cards:
             card["ready"] = all(ch["ok"] is True for ch in card["checks"])
@@ -540,7 +552,7 @@ class Context:
                 checks.append(_chk("Delta agrees with the trend", None, "needs a clear trend and delta data"))
             else:
                 checks.append(_chk("Delta agrees with the trend", d > 0 if side == "long" else d < 0,
-                                   f"{d:+.1f} BTC ({'buyers' if d > 0 else 'sellers'} in control)"))
+                                   f"{d:+.1f} {self.coin} ({'buyers' if d > 0 else 'sellers'} in control)"))
         later = ["Unfilled 15m gap in the trend direction (last 24h)", "5m candle dipped into the gap and closed back out"] + \
                 (["25+ BTC wall within $50 of the gap"] if self.use_walls else []) + [f"Reward:risk >= {cfg['min_rr']} after costs"]
         if side is None:
@@ -625,7 +637,7 @@ class Context:
                 sdetail = f"no fresh level {'above' if short else 'below'} price"
         checks.append(_chk(f"Swept a {'high' if short else 'low'} and closed back", bool(swept), sdetail))
         r_now, r_prev = self.rsi[i], self.rsi[i - 1] if i > 0 else np.nan
-        rv = np.nanmax([r_now, r_prev]) if short else np.nanmin([r_now, r_prev])
+        rv = _rsi_max(r_now, r_prev) if short else _rsi_min(r_now, r_prev)
         need = cfg["rsi_overbought"] if short else cfg["rsi_oversold"]
         rok = bool(rv >= need) if short else bool(rv <= need)
         checks.append(_chk(f"RSI(14) 5m {'>=' if short else '<='} {need:.0f} (this or last candle)", rok,
@@ -634,7 +646,7 @@ class Context:
             if d is None:
                 checks.append(_chk(f"Delta {'negative' if short else 'positive'}", None, "no delta data"))
             else:
-                checks.append(_chk(f"Delta {'negative' if short else 'positive'}", d < 0 if short else d > 0, f"{d:+.1f} BTC"))
+                checks.append(_chk(f"Delta {'negative' if short else 'positive'}", d < 0 if short else d > 0, f"{d:+.1f} {self.coin}"))
         wall, gate_ok = None, bool(swept)
         if self.use_walls:
             wname = f"{cfg['wall_btc']:.0f}+ BTC {'ask' if short else 'bid'} wall held the wick"

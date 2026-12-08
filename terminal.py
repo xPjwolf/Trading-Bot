@@ -207,10 +207,15 @@ def book_worker(ex, coins, args):
                 if rows:
                     ts = ex.milliseconds()
                     keep = ts - last_saved.get(coin, 0) >= max(C.COINS[coin]["book_every"], args.every if coin == "BTC" else 0) * 1000 - 300
+                    prev_hour = store.hour
+                    # a new hour: save the finished hour's file and open the new one BEFORE taking the lock, so the
+                    # page and the bots never wait for the disk (only this thread writes to the store)
+                    new_hour = store.roll_load(ts) if keep and store.needs_roll(ts) else None
                     with LOCK:
-                        prev_hour = store.hour
+                        if new_hour:
+                            store.install(*new_hour)
                         if keep:
-                            store.add(ts, mid, rows)
+                            store.add(ts, mid, rows)              # memory only now - the hour already matches
                         COIN[coin]["books"][ex.id] = dict(mid=mid, rows=rows, ts=ts)
                     if keep:
                         last_saved[coin] = ts
@@ -510,6 +515,9 @@ class PaperBot:
     checklist, last candle judged); the account (equity, open trades, limits) is shared."""
     M5 = 300_000
     TIMING_SHARED = {}                                    # coin -> (key, RsiTiming) shared by bots with the same settings
+    SHARED_CTX = {}                                       # coin -> (key, project.Context): candles + indicators worked
+    SHARED_LOCK = threading.Lock()                        # out once per 5m candle for Project and all its copies
+    GAP_MS = 30_000                                       # no step for this long (PC asleep, frozen) = a gap to replay
 
     def __init__(self, key, name, rules, cfg, setups, filename, needs_futures, timing_cfg=None):
         self.key, self.name, self.rules, self.cfg, self.setups = key, name, rules, cfg, setups
@@ -529,6 +537,7 @@ class PaperBot:
         self.rules_ver = journal.rules_fingerprint(cfg)   # changes whenever a number in this bot's settings changes
         self.versions = {}                                # settings version -> when it was first used
         self.funnel = self.new_funnel()                   # what happened to every setup it found (dashboard "Signals")
+        self._last_step, self.gap = None, None            # sleep/hibernate catch-up (see catch_up)
         try:
             d = json.loads(self.FILE.read_text(encoding="utf-8"))
             self.book.equity, self.book.start = d["equity"], d["start"]
@@ -661,19 +670,76 @@ class PaperBot:
         delta = {int(r[0]): 2 * r[2] - r[1] for r in oi.volume_series("5m", coin)}
         delta[t_eval] = d                                  # the candle being judged
         tm = self.timing(coin, now) if self.timing_cfg is not None else None
-        ctx = self.rules.Context(c5, closed["15m"].tail(2000), closed["1h"].tail(1500), closed["4h"].tail(500),
-                                 delta=delta, funding=[tuple(x) for x in oi.funding_series("5m", coin)], timing=tm,
-                                 armed=self.per[coin]["armed"], cfg=self.cfg)
+        c15, c1h, c4h = closed["15m"].tail(2000), closed["1h"].tail(1500), closed["4h"].tail(500)
+        funding = [tuple(x) for x in oi.funding_series("5m", coin)]
+        if isinstance(self.rules.Context, type) and issubclass(self.rules.Context, proj.Context):
+            ctx = self.rules.Context.from_shared(self.shared_context(coin, t_eval, d, tm, c5, c15, c1h, c4h, delta, funding),
+                                                 cfg=self.cfg, armed=self.per[coin]["armed"])
+        else:
+            ctx = self.rules.Context(c5, c15, c1h, c4h, delta=delta, funding=funding, timing=tm,
+                                     armed=self.per[coin]["armed"], cfg=self.cfg, coin=coin)
         idx = np.where(ctx.t5 == t_eval)[0]
         return ctx, (int(idx[0]) if len(idx) else None)
+
+    def shared_context(self, coin, t_eval, d, tm, c5, c15, c1h, c4h, delta, funding):
+        """Project's candles + indicators for this coin and candle, built by whichever Project bot gets there first
+        and reused by the others (same data, same base settings -> same numbers). Each bot then adds its own
+        settings, watches and extra rule on top (project.Context.from_shared)."""
+        last = lambda f: (len(f), int(f["timestamp"].iloc[-1]), float(f["close"].iloc[-1])) if len(f) else (0,)
+        base_cfg = tuple(sorted((k, repr(self.cfg.get(k))) for k in proj.CONFIG))
+        key = (t_eval, d, id(tm), base_cfg, last(c5), last(c15), last(c1h), last(c4h), len(delta),
+               len(funding), funding[-1] if funding else None)
+        with PaperBot.SHARED_LOCK:
+            hit = PaperBot.SHARED_CTX.get(coin)
+            if hit is None or hit[0] != key:
+                hit = (key, proj.Context(c5, c15, c1h, c4h, delta=delta, funding=funding, timing=tm, armed={},
+                                         cfg=self.cfg, coin=coin))
+                PaperBot.SHARED_CTX[coin] = hit
+            return hit[1]
+
+    def catch_up(self, now):
+        """After the PC sleeps (or anything stalls the bots), replay the missed 1-minute candles through the open
+        trades, so a stop or target hit while asleep closes at its own price and time, not at whatever the price
+        is on waking. Live-price exits for those coins wait (max 3 min) until the candles for the gap are in.
+        Returns the coins whose live-price exits must wait for now."""
+        last, self._last_step = self._last_step, now
+        if last is not None and now - last > self.GAP_MS and self.book.open:
+            g0 = last if self.gap is None else self.gap[0]
+            self.gap = (g0, now)
+            for c in sorted({strat.coin_of(p) for p in self.book.open}):
+                self.log("info", c, f"terminal was paused {(now - last) // 60_000} min (sleep?) - checking the missed "
+                         f"candles for this coin's open trades")
+        if self.gap is None:
+            return set()
+        g0, g1 = self.gap
+        coins = {strat.coin_of(p) for p in self.book.open}
+        with LOCK:
+            ready = {c: COIN[c]["full_at"] >= g1 + 4000 for c in coins}
+            m1 = {c: COIN[c]["candles"].get("1m") for c in coins}
+        if not all(ready.values()) and now - g1 < 3 * 60_000:
+            return coins                                  # candles for the gap aren't in yet - wait a little
+        for coin in coins:
+            df = m1.get(coin)
+            if df is None or not len(df):
+                continue
+            ts = df["timestamp"].to_numpy(dtype=np.int64)
+            keep = (ts + 60_000 > g0) & (ts + 60_000 <= now)            # minutes that finished during the gap
+            for t, hi, lo, cl in zip(ts[keep], df["high"].to_numpy(dtype=float)[keep],
+                                     df["low"].to_numpy(dtype=float)[keep], df["close"].to_numpy(dtype=float)[keep]):
+                if not any(strat.coin_of(p) == coin for p in self.book.open):
+                    break
+                self.book.on_candle(int(t) + 60_000, hi, lo, cl, coin)
+        self.gap = None
+        return set()
 
     def step(self):
         now = int(time.time() * 1000)
         prices = {c: self.price(c) for c in C.ORDER}
         with self.lock:
             before = len(self.book.closed)
+            hold = self.catch_up(now)                     # PC was asleep? replay the gap first
             for coin, px in prices.items():               # exits: each trade only watches its own coin's price
-                if px:
+                if px and coin not in hold:
                     self.book.on_price(now, px, coin)
             for x in self.book.closed[before:]:
                 cx = strat.coin_of(x)
@@ -687,7 +753,7 @@ class PaperBot:
             if hasattr(self.rules, "manage_price"):       # e.g. Breakeven: watches live prices for its trigger
                 for p in list(self.book.open):
                     px = prices.get(strat.coin_of(p))
-                    note = self.rules.manage_price(p, px, now, self.cfg) if px else None
+                    note = self.rules.manage_price(p, px, now, self.cfg) if px and strat.coin_of(p) not in hold else None
                     if note:
                         moved = True
                         self.log("manage", strat.coin_of(p), f"{p['setup'].lower()} {p['side']}: {note}")
@@ -1330,6 +1396,7 @@ def main():
 
     port = free_port()
     server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server.daemon_threads = True                         # Ctrl+C closes the terminal even with a page still connected
     url = f"http://localhost:{port}"
     print(f"\nTERMINAL RUNNING -> {url}")
     print("Your browser should open by itself. If not, paste that address into it.")
@@ -2018,7 +2085,7 @@ function showRSIValue(pts) {
 
 const toBar = r => ({ time: r[0] / 1000 + OFF, open: r[1], high: r[2], low: r[3], close: r[4] });
 // Volume bars = Coinbase spot volume + futures volume from Binance/Bybit/OKX/... (Coinalyze), both in coins.
-let spotV = new Map(), futV = new Map();
+let spotV = new Map(), futV = new Map(), futVKey = '';
 function volAt(t) {
   const s = spotV.get(t) || 0, f = panelOn('futvol') && futV.has(t) ? futV.get(t)[0] : 0;
   return { s, f, total: s + f, hasFut: futV.has(t) };
@@ -2031,7 +2098,15 @@ async function loadFutVol() {
   const myTf = tf, myCoin = coin;
   const rows = await getEarly('/api/futvol?tf=' + tf + cq());
   if (myTf !== tf || myCoin !== coin) return;
+  const old = futV, key = myCoin + '|' + myTf;
   futV = new Map(rows.map(r => [r[0] / 1000 + OFF, [r[1], r[2]]]));
+  if (old.size && futVKey === key) {   // the newest candles' futures volume only grows while they form: if a market's
+    for (const b of bars.slice(-2)) {  // latest bar is missing from one refresh, keep the bigger number (no flicker)
+      const o = old.get(b.time), n = futV.get(b.time);
+      if (o && (!n || n[0] < o[0])) futV.set(b.time, o);
+    }
+  }
+  futVKey = key;
   rebuildVol();
   buildDelta();
   if (!hovering) { legendForLast(); setSubLabels(); }
@@ -2540,7 +2615,8 @@ function drawBotShapes() {
   const items = [];
   for (const [k, pid] of Object.entries(BOT_DRAW)) {
     const d = botsData && botsData[k], cd = d && d.coins && d.coins[coin] && d.coins[coin].drawings;
-    if (cd && panelOn(pid)) for (const it of cd.items || []) items.push(Object.assign({ bot: k }, it));
+    // drawn when its overlay is on, and always while that bot's tab is open (so you see what it's judging)
+    if (cd && (panelOn(pid) || botTab === k)) for (const it of cd.items || []) items.push(Object.assign({ bot: k }, it));
   }
   const key = JSON.stringify(items) + tf + coin + bars.length + (bars.length ? bars[0].time : 0);
   if (key === shapeKey) return;

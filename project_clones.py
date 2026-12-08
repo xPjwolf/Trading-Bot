@@ -292,8 +292,7 @@ def se_manage_candle(ctx, i, pos, cfg):
 class TrendlineContext(P.Context):
     """Project + a 1h/4h trendline requirement."""
 
-    def __init__(self, *a, **k):
-        super().__init__(*a, **k)
+    def _extra(self):
         self.atr4h = wilder_atr(*(self.c4h[x].to_numpy(dtype=float) for x in ("high", "low", "close"))) if len(self.c4h) else np.array([])
         self._tl_cache = {}
 
@@ -381,8 +380,10 @@ class TrendlineContext(P.Context):
             return "falling wedge" if rs < ss else "falling channel"
         return None
 
-    def trendline_view(self, i, side, ext):
-        """(supported?, detail, target cap or None) for a trade in `side` whose reaction extreme was `ext`."""
+    def trendline_view(self, i, side, ext, ext_t=None):
+        """(supported?, detail, target cap or None) for a trade in `side` whose reaction extreme was `ext`, made by
+        the 5m candle starting at ext_t. A bounce is measured against where the line was AT THAT TIME (a sloped
+        line has moved since); the close is compared with where the line is now."""
         cfg = self.cfg
         t = int(self.t5[i]) + M5
         c = float(self.c[i])
@@ -391,14 +392,15 @@ class TrendlineContext(P.Context):
         val = lambda x, tt: x["p1"] + x["slope"] * (tt - x["t1"])
         fresh = lambda x: x["broken_t"] and t - x["broken_t"] <= cfg["tl_break_fresh_bars"] * {"1h": H, "4h": 4 * H}[x["tf"]]
         good, bad, cap = [], [], None
+        ext_t = int(self.t5[i]) if ext_t is None else int(ext_t)
         for x in lines:
             v = val(x, t)
             pat = pats.get(x["tf"])
             nm = f"{x['tf']} {'rising' if x['slope'] > 0 else 'falling'} {x['kind']}" + (f" ({pat})" if pat else "")
             with_us = (x["kind"] == "support") == (side == "long")         # support for longs, resistance for shorts
             if not x["broken_t"]:
-                if with_us and abs(ext - val(x, t)) <= near and ((c > v) if side == "long" else (c < v)):
-                    good.append(f"bounced off {nm} at {fp(v)}")
+                if with_us and abs(ext - val(x, ext_t)) <= near and ((c > v) if side == "long" else (c < v)):
+                    good.append(f"bounced off {nm} at {fp(val(x, ext_t))}")
                 elif not with_us and ((v > c) if side == "long" else (v < c)):
                     p = v - self.tbuf(c) if side == "long" else v + self.tbuf(c)
                     cap = p if cap is None else (min(cap, p) if side == "long" else max(cap, p))
@@ -418,12 +420,19 @@ class TrendlineContext(P.Context):
     def _judge(self, i, w):
         checks, ready, sig = super()._judge(i, w)
         side, c = w["side"], float(self.c[i])
+        ti, li, hi = int(self.t5[i]), float(self.l[i]), float(self.h[i])
         if w["kind"] == "REVERSAL":
-            ext = min(w["extreme"], float(self.l[i])) if side == "long" else max(w["extreme"], float(self.h[i]))
+            prev, prev_t = w["extreme"], w.get("extreme_t", w["armed_t"] - M5)
+        elif w["active"]:
+            prev, prev_t = w["corr"], w.get("corr_t") or w.get("activated_t", ti + M5) - M5
         else:
-            ext = (min(w["corr"], float(self.l[i])) if w["active"] else float(self.l[i])) if side == "long" else \
-                  (max(w["corr"], float(self.h[i])) if w["active"] else float(self.h[i]))
-        ok, detail, cap = self.trendline_view(i, side, ext)
+            prev, prev_t = None, None
+        now_ext = li if side == "long" else hi
+        if prev is None or ((now_ext < prev) if side == "long" else (now_ext > prev)):
+            ext, ext_t = now_ext, ti                      # this candle made the extreme
+        else:
+            ext, ext_t = prev, prev_t
+        ok, detail, cap = self.trendline_view(i, side, ext, ext_t)
         checks.insert(len(checks) - 1, _chk("1h/4h trendline backs the trade (bounce or breakout)", ok, detail))
         if sig is not None and cap is not None and ((cap < sig.target) if side == "long" else (cap > sig.target)):
             sig = base.Signal(sig.setup, sig.side, sig.time, sig.entry, sig.stop, float(cap),
@@ -451,8 +460,7 @@ class TrendlineContext(P.Context):
 class FloorsContext(P.Context):
     """Project, but a reaction only counts at a higher-timeframe floor or ceiling."""
 
-    def __init__(self, *a, **k):
-        super().__init__(*a, **k)
+    def _extra(self):
         c4 = self.c4h
         if len(c4):
             g = c4.groupby(c4["timestamp"] // D * D)
@@ -512,6 +520,7 @@ class FloorsContext(P.Context):
 
     def _arm(self, j):
         before = {w["id"] for w in self.mem["watches"]}
+        recent_before = list(self.mem["recent"])
         super()._arm(j)
         t = int(self.t5[j]) + M5
         near = self.cfg["fc_near_atr1h"] * self.atr1h_at(t)
@@ -532,7 +541,12 @@ class FloorsContext(P.Context):
             for ch in self.mem["watches"]:
                 if ch.get("parent") == w["id"]:
                     ch["htf"] = w["htf"] + " - continuing after the reaction there"
+        dropped = [w for w in self.mem["watches"] if w["id"] in drop]
         self.mem["watches"] = [w for w in self.mem["watches"] if w["id"] not in drop and w.get("parent") not in drop]
+        # Project remembers every spot it just armed so it doesn't re-arm there for an hour. A reaction this bot
+        # threw away (not at a 4h/daily level) must not block a real floor/ceiling reaction nearby, so forget it.
+        gone = {(w["side"], w["ref"], w["armed_t"]) for w in dropped}
+        self.mem["recent"] = [x for x in self.mem["recent"] if x in recent_before or tuple(x) not in gone]
 
     def _judge(self, i, w):
         checks, ready, sig = super()._judge(i, w)

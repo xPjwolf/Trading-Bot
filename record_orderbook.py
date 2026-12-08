@@ -108,14 +108,28 @@ class HourlyStore:
     def path_for(self, hour):
         return self.folder / f"{hour}.parquet"
 
+    @staticmethod
+    def hour_of(ts_ms):
+        return datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d_%H")
+
+    def needs_roll(self, ts_ms):
+        return self.hour_of(ts_ms) != self.hour
+
+    def roll_load(self, ts_ms):
+        """The disk part of starting a new hour: save the finished hour, read the new hour's file if it exists
+        (resume mid-hour). Returns (hour, rows) for install(). The terminal does this outside its lock."""
+        hour = self.hour_of(ts_ms)
+        if self.hour is not None:
+            self.flush()
+        p = self.path_for(hour)
+        return hour, (pd.read_parquet(p).to_dict("records") if p.exists() else [])
+
+    def install(self, hour, rows):
+        self.hour, self.rows = hour, rows
+
     def add(self, ts_ms, mid, rows):
-        hour = datetime.fromtimestamp(ts_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d_%H")
-        if hour != self.hour:
-            if self.hour is not None:
-                self.flush()
-            self.hour = hour
-            p = self.path_for(hour)
-            self.rows = pd.read_parquet(p).to_dict("records") if p.exists() else []   # resume mid-hour
+        if self.needs_roll(ts_ms):
+            self.install(*self.roll_load(ts_ms))
         self.rows += [dict(ts=ts_ms, mid=mid, side=s, price=p, size=z) for s, p, z in rows]
 
     def flush(self):

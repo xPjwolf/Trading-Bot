@@ -75,14 +75,44 @@ _chk = base._chk
 
 class Context(base.Context):
     def __init__(self, c5, c15, c1h, c4h, delta=None, funding=None, book_at=None, use_delta=True, cfg=CONFIG,
-                 timing=None, armed=None, **_ignored):
+                 timing=None, armed=None, coin="BTC", **_ignored):
         super().__init__(c5, c15, c1h, c4h, delta=delta, funding=funding, book_at=None, use_walls=False,
-                         use_delta=use_delta, use_funding=False, cfg=cfg, timing=timing)
+                         use_delta=use_delta, use_funding=False, cfg=cfg, timing=timing, coin=coin)
+        self._indicators()
+        self._start(armed)
+        self._memo = {}
+        self._extra()
+
+    @classmethod
+    def from_shared(cls, shared, cfg=None, armed=None):
+        """A Context for one bot that reuses the candles + indicators another Context already worked out.
+        Project and its four copies judge the same coin on the same 5m candle with the same data, so the heavy
+        part (swings, ATRs, imbalance zones, FVGs, RSI) is built once and shared. What is per bot stays per bot:
+        its settings, its watches (memory), its checklist, and any extra rule the copy adds (_extra)."""
+        obj = cls.__new__(cls)
+        obj.__dict__.update(shared.__dict__)              # shallow: the arrays are shared and only ever read
+        if cfg is not None:
+            obj.cfg = cfg
+        obj._start(armed)
+        obj._memo = shared._memo                          # results that depend only on the data (trend, RSI gate)
+        obj._extra()
+        return obj
+
+    def _start(self, armed):
+        """Per-bot state: the watches this bot keeps between candles, and its last checklist."""
+        self.armed, self.blocked = [], []
         self.mem = armed if isinstance(armed, dict) else {}
         self.mem.setdefault("watches", [])
         self.mem.setdefault("recent", [])                 # (side, ref, armed_t) - stops re-arming the same spot
         self.mem.setdefault("last_t", None)
         self.mem.setdefault("seq", 0)
+        self.cards, self._cards_i = None, None
+
+    def _extra(self):
+        """Copies of Project (project_clones.py) add their own pieces here."""
+
+    def _indicators(self):
+        cfg = self.cfg
         k = cfg["swing_lookback"]
         self.sw4h_hi, self.sw4h_lo = base.swings(self.c4h, k)
         self._swt["4hh"] = np.array([x[0] for x in self.sw4h_hi], dtype=np.int64)
@@ -93,8 +123,6 @@ class Context(base.Context):
         self.atr1h = wilder_atr(*(self.c1h[x].to_numpy(dtype=float) for x in ("high", "low", "close"))) if len(self.c1h) else np.array([])
         self.zones = self._find_zones()
         self._zone_t = np.array([z[0] for z in self.zones], dtype=np.int64)
-        self.cards, self._cards_i = None, None
-        self._memo = {}
 
     # ---------- building blocks ----------
     def sbuf(self, price):
@@ -201,19 +229,21 @@ class Context(base.Context):
             ext = float(h) if side == "short" else float(l)
             wid = self._new_id()
             mem["watches"].append(dict(id=wid, kind="REVERSAL", side=side, origin=origin, ref=float(ref), zone=zone,
-                                       armed_t=t_close, until=t_close + win, extreme=ext, invalid=float(invalid)))
+                                       armed_t=t_close, until=t_close + win, extreme=ext, extreme_t=t0,
+                                       invalid=float(invalid)))
             mem["recent"].append((side, float(ref), t_close))
             tr = self.trend(t0)
             if (side == "short" and tr > 0) or (side == "long" and tr < 0):
                 mem["watches"].append(dict(id=self._new_id(), kind="CONTINUATION", side="long" if side == "short" else "short",
                                            origin=f"correction after reacting at {origin}", parent=wid, ref=float(ref),
                                            invalid=float(invalid), armed_t=t_close, until=t_close + cfg["cont_max_h"] * H,
-                                           peak=ext, active=False, corr=None, activated_t=None))
+                                           peak=ext, active=False, corr=None, corr_t=None, activated_t=None))
         mem["recent"] = [x for x in mem["recent"] if t_close - x[2] < cfg["rearm_min"] * 60_000]
 
     def _update(self, j):
         """Move every watch forward by candle j: extremes, expiry, invalidation, continuation activation."""
-        t_close = int(self.t5[j]) + M5
+        t0 = int(self.t5[j])
+        t_close = t0 + M5
         h, l, c = self.h[j], self.l[j], self.c[j]
         keep = []
         for w in self.mem["watches"]:
@@ -226,7 +256,9 @@ class Context(base.Context):
             if w["kind"] == "REVERSAL":
                 if (c > w["invalid"]) if w["side"] == "short" else (c < w["invalid"]):
                     continue                              # closed beyond the level/zone - reaction failed
-                w["extreme"] = max(w["extreme"], float(h)) if w["side"] == "short" else min(w["extreme"], float(l))
+                new = float(h) if w["side"] == "short" else float(l)
+                if (new > w["extreme"]) if w["side"] == "short" else (new < w["extreme"]):
+                    w["extreme"], w["extreme_t"] = new, t0    # when the extreme happened (5m candle start)
             else:
                 if not w["active"]:
                     if (c > w["invalid"]) if short_rev else (c < w["invalid"]):
@@ -235,10 +267,13 @@ class Context(base.Context):
                     far = self.cfg["cont_pullback_atr1h"] * self.atr1h_at(t_close)
                     if ((w["peak"] - l) if short_rev else (h - w["peak"])) >= far:
                         w["active"], w["corr"], w["activated_t"] = True, float(l) if short_rev else float(h), t_close
+                        w["corr_t"] = t0
                 else:
                     if (c > w["peak"]) if short_rev else (c < w["peak"]):
                         continue                          # new extreme after the correction - moved on without us
-                    w["corr"] = min(w["corr"], float(l)) if short_rev else max(w["corr"], float(h))
+                    new = float(l) if short_rev else float(h)
+                    if (new < w["corr"]) if short_rev else (new > w["corr"]):
+                        w["corr"], w["corr_t"] = new, t0
             keep.append(w)
         self.mem["watches"] = keep
 
@@ -297,7 +332,7 @@ class Context(base.Context):
         d = self.delta.get(t0)
         if self.use_delta:
             checks.append(_chk(f"Futures delta {'negative' if short else 'positive'} on this candle",
-                               d is not None and (d < 0 if short else d > 0), "no data" if d is None else f"{d:+.1f} BTC"))
+                               d is not None and (d < 0 if short else d > 0), "no data" if d is None else f"{d:+.1f} {self.coin}"))
         if w["kind"] == "REVERSAL":
             ext = max(w["extreme"], h) if short else min(w["extreme"], l)
         else:

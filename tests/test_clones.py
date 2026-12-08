@@ -30,7 +30,7 @@ check("copies keep Project's entry settings (risk, R:R, max trades)", all(
     for _, r, _, _, _ in X.CLONES))
 
 src = open(_setup.ROOT / "terminal.py").read()
-ctx_call = src[src.index("ctx = self.rules.Context(c5, closed"):]
+ctx_call = src[src.index("ctx = self.rules.Context(c5, c15"):]
 ctx_call = ctx_call[:ctx_call.index(")\n")]
 check("terminal hands each bot its OWN settings when it judges a candle", "cfg=self.cfg" in ctx_call, ctx_call[-60:])
 check("terminal runs all four copies", "clones.CLONES" in src and all(k in src for k in ('data-b="b4"', 'data-b="b5"', 'data-b="b6"', 'data-b="b7"')))
