@@ -324,6 +324,37 @@ def repair_files(data_dir, damaged, say=print):
     return moved
 
 
+IV_MS = {"1min": MIN, "5min": 5 * MIN, "1hour": 60 * MIN, "daily": 1440 * MIN}
+
+
+def check_futures_files(data_dir):
+    """Inside each saved futures file: one row per market and time, times on the bar grid, no blank/infinite
+    numbers. (The collector removes repeats itself on its next save; this shows anything older.)"""
+    out = []
+    data_dir = Path(data_dir)
+    for _, f in [x for x in saved_files(data_dir, 0) if x[0] == "futures"]:
+        iv = IV_MS.get(f.stem)
+        try:
+            df = pd.read_parquet(f)
+        except Exception:
+            continue                                          # unreadable files are reported by check_files
+        if not len(df) or "t" not in df or "symbol" not in df:
+            continue
+        name = f.relative_to(data_dir)
+        dup = int(df.duplicated(["t", "symbol"]).sum())
+        if dup:
+            _issue(out, "all", "futures", "warn", f"{name}: {_plural(dup, 'repeated row')} (same market and time)")
+        nums = df.drop(columns=["t", "symbol"]).to_numpy(dtype=float)
+        bad = int((~np.isfinite(nums)).any(axis=1).sum()) if nums.size else 0
+        if bad:
+            _issue(out, "all", "futures", "bad", f"{name}: {_plural(bad, 'row')} with a blank or impossible number")
+        if iv:
+            off = int((df["t"].astype("int64") % iv != 0).sum())
+            if off:
+                _issue(out, "all", "futures", "warn", f"{name}: {_plural(off, 'row')} not on the {f.stem} grid")
+    return out
+
+
 # ---------------- standalone: check your saved files ----------------
 
 def main(repair=False):
@@ -356,6 +387,7 @@ def main(repair=False):
             _issue(issues, coin, "futures", "info", f"futures data not readable yet ({type(e).__name__})")
     found, damaged = check_files(HERE / "data", now_ms)
     issues += found
+    issues += check_futures_files(HERE / "data")
     rep = summarize(issues, now_ms, time.time() - t0)
     print(f"Data check ({rep['took_s']}s): {describe(rep)}\n")
     for i in rep["issues"]:

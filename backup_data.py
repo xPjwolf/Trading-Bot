@@ -69,6 +69,40 @@ def _prune(folder, keep):
     return len(old)
 
 
+def _clear_leftovers(folder, older_than_s=3600):
+    """Half-written backups (*.part) left behind when the PC shut down mid-backup. Each can be hundreds of MB and
+    nothing else ever removes them. Only ones untouched for an hour (never a backup still being written)."""
+    n = 0
+    for p in folder.glob("data-*.part"):
+        try:
+            if time.time() - p.stat().st_mtime > older_than_s:
+                p.unlink()
+                n += 1
+        except OSError:
+            pass
+    return n
+
+
+def _free_name(folder, stem):
+    """data-YYYY-MM-DD_HHMM.zip, or ..._HHMM_2.zip if two backups land in the same minute (a click on "back up now"
+    while the daily one runs, or python backup_data.py next to the terminal) - neither overwrites the other."""
+    dest, k = folder / f"{stem}.zip", 2
+    while dest.exists():
+        dest, k = folder / f"{stem}_{k}.zip", k + 1
+    return dest
+
+
+def _verify(zip_path, expect):
+    """Re-read the finished zip: every file's checksum must match and nothing may be missing. A backup that can't be
+    restored is worse than none, because it looks fine."""
+    with zipfile.ZipFile(zip_path) as z:
+        bad = z.testzip()
+        if bad:
+            raise ValueError(f"backup zip is damaged ({bad} doesn't match its checksum)")
+        if len(z.infolist()) != expect:
+            raise ValueError(f"backup zip holds {len(z.infolist())} files, expected {expect}")
+
+
 def load_status(status_file=None):
     try:
         return json.loads(Path(status_file or STATUS).read_text())
@@ -101,12 +135,14 @@ def make_backup(data=None, out=None, cloud=None, status_file=None, keep=KEEP, ke
     prev = load_status(status_file) or {}
     st = dict(at=int(time.time() * 1000), ok=False, last_ok_at=prev.get("last_ok_at"),
               file=None, mb=None, files=0, skipped=0, cloud=None, cloud_file=None, cloud_error=None, error=None)
+    part = None
     try:
         if not data.exists():
             raise FileNotFoundError("no data folder yet - run terminal.py first")
         out.mkdir(parents=True, exist_ok=True)
-        dest = out / f"data-{time.strftime('%Y-%m-%d_%H%M')}.zip"
-        part = dest.with_suffix(".zip.part")
+        _clear_leftovers(out)
+        dest = _free_name(out, f"data-{time.strftime('%Y-%m-%d_%H%M')}")
+        part = dest.with_name(f"{dest.stem}.{os.getpid()}.part")   # each backup run writes its own part file
         files = [p for p in data.rglob("*") if p.is_file() and not is_secret(p.name)
                  and not p.name.endswith((".tmp", ".part")) and p != status_file]
         say(f"Backing up {len(files)} files ...")
@@ -120,6 +156,7 @@ def make_backup(data=None, out=None, cloud=None, status_file=None, keep=KEEP, ke
                 except (PermissionError, OSError) as e:
                     st["skipped"] += 1
                     say(f"  skipped {p.name} ({e.__class__.__name__}) - it was being written; next backup gets it")
+        _verify(part, st["files"])
         part.replace(dest)
         st.update(ok=True, last_ok_at=st["at"], file=dest.name, mb=round(dest.stat().st_size / 1e6, 1))
         say(f"Saved {dest.name}: {total / 1e6:,.0f} MB of data -> {st['mb']:,.0f} MB zipped")
@@ -137,8 +174,11 @@ def make_backup(data=None, out=None, cloud=None, status_file=None, keep=KEEP, ke
                 try:
                     folder = root / CLOUD_FOLDER
                     folder.mkdir(parents=True, exist_ok=True)
-                    tmp = folder / (dest.name + ".part")
+                    _clear_leftovers(folder)
+                    tmp = folder / f"{dest.stem}.{os.getpid()}.part"
                     shutil.copyfile(dest, tmp)
+                    if tmp.stat().st_size != dest.stat().st_size:
+                        raise OSError("the copy came out a different size")
                     tmp.replace(folder / dest.name)
                     st.update(cloud=str(folder), cloud_file=dest.name)
                     say(f"Copied to {folder}")
@@ -151,6 +191,11 @@ def make_backup(data=None, out=None, cloud=None, status_file=None, keep=KEEP, ke
     except Exception as e:
         st["error"] = str(e)
         say("Backup failed: " + str(e))
+        if part is not None:
+            try:
+                part.unlink()                             # don't leave a broken half-backup lying around
+            except OSError:
+                pass
     _save_status(st, status_file)
     return st
 

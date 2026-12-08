@@ -35,6 +35,8 @@ except ImportError:
     import ccxt
     import pandas as pd
 
+from safe_io import atomic_replace, quarantine
+
 HERE = Path(__file__).resolve().parent
 
 
@@ -122,7 +124,13 @@ class HourlyStore:
         if self.hour is not None:
             self.flush()
         p = self.path_for(hour)
-        return hour, (pd.read_parquet(p).to_dict("records") if p.exists() else [])
+        rows = []
+        if p.exists():
+            try:
+                rows = pd.read_parquet(p).to_dict("records")
+            except Exception:                             # cut short by a crash: keep it aside, record this hour afresh
+                quarantine(p, self.folder.parent.parent)  # (otherwise every snapshot this hour would fail)
+        return hour, rows
 
     def install(self, hour, rows):
         self.hour, self.rows = hour, rows
@@ -139,7 +147,8 @@ class HourlyStore:
                                              "price": "float64", "size": "float32"})
         tmp = self.path_for(self.hour).with_suffix(".tmp")
         df.to_parquet(tmp, index=False)
-        tmp.replace(self.path_for(self.hour))          # swap in atomically so a crash can't corrupt it
+        atomic_replace(tmp, self.path_for(self.hour))  # swap in whole so a crash can't corrupt it (retries while the
+                                                       # backup or antivirus has the file open for a moment)
 
     def recent(self, hours):
         files = sorted(self.folder.glob("*.parquet"))[-(hours + 1):]

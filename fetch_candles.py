@@ -32,6 +32,8 @@ except ImportError:
     import ccxt
     import pandas as pd
 
+from safe_io import atomic_replace, quarantine
+
 HERE = Path(__file__).resolve().parent      # save next to this script, wherever it's run from
 DATA_DIR = HERE / "data"
 TIMEFRAMES = ["1m", "5m", "15m", "30m", "1h", "4h", "1d", "1w"]
@@ -43,6 +45,12 @@ WEEK_MS = 7 * 86_400_000
 MONDAY_OFFSET = 4 * 86_400_000          # epoch was a Thursday; weekly candles start Monday 00:00 UTC
 COLUMNS = ["timestamp", "open", "high", "low", "close", "volume"]
 NO_OLDER = set()          # (exchange, symbol, timeframe) with no history before what we have
+RECHECK = 3               # every refresh re-downloads the newest 3 saved candles: an exchange can still revise a
+                          # candle for a little while after it closes (late trades), and a PC clock running ahead
+                          # can save one a moment too early - the newer copy replaces the saved one
+FILL_MIN = 10             # a hole of 10+ candles inside saved history gets asked for again (shorter ones are
+FILL_PER_RUN = 2          # usually minutes with no trades); at most 2 holes per file per refresh...
+ASKED_GAPS = set()        # ...and each hole only once while the terminal runs, so real exchange outages cost nothing
 
 # ---- one shared request pace per exchange ----
 # Several threads talk to the same exchange (Coinbase: one candle thread per coin + its order-book thread).
@@ -131,14 +139,45 @@ def save_parquet(df, path, tries=5):
     path = Path(path)
     tmp = path.with_name(path.name + ".tmp")
     df.to_parquet(tmp, index=False)
-    for i in range(tries):
-        try:
-            tmp.replace(path)
-            return
-        except PermissionError:
-            if i == tries - 1:
-                raise
-            time.sleep(0.2 * (i + 1))
+    atomic_replace(tmp, path, tries=tries)
+
+
+def read_saved(path):
+    """A saved candle file, or None if there is none. A file a crash or power cut left unreadable is moved to
+    data/damaged/ (then downloaded again) instead of stopping this coin's candles every minute."""
+    path = Path(path)
+    if not path.exists():
+        return None
+    try:
+        return pd.read_parquet(path)
+    except Exception:
+        quarantine(path, DATA_DIR)
+        return None
+
+
+def clean(df, tf_ms):
+    """Candles as we want them saved: whole-number millisecond times on the timeframe's grid, real prices,
+    one row per time, oldest first."""
+    if not len(df):
+        return df
+    df = df.dropna(subset=["timestamp", "open", "high", "low", "close"])
+    df = df[(df[["open", "high", "low", "close"]] > 0).all(axis=1)]
+    df = df.astype({"timestamp": "int64", "open": "float64", "high": "float64", "low": "float64",
+                    "close": "float64", "volume": "float64"})
+    if tf_ms < 86_400_000:                        # intraday candles must sit on their grid (daily/weekly candles can
+        df = df[df["timestamp"] % tf_ms == 0]     # start at a different hour on some exchanges - left as sent)
+    return df.drop_duplicates("timestamp", keep="last").sort_values("timestamp").reset_index(drop=True)
+
+
+def holes(ts, tf_ms, min_len=FILL_MIN):
+    """Gaps of at least min_len missing candles inside sorted timestamps: [(first_missing, last_missing)]."""
+    if len(ts) < 2:
+        return []
+    out = []
+    for a, b in zip(ts[:-1], ts[1:]):
+        if (b - a) // tf_ms - 1 >= min_len:
+            out.append((int(a) + tf_ms, int(b) - tf_ms))
+    return out
 
 
 def fetch_history(exchange, symbol, timeframe, since_ms, quiet=False, stop_ms=None):
@@ -169,7 +208,9 @@ def fetch_history(exchange, symbol, timeframe, since_ms, quiet=False, stop_ms=No
 
 def update(exchange, symbol, timeframe, days, quiet=False):
     path = file_for(exchange.id, symbol, timeframe)
-    old = pd.read_parquet(path) if path.exists() else pd.DataFrame(columns=COLUMNS)
+    old = read_saved(path)
+    if old is None:
+        old = pd.DataFrame(columns=COLUMNS)
 
     days = days or HISTORY_DAYS.get(timeframe, 365)
     tf_ms = exchange.parse_timeframe(timeframe) * 1000
@@ -183,7 +224,15 @@ def update(exchange, symbol, timeframe, days, quiet=False):
             parts.append(pd.DataFrame(older, columns=COLUMNS))
             if not any(r[0] < int(old["timestamp"].min()) for r in older):
                 NO_OLDER.add(key)          # the exchange has nothing older (coin listed later) - stop asking this run
-        since = int(old["timestamp"].max()) + 1     # resume where we left off
+        # fill holes left inside the saved history (an exchange hiccup that answered "nothing here" once)
+        ts = old["timestamp"].astype("int64").sort_values().to_numpy()
+        todo = [h for h in holes(ts[ts >= target_start], tf_ms) if (key, h[0]) not in ASKED_GAPS][-FILL_PER_RUN:]
+        for a, b in todo:
+            ASKED_GAPS.add((key, a))
+            got = fetch_history(exchange, symbol, timeframe, a, True, stop_ms=b + tf_ms)
+            parts.append(pd.DataFrame([r for r in got if a <= r[0] <= b], columns=COLUMNS))
+        # resume where we left off, re-checking the newest few saved candles (see RECHECK)
+        since = int(old["timestamp"].max()) - (RECHECK - 1) * tf_ms
     else:
         since = target_start
 
@@ -192,7 +241,8 @@ def update(exchange, symbol, timeframe, days, quiet=False):
     if not got:                                   # the exchange sent nothing (yet) - an empty file, not a crash
         df = pd.DataFrame({c: pd.Series(dtype="int64" if c == "timestamp" else "float64") for c in COLUMNS})
     else:
-        df = pd.concat(got).drop_duplicates("timestamp").sort_values("timestamp")
+        # newer downloads win over what was saved (a candle the exchange revised replaces the old copy)
+        df = clean(pd.concat(got), tf_ms)
 
     # Drop the candle that is still forming - using it would leak future info into backtests.
     df = df[df["timestamp"] + tf_ms <= exchange.milliseconds()].reset_index(drop=True)

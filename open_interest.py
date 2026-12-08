@@ -27,8 +27,11 @@ from pathlib import Path
 
 import coins as C
 
+import numpy as np
 import pandas as pd
 import requests
+
+from safe_io import atomic_replace, quarantine
 
 HERE = Path(__file__).resolve().parent
 KEY_FILE = HERE / "coinalyze_key.txt"
@@ -121,6 +124,15 @@ class RateLimited(Exception):
         self.wait = wait
 
 
+class KeyRejected(Exception):
+    """Coinalyze said no to the key (HTTP 401/403). Its own type: a Windows "file in use" error while saving
+    (PermissionError) must never be mistaken for a bad key - that used to stop futures data until the key was
+    saved again."""
+
+
+RETRY_S = (20, 60, 180, 600)   # one task that keeps failing waits longer each time - the others carry on
+
+
 def pace(n_calls):
     """Wait until making n_calls more requests keeps us under the per-minute limit."""
     while True:
@@ -141,7 +153,7 @@ def call(path, key, n_calls=1, **params):
         raise RateLimited(int(float(r.headers.get("Retry-After", "10"))) + 1)
     if r.status_code in (401, 403):
         detail = r.text.strip()[:200]
-        raise PermissionError(f"Coinalyze rejected the key (HTTP {r.status_code}: {detail or 'no details'}). "
+        raise KeyRejected(f"Coinalyze rejected the key (HTTP {r.status_code}: {detail or 'no details'}). "
                               "Check it's complete; brand-new keys can take a minute to activate - then click Save again.")
     if not r.ok:
         raise RuntimeError(f"Coinalyze returned HTTP {r.status_code} for {path}: {r.text.strip()[:200]}")
@@ -207,33 +219,50 @@ def load(feed, interval, coin="BTC"):
     k = (coin, feed, interval)
     if k not in _cache:
         p = path_for(feed, interval, coin)
-        _cache[k] = pd.read_parquet(p) if p.exists() else pd.DataFrame(columns=["t", "symbol"] + FEEDS[feed]["cols"])
+        df = None
+        if p.exists():
+            try:
+                df = pd.read_parquet(p)
+            except Exception:                             # cut short by a crash: set aside, download the lookback again
+                quarantine(p, HERE / "data")
+        _cache[k] = df if df is not None else pd.DataFrame(columns=["t", "symbol"] + FEEDS[feed]["cols"])
     return _cache[k]
 
 
 def rows_from(feed, item):
     """Turn one market's Coinalyze history into rows for our table (with unit conversions)."""
-    sym = item["symbol"]
+    sym = item.get("symbol")
     out = []
-    for h in item.get("history", []):
-        t = int(h["t"]) * 1000
-        if feed == "oi":
-            out.append((t, sym, float(h["c"])))
-        elif feed == "volume":                            # convert everything to coins (BTC, ETH, ...)
-            v, bv, c = float(h.get("v") or 0), float(h.get("bv") or 0), float(h.get("c") or 0)
-            denom = DENOM.get(sym, "BASE_ASSET")
-            if denom == "QUOTE_ASSET":
-                if c <= 0:
-                    continue
-                v, bv = v / c, bv / c
-            elif denom != "BASE_ASSET":
-                continue                                  # unknown unit: leave it out rather than guess
-            out.append((t, sym, v, bv))
-        elif feed == "liq":                               # l = longs liquidated, s = shorts liquidated (USD)
-            out.append((t, sym, float(h.get("l") or 0), float(h.get("s") or 0)))
-        elif feed == "funding":
-            out.append((t, sym, float(h["c"])))
+    for h in (item.get("history") or []) if sym else []:
+        try:
+            t = int(h["t"]) * 1000
+            row = _row(feed, sym, t, h)
+        except (KeyError, TypeError, ValueError):
+            continue                                      # one malformed bar: skip it, keep the rest
+        if row is not None and all(np.isfinite(x) for x in row[2:]):
+            out.append(row)
     return out
+
+
+def _row(feed, sym, t, h):
+    """One Coinalyze bar as a table row (with unit conversions), or None if it should be left out."""
+    if feed == "oi":
+        return (t, sym, float(h["c"]))
+    if feed == "volume":                                  # convert everything to coins (BTC, ETH, ...)
+        v, bv, c = float(h.get("v") or 0), float(h.get("bv") or 0), float(h.get("c") or 0)
+        denom = DENOM.get(sym, "BASE_ASSET")
+        if denom == "QUOTE_ASSET":
+            if c <= 0:
+                return None
+            v, bv = v / c, bv / c
+        elif denom != "BASE_ASSET":
+            return None                                   # unknown unit: leave it out rather than guess
+        return (t, sym, v, bv)
+    if feed == "liq":                                     # l = longs liquidated, s = shorts liquidated (USD)
+        return (t, sym, float(h.get("l") or 0), float(h.get("s") or 0))
+    if feed == "funding":
+        return (t, sym, float(h["c"]))
+    return None
 
 
 def fetch(key, symbols, feed, interval, coin="BTC"):
@@ -258,7 +287,7 @@ def fetch(key, symbols, feed, interval, coin="BTC"):
     p = path_for(feed, interval, coin)
     p.parent.mkdir(parents=True, exist_ok=True)
     df.to_parquet(p.with_suffix(".tmp"), index=False)
-    p.with_suffix(".tmp").replace(p)
+    atomic_replace(p.with_suffix(".tmp"), p)              # retries while the backup has the file open
     with _lock:
         _cache[(coin, feed, interval)] = df
         _stamp[(coin, feed, interval)] = _stamp.get((coin, feed, interval), 0) + 1
@@ -300,6 +329,7 @@ def pick_next(todo):
 def worker():
     """Runs forever in the background (started by terminal.py)."""
     symbols, last, due = {}, None, {}
+    backoff, fails = {}, {}                               # task -> retry not before (s) / failures in a row
     say("started")
     while True:
         key = read_key()
@@ -310,6 +340,8 @@ def worker():
         current = (key, _key_generation[0])
         if current != last:                               # new key, or Save clicked again: start fresh
             symbols, due, last = {}, {}, current
+            backoff, fails = {}, {}
+        task = None
         try:
             if not symbols:
                 set_status("checking", "Connecting to Coinalyze...")
@@ -327,13 +359,16 @@ def worker():
             tasks = all_tasks(symbols)
             first_pass = not all(t in due for t in tasks)  # some history not downloaded yet
             now = time.time()
-            todo = pick_next([t for t in tasks if now >= due.get(t, 0)])
+            todo = pick_next([t for t in tasks if now >= due.get(t, 0) and now >= backoff.get(t, 0)])
             if todo:
-                coin, feed, interval = todo[0]                # one task per loop, so urgent work never waits long
+                task = todo[0]
+                coin, feed, interval = task                   # one task per loop, so urgent work never waits long
                 if first_pass and STATUS["state"] != "ok":
                     left = sum(1 for t in tasks if t not in due)
                     set_status("checking", f"Downloading futures history ({left} left: {coin} {LABELS[feed]}, {interval})...")
                 got = fetch(key, symbols[coin], feed, interval, coin)
+                backoff.pop(task, None)
+                fails.pop(task, None)
                 fresh = (coin, feed, interval) not in due
                 due[(coin, feed, interval)] = next_due(interval, time.time())
                 if fresh:
@@ -357,13 +392,27 @@ def worker():
             say(f"rate limit reached, waiting {e.wait}s")
             time.sleep(e.wait)
             continue
-        except PermissionError as e:
+        except KeyRejected as e:
             set_status("bad_key", str(e))
             gen = _key_generation[0]
             while read_key() == key and _key_generation[0] == gen:   # wait for a new key or another Save
                 time.sleep(2)
             continue
         except Exception as e:                            # network blip etc.: keep going
+            if task is not None:
+                # only THIS download waits (longer each time it fails); every other coin/feed carries on. Before,
+                # one download that kept failing (say one market Coinalyze stopped serving) held up all the others,
+                # including every coin's delta.
+                n = fails[task] = fails.get(task, 0) + 1
+                wait = RETRY_S[min(n, len(RETRY_S)) - 1]
+                backoff[task] = time.time() + wait
+                if STATUS["state"] != "ok":
+                    set_status("error", f"Coinalyze problem ({type(e).__name__}: {str(e)[:160]}) - retrying", log=False)
+                if n in (1, 3) or n % 10 == 0:
+                    say(f"{task[0]} {LABELS[task[1]]} {task[2]}: Coinalyze problem ({type(e).__name__}: "
+                        f"{str(e)[:120]}) - trying that again in {wait}s, the rest carries on")
+                time.sleep(2)
+                continue
             msg = f"Coinalyze problem ({type(e).__name__}: {str(e)[:160]}) - retrying in 20s"
             if STATUS["state"] == "ok":
                 say(msg)
