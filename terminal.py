@@ -2873,7 +2873,7 @@ const BOT_PANEL = { b3: 'trades3', b4: 'trades4', b5: 'trades5', b6: 'trades6', 
 const BOT_TAG = { b2: 'VWAP', b3: 'PRJ', b4: 'SMART', b5: 'BE', b6: 'TREND', b7: 'FLOOR', b8: 'LEARN', b9: 'AMD' };
 const BOT_STRAT = { b2: 'VWAP reversion', b3: 'Reversal + continuation (control)', b4: 'Project + Smart Exits', b5: 'Project + Breakeven',
                     b6: 'Project + Trendlines', b7: 'Project + Floors/Ceilings', b8: 'Project + Learned Filter', b9: 'Project + AMD' };
-const BOT_DRAW = { b6: 'draw6', b7: 'draw7', b9: 'draw9' };            // bots that draw lines/levels on the chart
+const BOT_DRAW = new Set(['b6', 'b7', 'b9']);           // bots that draw lines/levels on the chart (Trendlines, Floors/Ceilings, AMD)
 let botsData = null, botLines = [], botTab = localStorage.getItem('botTab');
 if (!BOT_PANEL[botTab]) botTab = 'b3';                    // Bot 1 was retired - fall back to Project
 const SHORT = { SWEEP: 'SWP', REVERSAL: 'REV', CONTINUATION: 'CONT' };
@@ -2884,7 +2884,7 @@ const reasonTxt = r => Object.entries(r || {}).map(([k, v]) => `${k}: ${v}`).joi
 document.querySelectorAll('#bottabs button[data-b]').forEach(b => {
   b.classList.toggle('on', b.dataset.b === botTab);
   b.onclick = () => { botTab = b.dataset.b; localStorage.setItem('botTab', botTab);
-    document.querySelectorAll('#bottabs button[data-b]').forEach(x => x.classList.toggle('on', x === b)); renderBot(); drawBotOnChart(); tick(loadBot); };
+    document.querySelectorAll('#bottabs button[data-b]').forEach(x => x.classList.toggle('on', x === b)); renderBot(); drawBotOnChart(); drawBotShapes(); tick(loadBot); };
 });
 async function loadBot() {
   const myCoin = coin, myTab = botTab;               // only this coin + the open tab's checklist (keeps it small)
@@ -2899,37 +2899,45 @@ async function loadBot() {
   }
   renderBot(); drawBotOnChart(); drawBotShapes();
 }
-// Trendlines / floors & ceilings drawn by the Trendlines and Floors/Ceilings bots, for the chart's coin
-let shapeSeries = [], shapeLines = [], shapeKey = '';
+// Lines/levels a bot draws on the chart (Trendlines: 1h/4h trendlines, Floors/Ceilings: 4h/daily levels, AMD: ranges and
+// stop hunts) - only the bot whose tab is open, so you see exactly what that bot is judging and nothing else
+let shapeSeries = [], shapeKey = '';
+const SHAPE_COL = { ceiling: '#fb923c', floor: '#2dd4bf', amd: '#a78bfa', amd_hunt: '#f472b6',
+                    resistance: '#fb923c', support: '#2dd4bf', broken: 'rgba(148,163,184,.7)' };
 function drawBotShapes() {
-  const items = [];
-  for (const [k, pid] of Object.entries(BOT_DRAW)) {
-    const d = botsData && botsData[k], cd = d && d.coins && d.coins[coin] && d.coins[coin].drawings;
-    // drawn when its overlay is on, and always while that bot's tab is open (so you see what it's judging)
-    if (cd && (panelOn(pid) || botTab === k)) for (const it of cd.items || []) items.push(Object.assign({ bot: k }, it));
-  }
-  const key = JSON.stringify(items) + tf + coin + bars.length + (bars.length ? bars[0].time : 0);
+  const cd = panelOn('drawings') && BOT_DRAW.has(botTab) && botsData && botsData[botTab] && botsData[botTab].coins
+             && botsData[botTab].coins[coin] && botsData[botTab].coins[coin].drawings;
+  const items = (cd && cd.items) || [];
+  const key = botTab + JSON.stringify(items) + tf + coin + bars.length + (bars.length ? bars[0].time + bars[bars.length - 1].time : 0);
   if (key === shapeKey) return;
   shapeKey = key;
   shapeSeries.forEach(sr => chart.removeSeries(sr)); shapeSeries = [];
-  shapeLines.forEach(l => candles.removePriceLine(l)); shapeLines = [];
   if (!bars.length) return;
-  const first = bars[0].time, last = bars[bars.length - 1].time;
+  const first = bars[0].time, last = bars[bars.length - 1].time, c = bars[bars.length - 1].close;
+  // the price axis stretches to show the nearest floor below and ceiling above price (and AMD's levels); farther
+  // levels are still drawn and appear when you scroll or zoom out
+  const lv = items.filter(it => it.type === 'level');
+  const below = lv.filter(it => it.price <= c).sort((x, y) => y.price - x.price)[0];
+  const above = lv.filter(it => it.price > c).sort((x, y) => x.price - y.price)[0];
   for (const it of items) {
+    let pts, col, fit;
     if (it.type === 'level') {
-      shapeLines.push(candles.createPriceLine({ price: it.price, color: it.role === 'amd' ? 'rgba(167,139,250,.75)' : it.role === 'amd_hunt' ? 'rgba(244,114,182,.85)'
-        : it.role === 'ceiling' ? 'rgba(251,146,60,.8)' : 'rgba(45,212,191,.8)',
-        lineWidth: 1, lineStyle: 3, axisLabelVisible: false, title: it.label }));
-      continue;
+      col = SHAPE_COL[it.role] || SHAPE_COL.floor;
+      pts = [{ time: first, value: it.price }, { time: last, value: it.price }];
+      fit = it === below || it === above || String(it.role).startsWith('amd');
+    } else {
+      const slope = (it.p2 - it.p1) / (it.t2 - it.t1);
+      const val = sec => it.p1 + slope * ((sec - OFF) * 1000 - it.t1);
+      const i1 = barAt(it.t1 / 1000 + OFF), a = i1 < 0 ? first : bars[i1].time;
+      if (a >= last) continue;                          // starts inside the newest candle (e.g. a 1h line on the daily chart)
+      col = it.broken ? SHAPE_COL.broken : SHAPE_COL[it.kind] || SHAPE_COL.support;
+      pts = [{ time: a, value: val(a) }, { time: last, value: val(last) }];
+      fit = false;                                      // a sloped line can run far off; it never squeezes the candles
     }
-    const slope = (it.p2 - it.p1) / (it.t2 - it.t1);
-    const val = sec => it.p1 + slope * ((sec - OFF) * 1000 - it.t1);
-    const i1 = barAt(it.t1 / 1000 + OFF), a = i1 < 0 ? first : bars[i1].time;
-    if (a >= last) continue;
-    const col = it.broken ? 'rgba(148,163,184,.55)' : it.kind === 'resistance' ? 'rgba(251,146,60,.9)' : 'rgba(45,212,191,.9)';
-    const sr = chart.addLineSeries({ color: col, lineWidth: it.tf === '4h' ? 2 : 1, lineStyle: it.broken ? 2 : 0, priceLineVisible: false,
-      lastValueVisible: false, crosshairMarkerVisible: false, title: it.label, autoscaleInfoProvider: () => null });
-    sr.setData([{ time: a, value: val(a) }, { time: last, value: val(last) }]);
+    const sr = chart.addLineSeries({ color: col, lineWidth: it.type === 'level' || it.tf === '4h' ? 2 : 1.5,
+      lineStyle: it.broken ? 2 : it.type === 'level' ? 1 : 0, priceLineVisible: false, lastValueVisible: true,
+      crosshairMarkerVisible: false, title: it.label, ...(fit ? {} : { autoscaleInfoProvider: () => null }) });
+    sr.setData(pts);
     shapeSeries.push(sr);
   }
 }
@@ -3256,9 +3264,7 @@ const PANELS = [
                                                          if (on) setTimeout(() => { Plotly.Plots.resize('heatplot'); tick(loadHeat); }, 50); } },
   { id: 'vwap',     label: 'VWAP + bands', apply: () => drawVwap(true) },
   { id: 'trades',   label: "Open bot tab's trades", apply: () => drawBotOnChart() },
-  { id: 'draw6',    label: 'Trendlines (1h/4h lines)', apply: () => { shapeKey = ''; drawBotShapes(); } },
-  { id: 'draw7',    label: 'Floors & ceilings (4h/daily)', apply: () => { shapeKey = ''; drawBotShapes(); } },
-  { id: 'draw9',    label: 'AMD ranges and stop hunts', apply: () => { shapeKey = ''; drawBotShapes(); } },
+  { id: 'drawings', label: "Open bot tab's lines (trendlines, floors, AMD)", apply: () => { shapeKey = ''; drawBotShapes(); } },
   { id: 'bot',      label: 'Paper bots',   apply: on => { $('botsec').classList.toggle('off', !on); sideLayout(); } },
   { id: 'walls',    label: 'Walls',       apply: on => { $('wallsec').classList.toggle('off', !on); sideLayout(); } },
   { id: 'book',     label: 'Order book',  apply: on => { $('booksec').classList.toggle('off', !on); sideLayout(); } },
@@ -3277,7 +3283,7 @@ function setPanel(id, on) {
   $('panelsbtn').textContent = `Panels ${n}/${PANELS.length} ▾`;
 }
 (() => {                                  // build the Panels menu: chart indicators, then layout panels
-  const groups = [['On the chart', ['volume', 'futvol', 'sessions', 'vwap', 'draw6', 'draw7', 'draw9', 'trades']], ['Indicator panels', ['rsi', 'delta', 'oi', 'funding', 'liq']],
+  const groups = [['On the chart', ['volume', 'futvol', 'sessions', 'vwap', 'drawings', 'trades']], ['Indicator panels', ['rsi', 'delta', 'oi', 'funding', 'liq']],
                   ['Layout', ['bot', 'heat', 'walls', 'book']]];
   $('panelsmenu').innerHTML = groups.map(([title, ids]) => `<div class="sec">${title}</div>` + ids.map(id => {
     const p = PANELS.find(x => x.id === id);

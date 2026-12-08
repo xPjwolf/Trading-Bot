@@ -240,7 +240,7 @@ with warnings.catch_warnings():
         ok = False
 check("RSI: both values missing -> NaN without a RuntimeWarning; one missing -> the other", ok)
 page = T.PAGE
-check("Page: a copy bot's lines/levels show while its tab is open", "panelOn(pid) || botTab === k" in page)
+check("Page: a bot's lines/levels show only while its tab is open", "BOT_DRAW.has(botTab)" in page)
 check("Page: forming candles' futures volume never shrinks between refreshes (no flicker)",
       "n[0] < o[0]" in page and "futVKey === key" in page)
 
