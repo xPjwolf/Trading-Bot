@@ -239,8 +239,10 @@ def fetch(key, symbols, feed, interval, coin="BTC"):
     now = int(time.time())
     old = load(feed, interval, coin)
     start = now - lookback_s
-    if len(old):
+    if len(old) and set(symbols) <= set(old["symbol"].unique()):
         start = max(start, int(old["t"].max()) // 1000 - 3 * bar_s)   # overlap a little; latest bar is still moving
+    # else: a market we haven't saved before (Coinalyze listed a new one, or the top markets changed) - ask for
+    # the full lookback once so the new market has history too (same cost: calls count markets, not bars)
     params = {"symbols": ",".join(symbols), "interval": interval, "from": start, "to": now}
     if spec["usd"]:
         params["convert_to_usd"] = "true"
@@ -377,7 +379,18 @@ def _get(feed, tf, coin="BTC"):
             return pd.DataFrame(columns=["t", "symbol"] + FEEDS[feed]["cols"]), bucket
         interval = have[0]                                # e.g. funding never has 1-minute data -> use 5-minute
     with _lock:
-        return load(feed, interval, coin).copy(), bucket
+        return _tracked(load(feed, interval, coin), coin).copy(), bucket
+
+
+def _tracked(df, coin):
+    """Only the markets we track now. If the list of markets changes (one delisted, a new one in the top 4), the
+    saved file still holds the old market's rows; counting it would make every time look incomplete ("not every
+    market reported") and the delta / open interest would vanish."""
+    syms = SYMBOLS.get(coin)
+    if not syms or df.empty:
+        return df
+    mine = df[df["symbol"].isin(syms)]
+    return mine if len(mine) else df
 
 
 _memo = {}                     # (function, tf, coin) -> (data version, result): the series below are rebuilt only

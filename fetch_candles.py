@@ -123,6 +123,24 @@ def file_for(exchange_id: str, symbol: str, timeframe: str) -> Path:
     return DATA_DIR / f"{exchange_id}_{safe}_{timeframe}.parquet"
 
 
+def save_parquet(df, path, tries=5):
+    """Write a candle file safely: write a temporary copy, then swap it in whole. Anything reading the file at
+    the same moment (the backup, data_check.py, a crash or power cut mid-save) sees the old file or the new one,
+    never half of one. On Windows the swap is refused while another program has the file open for a moment,
+    so it waits and tries again."""
+    path = Path(path)
+    tmp = path.with_name(path.name + ".tmp")
+    df.to_parquet(tmp, index=False)
+    for i in range(tries):
+        try:
+            tmp.replace(path)
+            return
+        except PermissionError:
+            if i == tries - 1:
+                raise
+            time.sleep(0.2 * (i + 1))
+
+
 def fetch_history(exchange, symbol, timeframe, since_ms, quiet=False, stop_ms=None):
     """Page forward from since_ms until we reach the present (or stop_ms)."""
     tf_ms = exchange.parse_timeframe(timeframe) * 1000
@@ -180,7 +198,7 @@ def update(exchange, symbol, timeframe, days, quiet=False):
     df = df[df["timestamp"] + tf_ms <= exchange.milliseconds()].reset_index(drop=True)
 
     DATA_DIR.mkdir(exist_ok=True)
-    df.to_parquet(path, index=False)
+    save_parquet(df, path)
     if not quiet:
         print(f"  saved {len(df)} closed candles -> {path}")
     return df
@@ -206,7 +224,7 @@ def build_from(base: pd.DataFrame, exchange, symbol, timeframe, base_tf, quiet=F
         out = out.iloc[1:]                                            # first bucket may be partial
     out = out.reset_index(drop=True)
     path = file_for(exchange.id, symbol, timeframe)
-    out.to_parquet(path, index=False)
+    save_parquet(out, path)
     if not quiet:
         print(f"  {exchange.id} has no {timeframe} candles - built {len(out)} from {base_tf} -> {path}")
     return out

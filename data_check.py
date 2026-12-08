@@ -6,6 +6,8 @@ already has in memory and on disk: no exchange or Coinalyze requests, and it wri
 (data/data_check.json, overwritten each run). Results show in the Data health panel (click the live dot).
 
 You can also run it on its own (reads your saved files only):   python data_check.py
+On its own it also opens every finished data file to find any a crash left damaged; to set those aside so they
+download / rebuild again:   python data_check.py --repair   (moves them to data/damaged/, deletes nothing you need)
 
 What it checks, per coin:
   candles      duplicates, out of order, misaligned times, impossible prices (high below close etc.),
@@ -257,9 +259,74 @@ def describe(report):
     return ", ".join(p for p in parts if p)
 
 
+# ---------------- saved files that can't be read ----------------
+
+DAMAGED = HERE / "data" / "damaged"
+FUTURES_FOLDERS = ("open_interest", "futures_volume", "liquidations", "funding")
+
+
+def _hour_now(now_ms):
+    return pd.to_datetime(now_ms, unit="ms").strftime("%Y-%m-%d_%H")
+
+
+def saved_files(data_dir, now_ms):
+    """Every finished data file: (kind, path). The order-book file for the hour being recorded is left out."""
+    data_dir = Path(data_dir)
+    out = [("candles", f) for f in sorted(data_dir.glob("*.parquet"))]
+    for folder in FUTURES_FOLDERS:
+        out += [("futures", f) for f in sorted((data_dir / folder).glob("*.parquet"))]
+    out += [("futures", f) for f in sorted((data_dir / "futures").glob("*/*/*.parquet"))]
+    now_hour = _hour_now(now_ms)
+    for d in sorted((data_dir / "orderbook").glob("*")):
+        if d.is_dir():
+            kind = "book summary" if d.name.endswith("_5m") else "order book"
+            out += [(kind, f) for f in sorted(d.glob("*.parquet")) if f.stem < now_hour]
+    return out
+
+
+def check_files(data_dir, now_ms):
+    """Open the footer of every finished data file (fast: no data is loaded). A file cut short by a crash or power
+    cut fails here. Returns (issues, damaged) where damaged = [(kind, path)]."""
+    import pyarrow.parquet as pq
+    out, damaged = [], []
+    for kind, f in saved_files(data_dir, now_ms):
+        try:
+            if f.stat().st_size == 0:
+                raise ValueError("empty file")
+            pq.read_metadata(f)
+        except Exception as e:
+            damaged.append((kind, f))
+            _issue(out, "all", "files", "warn" if kind == "book summary" else "bad",
+                   f"{kind} file {f.relative_to(data_dir)} can't be read ({type(e).__name__})")
+    return out, damaged
+
+
+def repair_files(data_dir, damaged, say=print):
+    """Move damaged files out of the way so they are rebuilt. Nothing is deleted except the order-book 5-minute
+    summaries, which the terminal re-makes by itself from the raw hour files. Everything else goes to
+    data/damaged/ (candles and futures data then download again; a raw order-book hour can't be re-recorded)."""
+    data_dir = Path(data_dir)
+    moved = []
+    for kind, f in damaged:
+        try:
+            if kind == "book summary":
+                f.unlink()
+                say(f"  removed {f.relative_to(data_dir)} (the terminal rebuilds it)")
+            else:
+                dest = data_dir / "damaged" / f.relative_to(data_dir)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                f.replace(dest)
+                say(f"  moved {f.relative_to(data_dir)} -> damaged/ "
+                    f"({'downloads again' if kind in ('candles', 'futures') else 'that hour is lost'})")
+            moved.append(f)
+        except OSError as e:
+            say(f"  couldn't move {f.name} ({type(e).__name__}) - close the terminal and run again")
+    return moved
+
+
 # ---------------- standalone: check your saved files ----------------
 
-def main():
+def main(repair=False):
     import coins as C
     import open_interest as oi
     t0 = time.time()
@@ -271,7 +338,10 @@ def main():
         for tf in CHECK_TFS:
             p = HERE / "data" / f"coinbase_{sym}_{tf}.parquet"
             if p.exists():
-                frames[tf] = pd.read_parquet(p).sort_values("timestamp", kind="stable")
+                try:
+                    frames[tf] = pd.read_parquet(p)       # as saved (not re-sorted), so wrong order shows up
+                except Exception:
+                    pass                                   # reported by the file check below
         if not frames:
             _issue(issues, coin, "candles", "info", "no saved candles yet")
             continue
@@ -284,14 +354,24 @@ def main():
                                     now_ms, has_markets=True)
         except Exception as e:                                   # no futures files yet
             _issue(issues, coin, "futures", "info", f"futures data not readable yet ({type(e).__name__})")
+    found, damaged = check_files(HERE / "data", now_ms)
+    issues += found
     rep = summarize(issues, now_ms, time.time() - t0)
     print(f"Data check ({rep['took_s']}s): {describe(rep)}\n")
     for i in rep["issues"]:
         print(f"  [{i['level'].upper():4}] {i['coin']:<4} {i['area']:<12} {i['text']}")
     if not rep["issues"]:
         print("  nothing to report")
+    if damaged:
+        if repair:
+            print(f"\nRepairing {len(damaged)} damaged file(s):")
+            repair_files(HERE / "data", damaged)
+        else:
+            print(f"\n{len(damaged)} damaged file(s). To set them aside so they rebuild:  python data_check.py --repair")
     print("\n(Live checks - exchange prices, order books, open trades - run inside the terminal every 30 min.)")
+    return rep
 
 
 if __name__ == "__main__":
-    main()
+    import sys
+    main(repair="--repair" in sys.argv)
