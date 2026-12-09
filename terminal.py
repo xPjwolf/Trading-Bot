@@ -1568,6 +1568,48 @@ def backup_worker():
         time.sleep(2)
 
 
+WEEKLY = dict(running=False, last=None)
+
+
+def weekly_review_worker(check_s=15 * 60):
+    """Every Monday from 00:30 (this PC's time; or as soon as the terminal is running after that) it reviews the week
+    just ended: weekly_review.py replays each bot's setups through its start-of-week and end-of-week brain. It runs as
+    a separate low-priority process so the terminal and the bots never slow down, and it only reads the bots' files."""
+    import subprocess
+    import weekly_review as wr
+    time.sleep(10 * 60)                                   # let the terminal settle after a start first
+    while True:
+        try:
+            if wr.due(HERE):
+                WEEKLY["running"] = True
+                flags = 0x00004000 | 0x08000000 if sys.platform == "win32" else 0   # below-normal priority, no window
+                r = subprocess.run([sys.executable, str(HERE / "weekly_review.py"), "--quiet"], cwd=str(HERE),
+                                   creationflags=flags, timeout=3600, capture_output=True, text=True)
+                WEEKLY.update(running=False, last=dict(at=time.time(), ok=r.returncode == 0))
+                print(f"{time.strftime('%I:%M:%S %p')}  weekly brain review "
+                      + ("done: http://localhost:8765/weekly" if r.returncode == 0 else
+                         f"failed: {(r.stderr or '').strip().splitlines()[-1:] or ['no message']}"))
+                if r.returncode != 0:
+                    time.sleep(6 * 3600)                  # don't retry a failing review every 15 minutes
+        except Exception:
+            WEEKLY["running"] = False
+            traceback.print_exc()
+            time.sleep(6 * 3600)
+        time.sleep(check_s)
+
+
+def weekly_page():
+    """The newest weekly brain review (data/weekly_review/), or a note saying when the first one comes."""
+    d = HERE / "data" / "weekly_review"
+    try:
+        name = json.loads((d / "latest.json").read_text(encoding="utf-8"))["file"]
+        return (d / Path(name).name).read_text(encoding="utf-8")
+    except (FileNotFoundError, ValueError, KeyError, OSError):
+        return ("<!doctype html><meta charset='utf-8'><body style='font:15px system-ui;background:#0f1216;color:#d8dde3;"
+                "padding:20px'><h2>Weekly brain review</h2><p>No review yet. The first one is made on Monday from 00:30 "
+                "(this PC's time) for the week just ended, while the terminal is running.</p></body>")
+
+
 def all_open_trades():
     """Every bot's open trades across all coins, with live P&L (for the list under the chart)."""
     prices = {c: PaperBot.price(c) for c in C.ORDER}
@@ -1639,6 +1681,8 @@ class Handler(BaseHTTPRequestHandler):
                 cn = q["coin"][0] if q.get("coin", [""])[0] in C.COINS else None
                 pick = q.get("bot", [None])[0]          # the tab that's open gets its checklist + activity
                 self.send(safe_json({k: b.snapshot(cn, full=pick is None or pick == k) for k, b in BOTS.items()}))
+            elif url.path == "/weekly":
+                self.send(weekly_page(), "text/html; charset=utf-8")
             elif url.path == "/journal":
                 self.send(journal.JOURNAL_PAGE, "text/html; charset=utf-8")
             elif url.path == "/api/journal":
@@ -1779,6 +1823,7 @@ def main():
     threading.Thread(target=oi.worker, daemon=True).start()
     threading.Thread(target=data_check_worker, daemon=True).start()
     threading.Thread(target=backup_worker, daemon=True).start()
+    threading.Thread(target=weekly_review_worker, daemon=True).start()
     BOTS.update(make_bots())
     threading.Thread(target=study_past, args=(BOTS,), daemon=True).start()
     for b in BOTS.values():
