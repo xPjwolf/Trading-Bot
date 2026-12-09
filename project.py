@@ -16,9 +16,8 @@ HOW IT FINDS TRADES
        5m candle closes in the reversal direction (bearish and back below a high / bullish and back above a low)
      + 15m RSI turning at least as fast as learned (rsi_timing.py - incl. range mode)
      + futures delta on that 5m candle agrees (negative for shorts, positive for longs)
-     + reward:risk >= 0.45 after costs (stop beyond the reaction's extreme; target the nearest 1h-or-higher swing or
-       session level on the other side, at most 2R) - NOW: target = exactly 1:1 after costs (default_rr; copies can
-       set target_band to accept a level within that many R of 1:1)
+     + reward:risk >= 1.5 after costs (stop beyond the reaction's extreme; target the nearest 1h-or-higher swing or
+       session level on the other side, at most 2R)
      A watch ends if price CLOSES beyond the level/zone, or after the learned waiting time (how many 15m candles
      reversals usually take), or once it has produced an entry.
 
@@ -26,7 +25,7 @@ HOW IT FINDS TRADES
      downtrend), a continuation watch starts alongside it. If no reversal entry happens and price corrects
      (moves at least 1 x the 1h ATR away from the reaction's extreme), the bot looks for an entry WITH the trend:
        trend still the same + 5m candle closes in the trend direction + learned RSI turn + delta agrees
-     + reward:risk >= 0.45 (stop beyond the correction's extreme, target back at the reaction's extreme, max 2R) - NOW: exactly 1:1 after costs.
+     + reward:risk >= 1.5 (stop beyond the correction's extreme, target back at the reaction's extreme, max 2R).
      It's cancelled if the reversal entry was taken, if price closes beyond the reaction level before correcting,
      if price makes a new extreme after the correction, or after 12 hours.
 
@@ -66,12 +65,11 @@ CONFIG = dict(
     stop_buffer_pct=0.0111,      # stop this % beyond the reaction's extreme ($10 on BTC at $90k)
     target_buffer_pct=0.0111,    # target this % in front of the level
     max_open=4,                  # one account trades BTC, ETH, SOL and ZEC: up to 4 trades open at once
-    default_rr=1.0,              # the target: 1:1 reward:risk after fees and slippage (was the nearest 1h+ level, max 2R)
-    target_at_levels=False,      # True = stop short of a nearer 1h+ level / the reaction's extreme instead (the old way)
-    target_band=0.0,             # 0 = always exactly 1:1 (Project). Smart Exits uses 0.2: aim for 1:1, but if a 1h+ level
-                                 # gives 0.8-1.2R (after costs), target that level instead (the closest to 1:1)
-    min_rr=0.45,                 # reward:risk isn't a reason to enter: the target is the level the setup aims for, and
-                                 # the trade only has to pay at least 0.45R after fees and slippage (was 1.5)
+    # Project = the control group: back to its original rules - target the nearest 1h-or-higher level, at most 2R
+    # (default_rr from strategy.CONFIG), and reward:risk >= 1.5 after costs (min_rr from strategy.CONFIG). The copies
+    # (project_clones.py) use their own target rules on top of COPY_RULES.
+    target_at_levels=True,       # True = the nearest 1h+ level / the reaction's extreme, capped at default_rr (2R)
+    target_band=0.0,             # (copies only) accept a level within this many R of 1:1; 0 = off
 )
 SETUPS = ("REVERSAL", "CONTINUATION")
 USES_MEMORY = True               # the terminal keeps Project's watches between candles
@@ -314,8 +312,8 @@ class Context(base.Context):
 
     # ---------- entries + checklist (one pass, so they always agree) ----------
     def _target(self, i, side, c, stop):
-        """1:1 after costs (default_rr). With target_at_levels on: the nearest 1h-or-higher swing / session level on the
-        other side if that's closer. 15m swings are left out as targets: there's nearly always a small one just beyond
+        """Project: the nearest 1h-or-higher swing / session level on the other side, at most default_rr (2R) after
+        costs. Copies (target_at_levels off): 1:1 after costs, or a 1h+ level within target_band of it. 15m swings are left out as targets: there's nearly always a small one just beyond
         price, which would make every reversal fail reward:risk."""
         cfg = self.cfg
         cost = base.round_trip_cost(c, cfg)

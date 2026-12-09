@@ -104,6 +104,14 @@ FLOORS = dict(
     fc_min_rr=0.45,            # stop and target come from the levels, not a set reward:risk: at least 0.45R after costs
     fc_max_rr=4.0,             # next level more than 4R away -> the furthest closer one (4h/daily too) within 4R, else 4R
 )
+# Every copy's shared target rules (Project itself, the control group, keeps its original 1.5R floor and 1h+ level
+# targets): aim for 1:1 after costs and only need 0.45R after costs. Each copy's own block above can change these.
+COPY_RULES = dict(
+    default_rr=1.0,            # 1:1 reward:risk after fees and slippage
+    target_at_levels=False,    # not Project's old "nearest 1h+ level" target
+    target_band=0.0,           # exactly 1:1 unless the copy says otherwise (Smart Exits: 0.2)
+    min_rr=0.45,               # reward:risk isn't a reason to enter: at least 0.45R after costs
+)
 LEARNED_FILTER = dict(
     lf_wait_min=30,            # waiting for a better entry (memory's call): give up after 30 minutes
     lf_uses_project_memory=True,   # learn from Project's taken + skipped setups too (same signals, twice the evidence)
@@ -1093,15 +1101,15 @@ def _rules(name, Context, cfg, **hooks):
                                  CHECKLIST_HAS_GATE=True, waiting_summary=P.waiting_summary, **hooks)
 
 
-SMART = _rules("Project + Smart Exits", P.Context, dict(P.CONFIG, **SMART_EXITS), manage_candle=se_manage_candle)
-BE = _rules("Project + Breakeven", P.Context, dict(P.CONFIG, **BREAKEVEN),
+SMART = _rules("Project + Smart Exits", P.Context, dict(P.CONFIG, **COPY_RULES, **SMART_EXITS), manage_candle=se_manage_candle)
+BE = _rules("Project + Breakeven", P.Context, dict(P.CONFIG, **COPY_RULES, **BREAKEVEN),
             manage_candle=be_manage_candle, manage_price=be_manage_price)
-TREND = _rules("Project + Trendlines", TrendlineContext, dict(P.CONFIG, **TRENDLINES))
-FLOOR = _rules("Project + Floors/Ceilings", FloorsContext, dict(P.CONFIG, **FLOORS))
+TREND = _rules("Project + Trendlines", TrendlineContext, dict(P.CONFIG, **COPY_RULES, **TRENDLINES))
+FLOOR = _rules("Project + Floors/Ceilings", FloorsContext, dict(P.CONFIG, **COPY_RULES, **FLOORS))
 # Project's exact rules; its brain (trade_brain.LearnedFilter, set up in terminal.make_bots) decides whether, where and
 # how to enter and exit from memory of past taken and skipped setups.
-LEARN = _rules("Project + Learned Filter", LearnedContext, dict(P.CONFIG, **TRENDLINES, **FLOORS, **LEARNED_FILTER))
-AMDR = _rules("Project + AMD", AMDContext, dict(P.CONFIG, **AMD), SEES_TRADES=True)
+LEARN = _rules("Project + Learned Filter", LearnedContext, dict(P.CONFIG, **COPY_RULES, **TRENDLINES, **FLOORS, **LEARNED_FILTER))
+AMDR = _rules("Project + AMD", AMDContext, dict(P.CONFIG, **COPY_RULES, **AMD), SEES_TRADES=True)
 AMDR.waiting_summary = amd_waiting
 
 # key, rules, saved account file, one-line description (journal), short tag on the chart
