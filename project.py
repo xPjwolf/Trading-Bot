@@ -16,7 +16,7 @@ HOW IT FINDS TRADES
        5m candle closes in the reversal direction (bearish and back below a high / bullish and back above a low)
      + 15m RSI turning at least as fast as learned (rsi_timing.py - incl. range mode)
      + futures delta on that 5m candle agrees (negative for shorts, positive for longs)
-     + reward:risk >= 1.5 after costs (stop beyond the reaction's extreme; target the nearest 1h-or-higher swing or
+     + reward:risk >= 0.45 after costs (stop beyond the reaction's extreme; target the nearest 1h-or-higher swing or
        session level on the other side, at most 2R)
      A watch ends if price CLOSES beyond the level/zone, or after the learned waiting time (how many 15m candles
      reversals usually take), or once it has produced an entry.
@@ -25,7 +25,7 @@ HOW IT FINDS TRADES
      downtrend), a continuation watch starts alongside it. If no reversal entry happens and price corrects
      (moves at least 1 x the 1h ATR away from the reaction's extreme), the bot looks for an entry WITH the trend:
        trend still the same + 5m candle closes in the trend direction + learned RSI turn + delta agrees
-     + reward:risk >= 1.5 (stop beyond the correction's extreme, target back at the reaction's extreme, max 2R).
+     + reward:risk >= 0.45 (stop beyond the correction's extreme, target back at the reaction's extreme, max 2R).
      It's cancelled if the reversal entry was taken, if price closes beyond the reaction level before correcting,
      if price makes a new extreme after the correction, or after 12 hours.
 
@@ -65,6 +65,8 @@ CONFIG = dict(
     stop_buffer_pct=0.0111,      # stop this % beyond the reaction's extreme ($10 on BTC at $90k)
     target_buffer_pct=0.0111,    # target this % in front of the level
     max_open=4,                  # one account trades BTC, ETH, SOL and ZEC: up to 4 trades open at once
+    min_rr=0.45,                 # reward:risk isn't a reason to enter: the target is the level the setup aims for, and
+                                 # the trade only has to pay at least 0.45R after fees and slippage (was 1.5)
 )
 SETUPS = ("REVERSAL", "CONTINUATION")
 USES_MEMORY = True               # the terminal keeps Project's watches between candles

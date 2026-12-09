@@ -85,7 +85,7 @@ class Brain:
         self._sig = None
         self.rows, self.X, self.cats = [], None, []
         self.report = None
-        self.stats = dict(skipped=0, exits=0, judged=0)
+        self.stats = dict(skipped=0, exits=0, judged=0, flips=0, kept=0)
         self.diary, self.beliefs = [], {}                 # what it learned / stopped believing, and since when
         if path is not None:
             try:
@@ -366,9 +366,61 @@ class Brain:
                     f"{k_stop / W:.0%} still ended at the stop")
         return None
 
+    # ---------- an opposite signal while a trade is open ----------
+    def open_value(self, pos, price, now):
+        """(R if closed now after costs, expected final R if kept, similar setups used) for an open trade. The
+        expectation comes from similar past setups that got at least as far as this trade is now (in profit: their
+        best point reached it; in a loss: their worst point did). None when fewer than MIN_SIMILAR did."""
+        cfg = self.cfg
+        s = 1 if pos["side"] == "long" else -1
+        exit_cost = price * pos["qty"] * (cfg["fee_pct"] + cfg["slippage_pct"]) / 100
+        now_r = ((price - pos["entry"]) * pos["qty"] * s - pos["fees"] - exit_cost) / pos["risk_usd"] if pos.get("risk_usd") else 0.0
+        risk = abs(pos["entry"] - float(pos.get("orig_stop", pos["stop"])))
+        if risk <= 0 or not len(self.rows):
+            return now_r, None, 0
+        m = s * (price - pos["entry"]) / risk
+        idx = self.similar(pos.get("coin", "BTC"), pos["setup"], pos["side"], pos.get("features") or {}, k=4 * K)
+        got = idx[self.best_r[idx] >= m] if m >= 0 else idx[self.worst_r[idx] >= -m]
+        if len(got) < MIN_SIMILAR:
+            return now_r, None, len(got)
+        w = self.w[got]
+        return now_r, float((w * self.r[got]).sum() / w.sum()), len(got)
+
+    def compare(self, coin, positions, price, sig, feats, now):
+        """A new signal points the opposite way to open trade(s) on the same coin. ('flip' or 'keep', reason, numbers):
+        flip = close the open trade(s) now and take the new one; keep = leave them open and skip the new one.
+        Flip only when memory expects more from (closing now + the new trade) than from keeping what's open; while it
+        is still learning, or memory is too thin to say, it keeps the open trade."""
+        self.refresh(now)
+        other = "short" if sig.side == "long" else "long"
+        n = len(self.rows)
+        if n < MIN_MEMORY:
+            self.stats["kept"] += 1
+            return "keep", (f"the brain: still learning ({n} of {MIN_MEMORY} finished setups) - kept the open {other} "
+                            f"instead of switching to a {sig.side}"), None
+        est = self.estimate(coin, sig.setup, sig.side, feats or {}, now)
+        vals = [self.open_value(p, price, now) for p in positions]
+        if est.get("similar", 0) < MIN_SIMILAR or any(v[1] is None for v in vals):
+            self.stats["kept"] += 1
+            return "keep", (f"the brain: not enough similar past setups to compare - kept the open {other} instead of "
+                            f"switching to a {sig.side}"), None
+        now_r = sum(v[0] for v in vals)
+        keep_r = sum(v[1] for v in vals)
+        flip_r = now_r + est["avg_r"]
+        nums = dict(new_avg_r=round(est["avg_r"], 3), close_now_r=round(now_r, 3), keep_r=round(keep_r, 3),
+                    flip_r=round(flip_r, 3), similar_new=est["similar"], similar_open=[v[2] for v in vals])
+        if flip_r > keep_r:
+            self.stats["flips"] += 1
+            return "flip", (f"the brain switched: closing the {other} now ({now_r:+.2f}R) plus this {sig.side} (similar "
+                            f"setups {est['avg_r']:+.2f}R) beats keeping the {other} (expected {keep_r:+.2f}R)"), nums
+        self.stats["kept"] += 1
+        return "keep", (f"the brain: kept the open {other} - expected {keep_r:+.2f}R, vs {flip_r:+.2f}R for closing it "
+                        f"({now_r:+.2f}R) and taking this {sig.side} ({est['avg_r']:+.2f}R)"), nums
+
     def summary(self):
         n = len(self.rows)
         return dict(memory=n, need=MIN_MEMORY, ready=n >= MIN_MEMORY, skipped=self.stats["skipped"], exits=self.stats["exits"],
+                    flips=self.stats.get("flips", 0), kept=self.stats.get("kept", 0),
                     take=(self.report or {}).get("take", [])[:8], avoid=(self.report or {}).get("avoid", [])[:8],
                     beliefs=dict(self.beliefs), diary=self.diary[-40:], growth=self.growth())
 

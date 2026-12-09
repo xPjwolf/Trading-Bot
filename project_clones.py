@@ -17,12 +17,12 @@ results can be compared side by side.
                              the lines: stop just beyond the line it bounced off / broke through (or the reaction's
                              extreme if that went further), target in front of the next trendline ahead (e.g. a short
                              off falling resistance targets the support line below). No fixed reward:risk - it only
-                             has to pay at least tl_min_rr (1:1) after costs.
+                             has to pay at least tl_min_rr (0.45R) after costs.
   Project + Floors/Ceilings  Project's entry rules PLUS: the reaction must happen at a higher-timeframe floor or
                              ceiling (4h / daily swing levels, grouped when they line up). Then it scales down and
                              enters on the 5m like Project. Stop beyond that floor/ceiling (or the reaction's extreme),
                              target in front of the next floor/ceiling on the other side (short off a ceiling -> the
-                             floor below). No fixed reward:risk - at least fc_min_rr (1:1) after costs.
+                             floor below). No fixed reward:risk - at least fc_min_rr (0.45R) after costs.
   Project + AMD              Project finds the trade, but this copy doesn't enter yet. AMD = Accumulation,
                              Manipulation, Distribution ("power of three"): price ranges (accumulation), then a quick
                              push the WRONG way takes out the stops beyond the range (manipulation, a stop hunt), then
@@ -70,7 +70,7 @@ SMART_EXITS = dict(
     se_be_after_r=0.5,         # on a weak move, once >= 0.5R in profit, the stop goes to at least breakeven
     se_near_target_r=0.25,     # within 0.25R of the target and the move still supportive (score >= 1)...
     se_hold_score=1,           # ...push the target to the next level and lock in half the open profit
-    se_min_pull_r=0.3,         # a weak move never pulls the target closer than +0.3R after costs (no "target" wins at a loss)
+    se_min_pull_r=0.45,        # a weak move never pulls the target closer than +0.45R after costs (no "target" wins at a loss)
     se_min_move_r=0.1,         # ignore stop/target nudges smaller than 0.1R (of the risk at entry)
 )
 BREAKEVEN = dict(
@@ -84,8 +84,8 @@ TRENDLINES = dict(
     tl_near_atr1h=0.5,         # "bounced off the line" = the reaction's extreme came within 0.5 x 1h ATR of it
     tl_break_fresh_bars=6,     # a breakout counts for 6 candles of its timeframe (6h on 1h, 24h on 4h)
     tl_flat_atr=0.05,          # a line moving < 0.05 x ATR per candle counts as flat (for naming triangles)
-    tl_min_rr=1.0,             # stop and target come from the lines, not a set reward:risk: the trade only needs to pay
-                               # at least 1:1 after costs (Project needs 1.5 and caps targets at 2R)
+    tl_min_rr=0.45,            # stop and target come from the lines, not a set reward:risk: the trade only needs to pay
+                               # at least 0.45R after costs
 )
 FLOORS = dict(
     fc_tfs=("4h", "1d"),       # timeframes whose swing highs/lows become floors/ceilings
@@ -96,7 +96,7 @@ FLOORS = dict(
     fc_show=8,                 # how many of the nearest levels to draw on the chart
     fc_stop_atr1h=0.25,        # stop sits 0.25 x 1h ATR beyond the floor/ceiling it reacted at (or beyond the reaction's
                                # extreme if that went further)
-    fc_min_rr=1.0,             # stop and target come from the levels, not a set reward:risk: at least 1:1 after costs
+    fc_min_rr=0.45,            # stop and target come from the levels, not a set reward:risk: at least 0.45R after costs
 )
 LEARNED_FILTER = dict(
     lf_wait_min=30,            # waiting for a better entry (memory's call): give up after 30 minutes

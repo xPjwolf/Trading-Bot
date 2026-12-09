@@ -865,15 +865,31 @@ class PaperBot:
                     ok, est, plan, use = True, dict(state="error", text=f"brain error: {type(e).__name__}: {e}"), None, sig
                 if not ok:
                     self.brain.stats["skipped"] += 1
+            flip = None
+            opp = self.opposite_open(coin, sig.side) if price and ok and self.brain is not None else []
+            if opp and self.book.can_open(sig, coin):
+                # already in a trade the other way on this coin: the brain decides which one to be in
+                try:
+                    choice, fwhy, _ = self.brain.compare(coin, opp, price, use, feats, now)
+                except Exception as e:                    # never let the comparison stop the bot: keep what's open
+                    choice, fwhy = "keep", f"the brain: couldn't compare ({type(e).__name__}) - kept the open trade"
+                if choice == "flip":
+                    flip = fwhy
+                    entry["flip"] = fwhy
+                else:
+                    ok, why = False, fwhy
             if price and not ok:
                 entry["skip"] = why
             elif price and plan and plan["depth_r"] > 0 and self.book.can_open(sig, coin):
                 entry["waiting"] = True                   # memory says a better price usually comes: wait for it
                 self.wait_for_entry(coin, sig, use, plan, feats, est, now)
+                if flip:
+                    self.waiting[-1]["flip"] = flip       # close the other-way trade once this one fills
             elif price and self.book.can_open(sig, coin):
                 pos = self.book.enter(use, price, now, coin)
                 entry["taken"] = pos is not None
                 if pos:
+                    pos["flip_rules"] = True              # opened under the switch rule (older trades are left alone)
                     pos["rules_ver"] = self.rules_ver     # which version of the settings took this trade
                     pos["features"] = feats               # the setup's numbers when it was taken (Patterns tab)
                     if est is not None:
@@ -885,6 +901,8 @@ class PaperBot:
                           f"({pos['qty']:.4f} {coin}, risk ${pos['risk_usd']:,.0f})")
                     self.log("open", coin, f"opened {sig.setup.lower()} {sig.side} at ${C.fp(pos['entry'], coin)} - stop "
                              f"${C.fp(sig.stop, coin)}, target ${C.fp(sig.target, coin)}, risking ${pos['risk_usd']:,.0f}")
+                    if flip:
+                        self.close_for_flip(coin, sig.side, price, now, flip, ctx, i)
                 else:
                     entry["skip"] = getattr(self.book, "reject", None) or "the account refused the fill"
             elif not price:
@@ -1043,7 +1061,9 @@ class PaperBot:
                 if self.book.can_open(sig, coin):
                     pos = self.book.enter(sig, px, now, coin)
                     if pos:
-                        pos.update(rules_ver=self.rules_ver, features=w["feats"], brain=w["est"])
+                        pos.update(rules_ver=self.rules_ver, features=w["feats"], brain=w["est"], flip_rules=True)
+                        if w.get("flip"):
+                            self.close_for_flip(coin, sig.side, px, now, w["flip"])
                         self.memory.relabel(coin, w["orig"].setup, w["orig"].side, w["orig"].time, "taken")
                         self.count(coin, "taken")
                         self.log("open", coin, f"opened {sig.setup.lower()} {sig.side} at ${C.fp(pos['entry'], coin)} (the better "
@@ -1074,6 +1094,22 @@ class PaperBot:
     def candles_1m():
         with LOCK:
             return {c: COIN[c]["candles"].get("1m") for c in C.ORDER}
+
+    def opposite_open(self, coin, side):
+        """Open trades on this coin pointing the other way that the switch rule applies to (trades opened before the
+        rule existed have no flip_rules mark and are left to finish as before)."""
+        return [p for p in self.book.open if strat.coin_of(p) == coin and p["side"] != side and p.get("flip_rules")]
+
+    def close_for_flip(self, coin, side, price, now, why, ctx=None, i=None):
+        """The new trade is open: close the other-way trade(s) the brain chose to give up."""
+        for p in self.opposite_open(coin, side):
+            self.decide(p, "brain", "exit", price, now, ctx, i, note=why)
+            x = self.book.exit(p, price, now, "managed exit")
+            x["exit_note"] = why
+            print(f"{time.strftime('%I:%M:%S %p')}  {self.name.upper()}: closed {coin} {x['setup']} {x['side']} to switch "
+                  f"to a {side} at ${C.fp(x['exit'], coin)} {x['r']:+.2f}R")
+            self.log("close", coin, f"closed {x['setup'].lower()} {x['side']} at ${C.fp(x['exit'], coin)} to switch to the "
+                     f"{side} - {why} {x['r']:+.2f}R (${x['pnl']:+,.2f})", x["exit_time"])
 
     def why_not(self, sig, coin):
         """Which account rule stopped a valid signal."""
