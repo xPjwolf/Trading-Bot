@@ -95,6 +95,22 @@ class Brain:
                 pass
 
     # ---------- the memory, as numbers ----------
+    def _finished_cached(self):
+        """finished(), worked out again only when one of the memories it reads has changed (it's called before
+        every entry and exit check; going through tens of thousands of past setups each time added up)."""
+        key = _mems_key([self.memory] + self.others)
+        hit = getattr(self, "_fin_cache", None)
+        if key is not None and hit is not None and hit[0] == key:
+            return hit[1]
+        fin = self.finished()
+        cand = [x for x in fin if x.get("result") in ("target", "stop", "time")]
+        cand.sort(key=lambda x: int(x["time"]))
+        latest = max((int(x.get("exit_time") or 0) for x in cand), default=0)
+        out = (fin, cand, latest)
+        if key is not None:
+            self._fin_cache = (key, out)
+        return out
+
     def finished(self):
         """Its own memory first, then the others; a setup seen in more than one counts once."""
         seen, out = set(), []
@@ -107,16 +123,39 @@ class Brain:
         return out
 
     def refresh(self, now):
-        done = [x for x in self.finished() if x.get("result") in ("target", "stop", "time")
-                and int(x.get("exit_time") or 0) <= now]
-        done.sort(key=lambda x: int(x["time"]))
+        fin, cand, latest = self._finished_cached()
+        if latest <= now:                                 # the usual case: every finished outcome is in the past
+            done = cand
+        else:
+            done = [x for x in fin if x.get("result") in ("target", "stop", "time") and int(x.get("exit_time") or 0) <= now]
+            done.sort(key=lambda x: int(x["time"]))
         sig = (len(done), done[-1].get("exit_time") if done else 0)
         if sig == self._sig:
             return
         self._sig = sig
         self.rows = done
-        f = [x.get("features") or {} for x in done]
-        X = np.array([[_num(fi.get(k)) for k in NUMERIC] for fi in f], dtype=float).reshape(len(done), len(NUMERIC))
+        # each past setup's numbers are worked out once and remembered (keyed by the setup itself), so a rebuild
+        # after one new outcome only has to do the new one - the same numbers as working them all out again
+        old, cache = getattr(self, "_rowc", {}), {}
+        books = self.__dict__.setdefault("_code_books", {k: {} for k, _ in CATEGORIC})
+        per = []
+        for x in done:
+            hit = old.get(id(x))
+            if hit is None or hit[0] is not x:
+                fi = x.get("features") or {}
+                cat = self._cat_of(x, fi)
+                risk = abs(x["entry"] - x["stop"])
+                hit = (x, dict(f=fi, xrow=[_num(fi.get(k)) for k in NUMERIC], cat=cat,
+                               code=tuple(books[k].setdefault(cat.get(k), len(books[k])) for k, _ in CATEGORIC),
+                               w=luck_weight(x), r=float(x["r"]), res=x["result"], risk=risk, best=float(x.get("best", 0.0)),
+                               worst=float(x.get("worst", 0.0)), rr=abs(x["target"] - x["entry"]), cost=_cost(x["entry"], self.cfg),
+                               t=int(x["time"]),
+                               prow=dict(f=fi, r=float(x["r"]), t=int(x["time"]), shadow=x.get("skip_kind") != "taken",
+                                         coin=x.get("coin", "BTC"), setup=x["setup"], side=x["side"])))
+            cache[id(x)] = hit
+            per.append(hit[1])
+        self._rowc = cache
+        X = np.array([p["xrow"] for p in per], dtype=float).reshape(len(done), len(NUMERIC))
         with warnings.catch_warnings():                   # a number no setup has yet -> neutral
             warnings.simplefilter("ignore", RuntimeWarning)
             self.mu = np.nanmean(X, axis=0) if len(done) else np.zeros(len(NUMERIC))
@@ -124,21 +163,23 @@ class Brain:
         self.sd = np.where((sd > 0) & np.isfinite(sd), sd, 1.0)
         self.mu = np.where(np.isfinite(self.mu), self.mu, 0.0)
         self.X = (X - self.mu) / self.sd
-        self.cats = [self._cat_of(x, fi) for x, fi in zip(done, f)]
-        self.w = np.array([luck_weight(x) for x in done], dtype=float)
-        self.r = np.array([float(x["r"]) for x in done], dtype=float)
-        self.res = np.array([x["result"] for x in done])
-        self.risk = np.array([abs(x["entry"] - x["stop"]) for x in done], dtype=float)
-        self.best_r = np.array([float(x.get("best", 0.0)) for x in done], dtype=float) / np.where(self.risk > 0, self.risk, 1.0)
-        rows = [dict(f=fi, r=float(x["r"]), t=int(x["time"]), shadow=x.get("skip_kind") != "taken", coin=x.get("coin", "BTC"),
-                     setup=x["setup"], side=x["side"]) for x, fi in zip(done, f)]
+        self.cats = [p["cat"] for p in per]
+        codes = np.array([p["code"] for p in per], dtype=np.int64).reshape(len(done), len(CATEGORIC))
+        self._cat_codes = {k: (codes[:, j], books[k]) for j, (k, _) in enumerate(CATEGORIC)}
+        self.w = np.array([p["w"] for p in per], dtype=float)
+        self.r = np.array([p["r"] for p in per], dtype=float)
+        self.res = np.array([p["res"] for p in per])
+        self.risk = np.array([p["risk"] for p in per], dtype=float)
+        safe = np.where(self.risk > 0, self.risk, 1.0)
+        self.best_r = np.array([p["best"] for p in per], dtype=float) / safe
+        rows = [p["prow"] for p in per]
         rows.sort(key=lambda z: z["t"])
         self.report = journal.pattern_report(rows)
         self._update_diary(now)
-        self.t = np.array([int(x["time"]) for x in done], dtype=np.int64)
-        self.worst_r = np.array([float(x.get("worst", 0.0)) for x in done], dtype=float) / np.where(self.risk > 0, self.risk, 1.0)
-        self.rr0 = np.array([abs(x["target"] - x["entry"]) for x in done], dtype=float) / np.where(self.risk > 0, self.risk, 1.0)
-        self.cost_r = np.array([_cost(x["entry"], self.cfg) for x in done], dtype=float) / np.where(self.risk > 0, self.risk, 1.0)
+        self.t = np.array([p["t"] for p in per], dtype=np.int64)
+        self.worst_r = np.array([p["worst"] for p in per], dtype=float) / safe
+        self.rr0 = np.array([p["rr"] for p in per], dtype=float) / safe
+        self.cost_r = np.array([p["cost"] for p in per], dtype=float) / safe
         self.on_refresh()
 
     def on_refresh(self):
@@ -187,6 +228,14 @@ class Brain:
 
     def growth(self, points=120):
         """Memory size over time (taken vs skipped setups whose outcome is known), for the Brain tab's chart."""
+        hit = getattr(self, "_growth", None)              # only changes when the memory does
+        if hit is not None and hit[0] == (self._sig, points, len(self.rows)):
+            return [list(p) for p in hit[1]]
+        out = self._growth_calc(points)
+        self._growth = ((self._sig, points, len(self.rows)), out)
+        return [list(p) for p in out]
+
+    def _growth_calc(self, points):
         rows = sorted(self.rows, key=lambda x: int(x.get("exit_time") or 0))
         if not rows:
             return []
@@ -215,11 +264,16 @@ class Brain:
         cnt = both.sum(axis=1)
         d = np.sqrt(d2 / np.maximum(cnt, 1)) + np.where(cnt == 0, 3.0, 0.0)
         mine = self._cat_of(dict(coin=coin, setup=sig_setup, side=side), feats)
+        codes = getattr(self, "_cat_codes", None)
         for key, wt in CATEGORIC:
             v = mine.get(key)
             if v is None:
                 continue
-            d = d + wt * np.array([c.get(key) != v for c in self.cats], dtype=float)
+            if codes is not None and len(codes[key][0]) == n:     # same answer as comparing one by one, in one step
+                arr, ids = codes[key]
+                d = d + wt * (arr != ids.get(v, -1)).astype(float)
+            else:
+                d = d + wt * np.array([c.get(key) != v for c in self.cats], dtype=float)
         return np.argsort(d, kind="stable")[:min(k, n)]
 
     # ---------- entry ----------
@@ -516,7 +570,16 @@ class LearnedFilter(Brain):
 
     # ---------- managing an open trade from every bot's decisions ----------
     def _decisions(self, now):
-        decs = [d for log in self.decision_logs for d in log.finished() if int(d.get("done_t") or 0) <= now]
+        key = _mems_key(self.decision_logs)
+        hit = getattr(self, "_dec_cache", None)
+        if key is not None and hit is not None and hit[0] == key:
+            allf, latest = hit[1]
+        else:
+            allf = [d for log in self.decision_logs for d in log.finished()]
+            latest = max((int(d.get("done_t") or 0) for d in allf), default=0)
+            if key is not None:
+                self._dec_cache = (key, (allf, latest))
+        decs = allf if latest <= now else [d for d in allf if int(d.get("done_t") or 0) <= now]
         sig = (len(decs), max((int(d.get("done_t") or 0) for d in decs), default=0))
         if sig != self._dsig:
             self._dsig = sig
@@ -532,6 +595,7 @@ class LearnedFilter(Brain):
             self.dsd = np.where((np.asarray(sd) > 0) & np.isfinite(sd), sd, 1.0)
             self.D = (D - self.dmu) / self.dsd
             self.dcat = [(d.get("side"), d.get("coin"), (d.get("features") or {}).get("trend")) for d in decs]
+            self._dcat_codes = _codes([dict(zip((0, 1, 2), c)) for c in self.dcat], [0, 1, 2])
         return self.decs
 
     def manage(self, pos, price, feats, now):
@@ -553,7 +617,12 @@ class LearnedFilter(Brain):
         ok = np.isfinite(diff)
         d = np.sqrt(np.where(ok, diff * diff, 0.0).sum(axis=1) / np.maximum(ok.sum(axis=1), 1))
         mine = (pos["side"], pos.get("coin", "BTC"), feats.get("trend"))
-        d = d + np.array([0.5 * (c[0] != mine[0]) + 0.5 * (c[1] != mine[1]) + 0.5 * (c[2] != mine[2]) for c in self.dcat])
+        dc = getattr(self, "_dcat_codes", None)
+        if dc is not None and len(dc[0][0]) == len(decs):         # same sum as the line below, in one step
+            m = [(dc[j][0] != dc[j][1].get(mine[j], -1)).astype(float) for j in (0, 1, 2)]
+            d = d + (0.5 * m[0] + 0.5 * m[1] + 0.5 * m[2])
+        else:
+            d = d + np.array([0.5 * (c[0] != mine[0]) + 0.5 * (c[1] != mine[1]) + 0.5 * (c[2] != mine[2]) for c in self.dcat])
         idx = np.argsort(d, kind="stable")[:min(2 * K, len(decs))]
         by = {}
         for j in idx:
@@ -600,6 +669,31 @@ class LearnedFilter(Brain):
         out["model"] = self.model
         out["decisions_known"] = len(getattr(self, "decs", []))
         return out
+
+
+def _mems_key(mems):
+    """A fingerprint of what some memories hold right now (changes whenever one gains, loses or replaces a row).
+    None if one of them isn't a list-backed memory - then nothing is cached."""
+    out = []
+    for m in mems:
+        lst = getattr(m, "done", None)
+        if lst is None:
+            lst = getattr(m, "rows", None)
+        if not isinstance(lst, list):
+            return None
+        out.append((id(m), getattr(m, "version", 0), id(lst), len(lst),
+                    id(lst[0]) if lst else 0, id(lst[-1]) if lst else 0, lst[0] if lst else None, lst[-1] if lst else None))
+    return out
+
+
+def _codes(rows, keys):
+    """Each key's values as whole-number codes (+ the code book), so 'is it the same?' can be asked of all rows at once."""
+    out = {}
+    for k in keys:
+        ids = {}
+        arr = np.fromiter((ids.setdefault(r.get(k), len(ids)) for r in rows), dtype=np.int64, count=len(rows))
+        out[k] = (arr, ids)
+    return out
 
 
 def journal_rr(sig, cfg):

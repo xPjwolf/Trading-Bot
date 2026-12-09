@@ -61,6 +61,7 @@ Key behaviours to preserve:
 - An empty chart loads in full as soon as candles exist.
 - Project and its 4 copies share one set of candles + indicators per coin and 5m candle (`PaperBot.shared_context` -> `project.Context.from_shared`); each bot keeps its own settings, watches and extra rule. A copy's extra setup goes in `_extra()`, not `__init__`. Project's decisions must stay identical (`tests/test_review_fixes.py`).
 - After the PC sleeps, `PaperBot.catch_up` replays the missed 1m candles through open trades before live-price exits resume.
+- Speed (keep exact, `tests/test_efficiency.py`): `read_saved` caches each candle file by size+mtime and `save_if_changed` skips rewriting unchanged files; `resample`/`with_live_candle` use a numpy fast path only on sorted, gap-free data (same output as pandas). Brains cache per-row numbers (`_rowc`) and skip rebuilding when their memory's fingerprint (`_mems_key`, bumped via `version` in `trade_memory`) hasn't changed. `PaperBot.snapshot` waits at most `SNAP_WAIT_S` (0.02s) for a busy bot, then shows its last panel numbers. `journal_data` gathers decision logs once per call.
 - Keep the 2-second polls cheap (8 bots now): `oi.*_series` are memoized until new futures data arrives (`_stamp`), bots use `book_mid()` (no full book aggregation, 0.5s shared cache), `/api/bots?coin=&bot=` sends only the chart's coin and the open tab's checklist, and the page's timed refreshes use `poll()` so they never pile up. Per-trade details live in the journal, not the side panel.
 
 ## Tests

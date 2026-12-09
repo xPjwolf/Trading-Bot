@@ -33,6 +33,9 @@ except ImportError:
     import ccxt
     import pandas as pd
 
+import weakref
+
+import numpy as np
 from safe_io import atomic_replace, quarantine
 
 HERE = Path(__file__).resolve().parent      # save next to this script, wherever it's run from
@@ -150,17 +153,54 @@ def save_parquet(df, path, tries=5):
     atomic_replace(tmp, path, tries=tries)
 
 
+_SAVED = {}               # path -> (file size, change time, candles): the copy last read or written, so the
+                          # once-a-minute refresh doesn't re-read every file from disk when it hasn't changed
+
+
+def _stamp(path):
+    st = path.stat()
+    return st.st_size, st.st_mtime_ns
+
+
 def read_saved(path):
     """A saved candle file, or None if there is none. A file a crash or power cut left unreadable is moved to
-    data/damaged/ (then downloaded again) instead of stopping this coin's candles every minute."""
+    data/damaged/ (then downloaded again) instead of stopping this coin's candles every minute.
+    If the file hasn't changed since this program last read or wrote it, the copy in memory is used."""
     path = Path(path)
     if not path.exists():
+        _SAVED.pop(str(path), None)
         return None
+    hit = _SAVED.get(str(path))
     try:
-        return pd.read_parquet(path)
+        if hit and hit[0] == _stamp(path):
+            return hit[1].copy()
+    except OSError:
+        pass
+    try:
+        df = pd.read_parquet(path)
     except Exception:
+        _SAVED.pop(str(path), None)
         quarantine(path, DATA_DIR)
         return None
+    try:
+        _SAVED[str(path)] = (_stamp(path), df.copy())
+    except OSError:
+        pass
+    return df
+
+
+def save_if_changed(df, path, old):
+    """Save candles unless they're exactly what the file already holds (most minutes, for 1h/4h/daily/weekly)."""
+    path = Path(path)
+    if old is not None and path.exists() and len(df) == len(old) and list(df.columns) == list(old.columns) \
+            and df.reset_index(drop=True).equals(old.reset_index(drop=True)):
+        return False
+    save_parquet(df, path)
+    try:
+        _SAVED[str(path)] = (_stamp(path), df.copy())
+    except OSError:
+        pass
+    return True
 
 
 def clean(df, tf_ms):
@@ -301,17 +341,52 @@ def update(exchange, symbol, timeframe, days, quiet=False):
     df = df[df["timestamp"] + tf_ms <= exchange.milliseconds()].reset_index(drop=True)
 
     DATA_DIR.mkdir(exist_ok=True)
-    save_parquet(df, path)
+    save_if_changed(df, path, old if len(old) else None)
     if not quiet:
         print(f"  saved {len(df)} closed candles -> {path}")
     return df
 
 
+_CHECKED = {}             # id(candles) -> (weak link, answer): the saved history is checked once, not every 2 seconds
+
+
+def _sorted_clean(df):
+    """True when candle times only go up (no repeats) and no price/volume is missing - the normal case."""
+    if df is None or not len(df):
+        return False
+    hit = _CHECKED.get(id(df))
+    if hit is not None and hit[0]() is df and hit[1] == len(df):
+        return hit[2]
+    ts = df["timestamp"].to_numpy()
+    ok = not (len(ts) > 1 and not (np.diff(ts) > 0).all())
+    for c in ("open", "high", "low", "close", "volume"):
+        if not ok:
+            break
+        v = df[c].to_numpy()
+        ok = not pd.isna(v).any()
+    if len(df) > 50:
+        if len(_CHECKED) > 200:
+            for k in [k for k, h in _CHECKED.items() if h[0]() is None]:
+                del _CHECKED[k]
+        _CHECKED[id(df)] = (weakref.ref(df), len(df), ok)
+    return ok
+
+
 def resample(base: pd.DataFrame, tf_ms: int) -> pd.DataFrame:
     """Combine small candles into bigger ones (4h buckets start at 00:00, 04:00, ... UTC;
     weekly candles start Monday 00:00 UTC)."""
-    df = base.copy()
     off = MONDAY_OFFSET if tf_ms == WEEK_MS else 0
+    if _sorted_clean(base):                       # fast path (same result as below): candles already in time order
+        ts = base["timestamp"].to_numpy().astype("int64")
+        bucket = (ts - off) // tf_ms * tf_ms + off
+        start = np.flatnonzero(np.r_[True, bucket[1:] != bucket[:-1]])
+        end = np.r_[start[1:], len(ts)] - 1
+        col = lambda c: base[c].to_numpy()
+        out = pd.DataFrame({"timestamp": bucket[start], "open": col("open")[start],
+                            "high": np.maximum.reduceat(col("high"), start), "low": np.minimum.reduceat(col("low"), start),
+                            "close": col("close")[end], "volume": np.add.reduceat(col("volume"), start)})
+        return out[COLUMNS]
+    df = base.copy()
     df["bucket"] = (df["timestamp"] - off) // tf_ms * tf_ms + off
     out = df.groupby("bucket").agg(open=("open", "first"), high=("high", "max"), low=("low", "min"),
                                    close=("close", "last"), volume=("volume", "sum")).reset_index()
@@ -327,7 +402,7 @@ def build_from(base: pd.DataFrame, exchange, symbol, timeframe, base_tf, quiet=F
         out = out.iloc[1:]                                            # first bucket may be partial
     out = out.reset_index(drop=True)
     path = file_for(exchange.id, symbol, timeframe)
-    save_parquet(out, path)
+    save_if_changed(out, path, read_saved(path))
     if not quiet:
         print(f"  {exchange.id} has no {timeframe} candles - built {len(out)} from {base_tf} -> {path}")
     return out
@@ -339,6 +414,9 @@ def with_live_candle(exchange, symbol, frames):
     candles, so refreshing the chart costs 1 request instead of 6. (Saved files never include it.)"""
     live = pd.DataFrame(ohlcv(exchange, symbol, "1m", limit=3, tries=2), columns=COLUMNS)
     base = frames.get("1m")
+    if base is not None and _sorted_clean(base) and len(live) and _sorted_clean(live) \
+            and int(live["timestamp"].iloc[0]) > int(base["timestamp"].iloc[0]):
+        return _with_live_fast(exchange, frames, base, live)
     m1 = pd.concat([d for d in (base, live) if d is not None and len(d)]) if (len(live) or (base is not None and len(base))) \
         else pd.DataFrame(columns=COLUMNS)
     if len(m1):
@@ -358,6 +436,48 @@ def with_live_candle(exchange, symbol, frames):
         parts = [d for d in (df, forming) if d is not None and len(d)]
         shown[tf] = pd.concat(parts).drop_duplicates("timestamp", keep="last").sort_values("timestamp").reset_index(drop=True)
     return shown
+
+def _join(old, new):
+    """old (in time order) + newer candles: same as concat + keep the newer copy of a repeated time + sort,
+    without re-sorting the whole history every 2 seconds."""
+    if new is None or not len(new):
+        return old
+    if old is None or not len(old):
+        return new.reset_index(drop=True)
+    cut = int(np.searchsorted(old["timestamp"].to_numpy(), int(new["timestamp"].iloc[0]), side="left"))
+    tail = old.iloc[cut:]
+    if len(tail) and not tail["timestamp"].isin(new["timestamp"]).all():   # rare: an older candle between the new ones
+        return pd.concat([old, new]).drop_duplicates("timestamp", keep="last").sort_values("timestamp").reset_index(drop=True)
+    return pd.concat([old.iloc[:cut], new], ignore_index=True)
+
+
+def _with_live_fast(exchange, frames, base, live):
+    """with_live_candle for the normal case (saved candles in time order): only the newest rows are touched."""
+    m1 = _join(base, live)
+    shown = {}
+    for tf, df in frames.items():
+        if tf == "1m":
+            shown[tf] = m1
+            continue
+        tf_ms = exchange.parse_timeframe(tf) * 1000
+        if df is not None and len(df) and not _sorted_clean(df):
+            start = int(df["timestamp"].max()) + tf_ms      # unusual file: the original (slower) way
+            recent = m1[m1["timestamp"] >= start]
+            if not len(recent):
+                shown[tf] = df
+                continue
+            shown[tf] = pd.concat([df, resample(recent, tf_ms)]).drop_duplicates("timestamp", keep="last") \
+                .sort_values("timestamp").reset_index(drop=True)
+            continue
+        start = int(df["timestamp"].iloc[-1]) + tf_ms if df is not None and len(df) else 0
+        k = int(np.searchsorted(m1["timestamp"].to_numpy(), start, side="left"))
+        recent = m1.iloc[k:]
+        if not len(recent):
+            shown[tf] = df
+            continue
+        shown[tf] = _join(df, resample(recent, tf_ms))
+    return shown
+
 
 def chart(frames, symbol, refresh_seconds=None, out=HERE / "chart.html"):
     import plotly.graph_objects as go

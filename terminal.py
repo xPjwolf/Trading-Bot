@@ -1124,7 +1124,25 @@ class PaperBot:
         full=False (bots whose tab isn't open): just the numbers, open trades and chart drawings - kept small because
         the page asks every 2 seconds. Every trade's full details are on the journal page."""
         prices = {c: self.price(c) for c in C.ORDER}
-        with self.lock:
+        key = (coin, full)
+        if not self.lock.acquire(timeout=self.SNAP_WAIT_S):
+            # the bot is busy thinking (a 5m close): show its last numbers instead of freezing the page until it's done
+            hit = self._snaps.get(key) if hasattr(self, "_snaps") else None
+            if hit is not None:
+                return hit
+            self.lock.acquire()
+        try:
+            out = self._snapshot(coin, full, prices)
+        finally:
+            self.lock.release()
+        self.__dict__.setdefault("_snaps", {})[key] = out
+        return out
+
+    SNAP_WAIT_S = 0.02                                    # how long the panel waits for a busy bot before using its last numbers
+                                                          # (short: /api/bots asks all 8 bots in a row, so waits add up)
+
+    def _snapshot(self, coin, full, prices):
+        if True:                                          # (called with self.lock held)
             st = self.book.stats()
             opens = [{k: p.get(k) for k in self.OPEN_KEYS} for p in self.open_with_pnl(prices)]
             today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp() * 1000
@@ -1177,8 +1195,10 @@ def journal_data(coin=None):
                             control="b3" if k in CLONE_KEYS else None,
                             shadows=b.memory.finished(), shadows_open=list(b.memory.open),
                             brain=b.brain.summary() if b.brain is not None else None))
-        decisions = [dict(bot=k, rule=x["rule"], kind=x["kind"], value=x["value"], t=x["t"], coin=x["coin"])
-                     for k, b in BOTS.items() for x in b.decisions.finished()]
+    decisions = []                                        # every bot's in-trade decisions (once, not once per bot)
+    for k, b in BOTS.items():
+        decisions += [dict(bot=k, rule=x["rule"], kind=x["kind"], value=x["value"], t=x["t"], coin=x["coin"])
+                      for x in b.decisions.finished()]
     return journal.dashboard(raw, coin, now=int(time.time() * 1000), decisions=decisions)
 
 

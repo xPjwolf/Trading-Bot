@@ -286,6 +286,7 @@ class SetupMemory:
                 f.write("".join(json.dumps(x) + "\n" for x in finished))
             self.done += finished
             del self.done[:-READ_CAP]
+            self.version = getattr(self, "version", 0) + 1     # tells the brains something new has finished
         self.save_open()
         return len(finished)
 
@@ -302,6 +303,7 @@ class SetupMemory:
             if p.exists():
                 p.replace(p.with_name(f"{p.stem}_reset_{stamp}{p.suffix}"))
         self.open, self.done, self._seen = [], [], set()
+        self.version = getattr(self, "version", 0) + 1
 
     def finished(self):
         return [x for x in self.done if x.get("r") is not None]
@@ -397,6 +399,7 @@ class PastTrades:
             with open(self.FILE, "a", encoding="utf-8") as f:
                 f.write("".join(json.dumps(x) + "\n" for x in new))
             self.rows += new
+            self.version = getattr(self, "version", 0) + 1
         self.studied_at = int(now)
         return sum(1 for x in new if x.get("r") is not None)
 
@@ -523,6 +526,7 @@ class DecisionLog:
                 f.write("".join(json.dumps(x) + "\n" for x in finished))
             self.done += finished
             del self.done[:-READ_CAP]
+            self.version = getattr(self, "version", 0) + 1     # tells the brains something new has finished
         self.save_open()
         return len(finished)
 

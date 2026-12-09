@@ -576,28 +576,97 @@ def _group_stats(g, split_t):
                 verdict=verdict, label=label)
 
 
+_PB = {}                           # (snapshot, coin, setup, side) -> which group it falls in for every condition (cached:
+_PB_MAX = 400_000                  # the brains and the dashboard ask about the same past setups again and again)
+
+
+def _bucket_names(rows):
+    """For every row, its group name under each condition in PATTERN_FEATURES (same as calling each bucketer)."""
+    global _PB
+    if len(_PB) > _PB_MAX:
+        _PB = {}
+    cache, out = _PB, []
+    for z in rows:
+        f = z["f"]
+        k = (id(f), z.get("coin"), z.get("setup"), z.get("side"))
+        hit = cache.get(k) if f else None
+        if hit is None or hit[0] is not f:
+            names = tuple(bucket(z.get(key) if key in ("coin", "setup", "side") else f.get(key))
+                          for key, _, _, bucket in PATTERN_FEATURES)
+            hit = (f, names)
+            if f:
+                cache[k] = hit                            # keeps f alive, so its id can't be reused by another snapshot
+        out.append(hit[1])
+    return out
+
+
+class _Cols:
+    """The few numbers _group_stats reads, as plain lists (much quicker than reading them from each row's dict)."""
+    def __init__(self, rows):
+        self.r = np.array([z["r"] for z in rows], dtype=object)       # object arrays: picking rows gives back the
+        self.t = np.array([z["t"] for z in rows], dtype=object)       # very same Python numbers (exact same sums)
+        self.s = np.array([z["shadow"] for z in rows], dtype=object)
+
+
+def _group_stats_idx(idx, c, split_t):
+    """_group_stats for the rows at positions idx (in order) - the same arithmetic in the same order, so the same answer."""
+    n = len(idx)
+    idx = np.asarray(idx, dtype=np.intp)
+    rs = c.r[idx].tolist()
+    avg = sum(rs) / n
+    sd = math.sqrt(sum([(r - avg) ** 2 for r in rs]) / (n - 1)) if n > 1 else 0.0
+    half = PATTERN_Z * sd / math.sqrt(n) if n > 1 else None
+    lo, hi = (avg - half, avg + half) if half is not None else (None, None)
+    ts = c.t[idx].tolist()
+    old = [r for r, t in zip(rs, ts) if t < split_t]
+    new = [r for r, t in zip(rs, ts) if t >= split_t]
+    o_avg = sum(old) / len(old) if old else None
+    n_avg = sum(new) / len(new) if new else None
+    if n < PATTERN_MIN:
+        verdict, label = "few", f"too few to tell ({n} of {PATTERN_MIN})"
+    elif lo is not None and lo > 0:
+        verdict, label = "take", "wins beyond luck"
+    elif hi is not None and hi < 0:
+        verdict, label = "avoid", "loses beyond luck"
+    else:
+        verdict, label = "unclear", "can't tell from break-even yet"
+    if verdict in ("take", "avoid"):                      # must hold in the older AND the newer half of the data
+        sign = 1 if verdict == "take" else -1
+        if o_avg is None or n_avg is None or o_avg * sign <= 0 or n_avg * sign <= 0:
+            verdict, label = "unclear", label + ", but not in both halves of the time - could be one lucky spell"
+    sh = c.s[idx].tolist()
+    shadow = sum(sh)
+    return dict(n=n, real=sum([not v for v in sh]), shadow=shadow,
+                win_rate=len([r for r in rs if r > 0]) / n * 100, avg_r=avg, lo=lo, hi=hi, older_avg=o_avg, newer_avg=n_avg,
+                verdict=verdict, label=label)
+
+
 def pattern_report(rows):
     """For each condition (RSI, delta, trend, session...), how its groups did. Verdicts are strict on purpose:
     at least PATTERN_MIN trades, a 99% range clear of break-even, and the same result in the older and newer half."""
     if not rows:
         return dict(n=0, real=0, shadow=0, features=[], take=[], avoid=[])
     split_t = rows[len(rows) // 2]["t"]
-    out = dict(overall=_group_stats(rows, split_t), n=len(rows), real=sum(not z["shadow"] for z in rows),
+    cols = _Cols(rows)
+    out = dict(overall=_group_stats_idx(range(len(rows)), cols, split_t), n=len(rows), real=sum(not z["shadow"] for z in rows),
                shadow=sum(z["shadow"] for z in rows), first=rows[0]["t"], last=rows[-1]["t"], features=[], take=[], avoid=[])
-    for key, title, about, bucket in PATTERN_FEATURES:
+    by_feature = list(zip(*_bucket_names(rows)))
+    for fi, (key, title, about, bucket) in enumerate(PATTERN_FEATURES):
+        codes, uniq = pd.factorize(np.array(by_feature[fi], dtype=object), use_na_sentinel=True)   # None -> left out
+        order_ = np.argsort(codes, kind="stable")
+        sc = codes[order_]
+        cuts = np.flatnonzero(np.diff(sc)) + 1
         groups = {}
-        for z in rows:
-            v = z.get(key) if key in ("coin", "setup", "side") else z["f"].get(key)
-            name = bucket(v)
-            if name is not None:
-                groups.setdefault(name, []).append(z)
+        for part in np.split(order_, cuts):              # rows of one group, in their original order
+            if len(part) and codes[part[0]] >= 0:
+                groups[uniq[codes[part[0]]]] = part
         if not groups:
             continue
         order = getattr(bucket, "order", None) or sorted(groups)
         names = [n for n in order if n in groups] + sorted(n for n in groups if n not in order)
         gs = []
         for name in names:
-            st = _group_stats(groups[name], split_t)
+            st = _group_stats_idx(groups[name], cols, split_t)
             st["name"] = name
             gs.append(st)
             if st["verdict"] in ("take", "avoid") and len(names) > 1:    # one group = just the overall result
