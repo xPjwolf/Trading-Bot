@@ -1029,12 +1029,14 @@ class PaperBot:
     def placed(sig, plan):
         """The setup with the Learned Filter's entry / stop / target placement (only ever a tighter stop, a closer
         target, or a better entry than the rules planned)."""
-        if not plan or (plan["depth_r"], plan["stop_frac"], plan["target_frac"]) == (0.0, 1.0, 1.0):
+        if not plan or ((plan["depth_r"], plan["stop_frac"], plan["target_frac"]) == (0.0, 1.0, 1.0)
+                        and plan.get("target_price") is None):
             return sig
         s = 1 if sig.side == "long" else -1
         risk, reward = abs(sig.entry - sig.stop), abs(sig.target - sig.entry)
+        target = plan["target_price"] if plan.get("target_price") is not None else sig.entry + s * plan["target_frac"] * reward
         return strat.Signal(sig.setup, sig.side, sig.time, sig.entry - s * plan["depth_r"] * risk,
-                            sig.entry - s * plan["stop_frac"] * risk, sig.entry + s * plan["target_frac"] * reward,
+                            sig.entry - s * plan["stop_frac"] * risk, target,
                             dict(sig.reasons, learned=plan["note"], planned=f"entry {C.fp(sig.entry)} · stop {C.fp(sig.stop)} · "
                                                                             f"target {C.fp(sig.target)}"))
 

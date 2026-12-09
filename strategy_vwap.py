@@ -8,9 +8,9 @@ Rules (shown for shorts; longs are the mirror image), checked when each 5-minute
   3. Rejection: this candle closes back inside the +2 sigma band, still at least 0.5 sigma above VWAP.
   4. RSI(14) on 5m is 70+ on this candle or the previous one.
   5. No knife-catching: skip if any of the last 3 candles touched the +3 sigma band (trend day, not a stretch).
-  6. Target: VWAP. Stop: just beyond the highest high of the last 3 candles, at least 1 ATR from entry.
+  6. Target: 1:1 reward:risk after costs (vwap_target=True: VWAP itself, the old way). Stop: just beyond the highest high of the last 3 candles, at least 1 ATR from entry.
   7. Skip the first hour after the 00:00 UTC reset (VWAP needs data to mean something).
-Account rules: 1% risk per trade including fees + slippage, at least 1.2x reward-to-risk after costs,
+Account rules: 1% risk per trade including fees + slippage, at least 0.45x reward-to-risk after costs,
 max 2 open trades, out after 2 hours if neither stop nor target is hit.
 """
 
@@ -30,7 +30,9 @@ CONFIG = dict(
     warmup_bars=12,           # skip the first hour after the daily reset
     stop_lookback=3,          # stop beyond the extreme of the last 3 candles...
     stop_atr_pad=0.25,        # ...plus a quarter ATR
-    min_rr=0.45,              # target = VWAP; the trade only has to pay at least 0.45R after costs (was 1.2)
+    default_rr=1.0,           # target = 1:1 reward:risk after fees and slippage
+    vwap_target=False,        # True = target VWAP itself instead (the old way)
+    min_rr=0.45,              # the trade only has to pay at least 0.45R after costs (was 1.2)
     max_hold_h=2,
     trade_hours_utc=(0, 24),  # trades around the clock
     max_open=4,               # one account trades BTC, ETH, SOL and ZEC: up to 4 trades open at once
@@ -66,6 +68,15 @@ class Context:
         self.atr = pd.Series(tr).ewm(alpha=1 / 14, adjust=False).mean().to_numpy()
         self.vwap, self.sd, self.n = vwap_bands(self.c5)
 
+    def target(self, c, stop, v):
+        """1:1 after costs (default_rr), or VWAP itself with vwap_target on."""
+        cfg = self.cfg
+        if cfg.get("vwap_target", False):
+            return float(v)
+        cost = base.round_trip_cost(c, cfg)
+        sg = 1 if stop < c else -1
+        return float(c + sg * (cfg.get("default_rr", 1.0) * (abs(c - stop) + cost) + cost))
+
     def bands(self, i):
         k, kk = self.cfg["band"], self.cfg["knife_band"]
         v, s = self.vwap[i], self.sd[i]
@@ -95,7 +106,7 @@ class Context:
         if (stretched_up and c < up2 and c >= v + cfg["min_stretch"] * s and rsi_hi >= cfg["rsi_overbought"]
                 and not (self.h[lb] >= up3).any()):
             stop = max(self.h[sl].max() + pad, c + far)
-            sig = base.Signal("VWAP", "short", t_close, float(c), float(stop), float(v),
+            sig = base.Signal("VWAP", "short", t_close, float(c), float(stop), self.target(float(c), float(stop), v),
                               dict(vwap=round(float(v), 1), band=f"+{cfg['band']:g}σ {fp(up2)}", rsi=round(float(rsi_hi), 1),
                                    stretch=f"{(c - v) / s:.1f}σ"))
             if base.net_rr(sig.entry, sig.stop, sig.target, cfg) >= cfg["min_rr"]:
@@ -105,7 +116,7 @@ class Context:
         if (stretched_dn and c > dn2 and c <= v - cfg["min_stretch"] * s and rsi_lo <= cfg["rsi_oversold"]
                 and not (self.l[lb] <= dn3).any()):
             stop = min(self.l[sl].min() - pad, c - far)
-            sig = base.Signal("VWAP", "long", t_close, float(c), float(stop), float(v),
+            sig = base.Signal("VWAP", "long", t_close, float(c), float(stop), self.target(float(c), float(stop), v),
                               dict(vwap=round(float(v), 1), band=f"-{cfg['band']:g}σ {fp(dn2)}", rsi=round(float(rsi_lo), 1),
                                    stretch=f"{(v - c) / s:.1f}σ"))
             if base.net_rr(sig.entry, sig.stop, sig.target, cfg) >= cfg["min_rr"]:
@@ -163,9 +174,11 @@ class Context:
                 checks.append(chk(f"No -{kk:g}σ touch in the last {cfg['knife_lookback']} candles (not a trend day)", not knife,
                                   f"-{kk:g}σ at {fp(dn3)}, lowest low {fp(self.l[lb].min())}"))
                 stop = min(self.l[sl].min() - pad, c - far)
-            rr = base.net_rr(float(c), float(stop), float(v), cfg)
-            checks.append(chk(f"Reward:risk >= {cfg['min_rr']} after costs (target = VWAP)", rr >= cfg["min_rr"],
-                              f"{rr:.2f} - stop {fp(stop)}, target {fp(v)}"))
+            tgt = self.target(float(c), float(stop), v)
+            what = "VWAP" if cfg.get("vwap_target", False) else "1:1"
+            rr = base.net_rr(float(c), float(stop), tgt, cfg)
+            checks.append(chk(f"Reward:risk >= {cfg['min_rr']} after costs (target = {what})", rr >= cfg["min_rr"],
+                              f"{rr:.2f} - stop {fp(stop)}, target {fp(tgt)}"))
             cards.append(dict(setup="VWAP", side=side, title=f"VWAP reversion ({side})", checks=checks,
                               ready=all(x["ok"] is True for x in checks)))
         return cards

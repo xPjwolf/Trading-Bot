@@ -270,7 +270,7 @@ def main():
           f"P&L ${st['pnl']:,.0f} ({st['return_pct']:+.1f}%) | max drawdown {st['max_drawdown_pct']:.1f}%")
     for c, g in st["by_coin"].items():
         print(f"     {c}: {g['trades']} trades, avg {g['avg_r']:+.2f}R, P&L ${g['pnl']:,.0f}")
-    results.append(dict(name="VWAP REVERSION", desc=f"daily VWAP ±2σ rejection + RSI, target VWAP · {coins_txt}, one account",
+    results.append(dict(name="VWAP REVERSION", desc=f"daily VWAP ±2σ rejection + RSI, 1:1 target · {coins_txt}, one account",
                         days=(last_t - start_t) / S.D, start=start_t, end=last_t,
                         stats=st, trades=bk.closed, signals=signals, setups=V.SETUPS))
 

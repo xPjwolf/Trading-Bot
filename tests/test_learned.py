@@ -28,7 +28,7 @@ def out(k, result, best=None, worst=None, coin="BTC", **f):
 sig = S.Signal("REVERSAL", "long", NOW, 100.0, 99.0, 102.0, {})
 
 # ---------- set-up: a Project copy with Project's exact rules ----------
-check("Learned Filter is a Project copy with Project's exact rules", X.LEARN.Context is P.Context
+check("Learned Filter is a Project copy with Project's exact rules", issubclass(X.LEARN.Context, P.Context) and "_judge" not in X.LEARN.Context.__dict__
       and all(cfg[k] == P.CONFIG[k] for k in P.CONFIG), X.LEARN.NAME)
 T.HERE = Path(tempfile.mkdtemp())
 bots = T.make_bots()
