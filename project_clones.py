@@ -1101,15 +1101,15 @@ def _rules(name, Context, cfg, **hooks):
                                  CHECKLIST_HAS_GATE=True, waiting_summary=P.waiting_summary, **hooks)
 
 
-SMART = _rules("Project + Smart Exits", P.Context, dict(P.CONFIG, **COPY_RULES, **SMART_EXITS), manage_candle=se_manage_candle)
-BE = _rules("Project + Breakeven", P.Context, dict(P.CONFIG, **COPY_RULES, **BREAKEVEN),
+SMART = _rules("Project + Smart Exits", P.Context, dict(P.CONFIG, **COPY_RULES) | dict(**SMART_EXITS), manage_candle=se_manage_candle)
+BE = _rules("Project + Breakeven", P.Context, dict(P.CONFIG, **COPY_RULES) | dict(**BREAKEVEN),
             manage_candle=be_manage_candle, manage_price=be_manage_price)
-TREND = _rules("Project + Trendlines", TrendlineContext, dict(P.CONFIG, **COPY_RULES, **TRENDLINES))
-FLOOR = _rules("Project + Floors/Ceilings", FloorsContext, dict(P.CONFIG, **COPY_RULES, **FLOORS))
+TREND = _rules("Project + Trendlines", TrendlineContext, dict(P.CONFIG, **COPY_RULES) | dict(**TRENDLINES))
+FLOOR = _rules("Project + Floors/Ceilings", FloorsContext, dict(P.CONFIG, **COPY_RULES) | dict(**FLOORS))
 # Project's exact rules; its brain (trade_brain.LearnedFilter, set up in terminal.make_bots) decides whether, where and
 # how to enter and exit from memory of past taken and skipped setups.
-LEARN = _rules("Project + Learned Filter", LearnedContext, dict(P.CONFIG, **COPY_RULES, **TRENDLINES, **FLOORS, **LEARNED_FILTER))
-AMDR = _rules("Project + AMD", AMDContext, dict(P.CONFIG, **COPY_RULES, **AMD), SEES_TRADES=True)
+LEARN = _rules("Project + Learned Filter", LearnedContext, dict(P.CONFIG, **COPY_RULES) | dict(**TRENDLINES, **FLOORS, **LEARNED_FILTER))
+AMDR = _rules("Project + AMD", AMDContext, dict(P.CONFIG, **COPY_RULES) | dict(**AMD), SEES_TRADES=True)
 AMDR.waiting_summary = amd_waiting
 
 # key, rules, saved account file, one-line description (journal), short tag on the chart
