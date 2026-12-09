@@ -30,7 +30,7 @@ CONFIG = dict(
     warmup_bars=12,           # skip the first hour after the daily reset
     stop_lookback=3,          # stop beyond the extreme of the last 3 candles...
     stop_atr_pad=0.25,        # ...plus a quarter ATR
-    min_rr=0.45,              # target = VWAP; the trade only has to pay at least 0.45R after costs (was 1.2)
+    min_rr=1.2,               # target = VWAP; the trade has to pay at least 1.2R after costs
     max_hold_h=2,
     trade_hours_utc=(0, 24),  # trades around the clock
     max_open=4,               # one account trades BTC, ETH, SOL and ZEC: up to 4 trades open at once

@@ -114,13 +114,17 @@ for key, r, _, _, _ in X.CLONES[2:4]:                 # the two copies with an e
     own = r.CONFIG["tl_min_rr" if key == "b6" else "fc_min_rr"]
     check(f"{r.NAME}: every entry still meets its own reward:risk floor ({own:g}) after costs",
           all(S.net_rr(s.entry, s.stop, s.target, r.CONFIG) >= own - 1e-9 for s in sigs))
-    what = "trendline" if key == "b6" else ("floor", "ceiling")
-    lvl_t = [s for s in sigs if "in front of the next" in s.reasons.get("target", "")]
-    check(f"{r.NAME}: targets are the next {'trendline' if key == 'b6' else 'floor/ceiling'} ahead (most entries)",
-          len(lvl_t) >= len(sigs) / 2, f"{len(lvl_t)} of {len(sigs)}: {sigs[0].reasons.get('target') if sigs else ''}")
     rrs = [S.net_rr(s.entry, s.stop, s.target, r.CONFIG) for s in sigs]
-    check(f"{r.NAME}: reward:risk comes from the levels, not a set number (not all 1.5-2R)",
-          any(x < P.CONFIG["min_rr"] or x > P.CONFIG["default_rr"] + 0.05 for x in rrs), [round(x, 2) for x in rrs[:8]])
+    mx = r.CONFIG["tl_max_rr" if key == "b6" else "fc_max_rr"]
+    tfs = r.CONFIG["tl_target_tfs" if key == "b6" else "fc_target_tfs"]
+    check(f"{r.NAME}: no target pays more than {mx:g}R", all(x <= mx + 1e-6 for x in rrs), sorted(round(x, 2) for x in rrs)[-3:])
+    nxt = [s for s in sigs if "in front of the next" in s.reasons.get("target", "")]
+    check(f"{r.NAME}: targets sit in front of the next {'/'.join(tfs)} {'trendline' if key == 'b6' else 'floor/ceiling'} ahead",
+          len(nxt) > len(sigs) / 3 and all(any(f"next {tf}" in s.reasons["target"] or f"next {tf}+" in s.reasons["target"]
+                                               for tf in tfs) for s in nxt),
+          f"{len(nxt)} of {len(sigs)}: {nxt[0].reasons.get('target') if nxt else ''}")
+    check(f"{r.NAME}: R:R isn't fixed (targets come from the levels)", len({round(x, 2) for x in rrs}) > len(rrs) / 2,
+          sorted(round(x, 2) for x in rrs)[:5])
     st = [s for s in sigs if s.setup == "REVERSAL"]
     check(f"{r.NAME}: reversal stops sit beyond the {'line' if key == 'b6' else 'level'} the trade reacted off",
           all("beyond the" in s.reasons.get("stop", "") for s in st) and

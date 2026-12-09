@@ -17,12 +17,12 @@ results can be compared side by side.
                              the lines: stop just beyond the line it bounced off / broke through (or the reaction's
                              extreme if that went further), target in front of the next trendline ahead (e.g. a short
                              off falling resistance targets the support line below). No fixed reward:risk - it only
-                             has to pay at least tl_min_rr (0.45R) after costs.
+                             has to pay at least tl_min_rr (1:1) after costs.
   Project + Floors/Ceilings  Project's entry rules PLUS: the reaction must happen at a higher-timeframe floor or
                              ceiling (4h / daily swing levels, grouped when they line up). Then it scales down and
                              enters on the 5m like Project. Stop beyond that floor/ceiling (or the reaction's extreme),
                              target in front of the next floor/ceiling on the other side (short off a ceiling -> the
-                             floor below). No fixed reward:risk - at least fc_min_rr (0.45R) after costs.
+                             floor below). No fixed reward:risk - at least fc_min_rr (1:1) after costs.
   Project + AMD              Project finds the trade, but this copy doesn't enter yet. AMD = Accumulation,
                              Manipulation, Distribution ("power of three"): price ranges (accumulation), then a quick
                              push the WRONG way takes out the stops beyond the range (manipulation, a stop hunt), then
@@ -70,7 +70,7 @@ SMART_EXITS = dict(
     se_be_after_r=0.5,         # on a weak move, once >= 0.5R in profit, the stop goes to at least breakeven
     se_near_target_r=0.25,     # within 0.25R of the target and the move still supportive (score >= 1)...
     se_hold_score=1,           # ...push the target to the next level and lock in half the open profit
-    se_min_pull_r=0.45,        # a weak move never pulls the target closer than +0.45R after costs (no "target" wins at a loss)
+    se_min_pull_r=0.3,         # a weak move never pulls the target closer than +0.3R after costs (no "target" wins at a loss)
     se_min_move_r=0.1,         # ignore stop/target nudges smaller than 0.1R (of the risk at entry)
 )
 BREAKEVEN = dict(
@@ -79,24 +79,29 @@ BREAKEVEN = dict(
 )
 TRENDLINES = dict(
     tl_tfs=("1h", "4h"),       # timeframes it draws lines on
-    tl_lookback_h={"1h": 7 * 24, "4h": 30 * 24},   # swing points used to draw lines: last 7 days (1h), 30 days (4h)
+    tl_lookback_h={"15m": 48, "1h": 7 * 24, "4h": 30 * 24},   # swing points used: last 2 days (15m), 7 days (1h), 30 days (4h)
+    tl_target_tfs=("15m", "1h"),   # the target: in front of the next 15m / 1h trendline ahead
     tl_touch_atr=0.25,         # a line is broken by a close more than 0.25 x that timeframe's ATR beyond it
     tl_near_atr1h=0.5,         # "bounced off the line" = the reaction's extreme came within 0.5 x 1h ATR of it
     tl_break_fresh_bars=6,     # a breakout counts for 6 candles of its timeframe (6h on 1h, 24h on 4h)
     tl_flat_atr=0.05,          # a line moving < 0.05 x ATR per candle counts as flat (for naming triangles)
-    tl_min_rr=0.45,            # stop and target come from the lines, not a set reward:risk: the trade only needs to pay
-                               # at least 0.45R after costs
+    tl_min_rr=1.0,             # stop and target come from the lines, not a set reward:risk: the trade only needs to pay
+                               # at least 1:1 after costs
+    tl_max_rr=4.0,             # next line more than 4R away -> the furthest closer line (4h too) within 4R, else 4R
 )
 FLOORS = dict(
     fc_tfs=("4h", "1d"),       # timeframes whose swing highs/lows become floors/ceilings
-    fc_lookback_d={"4h": 30, "1d": 90},
+    fc_lookback_d={"15m": 2, "1h": 7, "4h": 30, "1d": 90},
+    fc_target_tfs=("15m", "1h"),   # the target: in front of the next 15m / 1h floor or ceiling ahead (grouped swing points)
+    fc_target_group_atr1h=0.5,     # ...15m/1h swing points within 0.5 x 1h ATR of each other are one level
     fc_group_atr1h=1.0,        # swing points within 1 x 1h ATR of each other are one level (more touches = stronger)
     fc_min_touches=1,          # 1 = any 4h/daily swing counts; raise to 2 to only use levels price respected twice
     fc_near_atr1h=0.5,         # the reaction must be within 0.5 x 1h ATR of the level
     fc_show=8,                 # how many of the nearest levels to draw on the chart
     fc_stop_atr1h=0.25,        # stop sits 0.25 x 1h ATR beyond the floor/ceiling it reacted at (or beyond the reaction's
                                # extreme if that went further)
-    fc_min_rr=0.45,            # stop and target come from the levels, not a set reward:risk: at least 0.45R after costs
+    fc_min_rr=1.0,             # stop and target come from the levels, not a set reward:risk: at least 1:1 after costs
+    fc_max_rr=4.0,             # next level more than 4R away -> the furthest closer one (4h/daily too) within 4R, else 4R
 )
 LEARNED_FILTER = dict(
     lf_wait_min=30,            # waiting for a better entry (memory's call): give up after 30 minutes
@@ -363,9 +368,36 @@ class LevelPlanMixin:
             return now_ext, ti
         return prev, prev_t
 
-    def _plan(self, i, w, checks, sig, stop_ref, stop_why, levels, min_rr, what):
+    def level_target(self, c, stop, side, levels, closer, min_rr, max_rr, what):
+        """(target, why): in front of the next of `levels` ahead. If that pays more than max_rr (after costs), the
+        furthest of levels + closer that pays min_rr..max_rr instead; none -> exactly max_rr. Nothing ahead -> the
+        furthest closer idea in range, else None (the caller uses Project's target)."""
+        cfg, sg = self.cfg, (1 if side == "long" else -1)
+        cost, tb = base.round_trip_cost(c, cfg), self.tbuf(c)
+        ahead = lambda lv: sorted(((p - sg * tb, nm, p) for p, nm in lv if (p - c) * sg > 2 * cost + tb),
+                                  key=lambda x: abs(x[0] - c))
+        main = ahead(levels)
+        if main:
+            tp, nm, p = main[0]
+            rr = base.net_rr(c, stop, tp, cfg)
+            if rr <= max_rr + 1e-9:
+                return tp, f"in front of the next {nm} {fp(p)}"
+            why = f"the next {nm} ({fp(p)}) is {rr:.1f}R away, over {max_rr:g}R"
+        else:
+            why = f"no {what} ahead"
+        pool = [(base.net_rr(c, stop, tp, cfg), tp, nm, p) for tp, nm, p in ahead(levels) + ahead(closer)]
+        pool = [x for x in pool if min_rr <= x[0] <= max_rr + 1e-9]
+        if pool:
+            rr, tp, nm, p = max(pool, key=lambda x: x[0])
+            return tp, f"{why} - in front of the {nm} {fp(p)} instead"
+        if main:                                          # far away with nothing in between: cap it at max_rr
+            return c + sg * (max_rr * (abs(c - stop) + cost) + cost), f"{why} - capped at {max_rr:g}R"
+        return None, f"{why} - Project's target"
+
+    def _plan(self, i, w, checks, sig, stop_ref, stop_why, levels, min_rr, what, closer=(), max_rr=None):
         """Swap Project's stop/target/R:R for level-based ones. stop_ref: price the stop must sit beyond (None = keep
-        Project's stop). levels: [(price, name)] - the nearest one beyond price in the trade's direction is the target."""
+        Project's stop). levels: [(price, name)] - the nearest one beyond price in the trade's direction is the target
+        (with max_rr: see level_target)."""
         side, c = w["side"], float(self.c[i])
         sg = 1 if side == "long" else -1
         cfg = self.cfg
@@ -377,12 +409,17 @@ class LevelPlanMixin:
         else:
             ref = min(stop_ref, ext) if side == "long" else max(stop_ref, ext)
         stop = self.widen(i, c, ref - sg * self.sbuf(c), side)
-        ahead = sorted(((p, nm) for p, nm in levels if (p - c) * sg > 2 * cost + self.tbuf(c)), key=lambda x: abs(x[0] - c))
-        if ahead:
-            p, nm = ahead[0]
-            target, tgt_why = p - sg * self.tbuf(c), f"in front of the next {nm} {fp(p)}"
-        else:
-            target, tgt_why = self._target(i, side, c, stop), f"no {what} ahead - Project's target"
+        if max_rr is not None:                            # the next line/level ahead, closer ideas past max_rr
+            target, tgt_why = self.level_target(c, float(stop), side, levels, closer, min_rr, max_rr, what)
+            if target is None:
+                target = self._target(i, side, c, stop)
+        elif cfg.get("target_at_levels", True):          # the next line/level ahead, however far
+            ahead = sorted(((p, nm) for p, nm in levels if (p - c) * sg > 2 * cost + self.tbuf(c)), key=lambda x: abs(x[0] - c))
+            if ahead:
+                p, nm = ahead[0]
+                target, tgt_why = p - sg * self.tbuf(c), f"in front of the next {nm} {fp(p)}"
+            else:
+                target, tgt_why = self._target(i, side, c, stop), f"no {what} ahead - Project's target"
         rr = base.net_rr(c, float(stop), float(target), cfg)
         good = (stop < c < target) if side == "long" else (target < c < stop)
         chk = _chk(f"Stop and target at {what} (reward:risk >= {min_rr:g} after costs)", good and rr >= min_rr,
@@ -398,24 +435,35 @@ class LevelPlanMixin:
 
 
 # =====================================================================================================================
-# 3) Project + Trendlines
+# trendlines (drawn per timeframe from swing points)
 # =====================================================================================================================
-class TrendlineContext(LevelPlanMixin, P.Context):
-    """Project + a 1h/4h trendline requirement; stop beyond the line it reacted off, target at the next line."""
+TF_MS = {"15m": M15, "1h": H, "4h": 4 * H}
 
-    def _extra(self):
+
+class TrendlineMixin:
+    """Drawing trendlines from swing points (used by the Trendlines copy and, for target ideas, the Learned Filter)."""
+
+    def _tl_setup(self):
         self.atr4h = wilder_atr(*(self.c4h[x].to_numpy(dtype=float) for x in ("high", "low", "close"))) if len(self.c4h) else np.array([])
         self._tl_cache = {}
 
     def _tf(self, tf):
-        return {"1h": (self.c1h, self.sw1h_hi, self.sw1h_lo, self.atr1h, H),
+        return {"15m": (self.c15, self.sw15_hi, self.sw15_lo, self.atr15, M15),
+                "1h": (self.c1h, self.sw1h_hi, self.sw1h_lo, self.atr1h, H),
                 "4h": (self.c4h, self.sw4h_hi, self.sw4h_lo, self.atr4h, 4 * H)}[tf]
 
-    def trendlines(self, t):
+    def all_tl_tfs(self):
+        cfg = self.cfg
+        return tuple(dict.fromkeys(tuple(cfg.get("tl_target_tfs", ())) + tuple(cfg.get("tl_tfs", ()))))
+
+    def atr_tf_at(self, tf, t):
+        return {"15m": self.atr15_at, "1h": self.atr1h_at, "4h": self.atr4h_at}[tf](t)
+
+    def trendlines(self, t, tfs=None):
         """Lines drawn from candles that had closed by time t: [{tf, kind (resistance/support), t1, p1, t2, p2,
         slope (per ms), broken_t (or None), touches}] plus a pattern name per timeframe."""
         out, patterns = [], {}
-        for tf in self.cfg["tl_tfs"]:
+        for tf in (tfs or self.all_tl_tfs()):
             df, sh, sl, atr, ms = self._tf(tf)
             n = int(np.searchsorted(df["timestamp"].to_numpy() + ms, t, side="right"))
             key = (tf, n)
@@ -475,7 +523,7 @@ class TrendlineContext(LevelPlanMixin, P.Context):
         s = next((x for x in lines if x["kind"] == "support" and not x["broken_t"]), None)
         if not r or not s or not atr:
             return None
-        ms = {"1h": H, "4h": 4 * H}[tf]
+        ms = TF_MS[tf]
         flat = self.cfg["tl_flat_atr"] * atr
         rs, ss = r["slope"] * ms, s["slope"] * ms
         rf, sf = abs(rs) < flat, abs(ss) < flat
@@ -494,6 +542,16 @@ class TrendlineContext(LevelPlanMixin, P.Context):
     def atr4h_at(self, t):
         return self._atr_at(t, self.c4h["timestamp"].to_numpy(dtype=np.int64), self.atr4h, 4 * H)
 
+
+# =====================================================================================================================
+# 3) Project + Trendlines
+# =====================================================================================================================
+class TrendlineContext(LevelPlanMixin, TrendlineMixin, P.Context):
+    """Project + a 1h/4h trendline requirement; stop beyond the line it reacted off, target at the next 15m/1h line."""
+
+    def _extra(self):
+        self._tl_setup()
+
     def trendline_view(self, i, side, ext, ext_t=None):
         """(supported?, detail, target cap or None) for a trade in `side` whose reaction extreme was `ext`, made by
         the 5m candle starting at ext_t. A bounce is measured against where the line was AT THAT TIME (a sloped
@@ -509,9 +567,10 @@ class TrendlineContext(LevelPlanMixin, P.Context):
         t = int(self.t5[i]) + M5
         c = float(self.c[i])
         lines, pats = self.trendlines(t)
+        gate_tfs = tuple(cfg["tl_tfs"])
         near = cfg["tl_near_atr1h"] * self.atr1h_at(t)
         val = lambda x, tt: x["p1"] + x["slope"] * (tt - x["t1"])
-        fresh = lambda x: x["broken_t"] and t - x["broken_t"] <= cfg["tl_break_fresh_bars"] * {"1h": H, "4h": 4 * H}[x["tf"]]
+        fresh = lambda x: x["broken_t"] and t - x["broken_t"] <= cfg["tl_break_fresh_bars"] * TF_MS[x["tf"]]
         good, bad, cap, backing, levels = [], [], None, [], []
         ext_t = int(self.t5[i]) if ext_t is None else int(ext_t)
         sg = 1 if side == "long" else -1
@@ -519,10 +578,12 @@ class TrendlineContext(LevelPlanMixin, P.Context):
             v = val(x, t)
             pat = pats.get(x["tf"])
             nm = f"{x['tf']} {'rising' if x['slope'] > 0 else 'falling'} {x['kind']}" + (f" ({pat})" if pat else "")
-            tol = cfg["tl_touch_atr"] * (self.atr1h_at(t) if x["tf"] == "1h" else self.atr4h_at(t))
+            tol = cfg["tl_touch_atr"] * self.atr_tf_at(x["tf"], t)
             with_us = (x["kind"] == "support") == (side == "long")         # support for longs, resistance for shorts
             backs = False
-            if not x["broken_t"]:
+            if x["tf"] not in gate_tfs:                   # 15m lines: target ideas only, never the entry gate
+                pass
+            elif not x["broken_t"]:
                 if with_us and abs(ext - val(x, ext_t)) <= near and ((c > v) if side == "long" else (c < v)):
                     good.append(f"bounced off {nm} at {fp(val(x, ext_t))}")
                     backs = True
@@ -544,7 +605,7 @@ class TrendlineContext(LevelPlanMixin, P.Context):
             return False, "; ".join(bad), cap, stop_ref, levels
         if good:
             return True, "; ".join(good), cap, stop_ref, levels
-        if not lines:
+        if not any(x["tf"] in gate_tfs for x in lines):
             return False, "no 1h/4h trendline drawn yet (needs swing points)", cap, stop_ref, levels
         return False, "no bounce off or fresh breakout through a 1h/4h trendline", cap, stop_ref, levels
 
@@ -555,7 +616,11 @@ class TrendlineContext(LevelPlanMixin, P.Context):
         ok, detail, cap, stop_ref, levels = self.trendline_scan(i, side, ext, ext_t)
         checks.insert(len(checks) - 1, _chk("1h/4h trendline backs the trade (bounce or breakout)", ok, detail))
         why = "beyond the trendline it " + ("bounced off" if "bounced" in detail else "broke through")
-        checks, ready, sig = self._plan(i, w, checks, sig, stop_ref, why, levels, self.cfg["tl_min_rr"], "trendlines")
+        tgt_tfs = tuple(self.cfg["tl_target_tfs"])
+        main = [x for x in levels if x[1].split()[0] in tgt_tfs]          # 15m / 1h lines: the target
+        closer = [x for x in levels if x[1].split()[0] not in tgt_tfs]    # 4h lines: closer ideas when that's > 4R
+        checks, ready, sig = self._plan(i, w, checks, sig, stop_ref, why, main, self.cfg["tl_min_rr"], "trendlines",
+                                        closer=closer, max_rr=self.cfg["tl_max_rr"])
         if ready and sig is not None:
             sig.reasons["trendline"] = detail
         return checks, ready, sig
@@ -569,13 +634,12 @@ class TrendlineContext(LevelPlanMixin, P.Context):
 
 
 # =====================================================================================================================
-# 4) Project + Floors/Ceilings
+# floors / ceilings (grouped swing levels)
 # =====================================================================================================================
-class FloorsContext(LevelPlanMixin, P.Context):
-    """Project, but a reaction only counts at a higher-timeframe floor or ceiling; stop beyond that level, target at
-    the next floor/ceiling."""
+class FloorLevelMixin:
+    """Floors and ceilings: swing highs/lows of chosen timeframes, grouped when they line up."""
 
-    def _extra(self):
+    def _fc_setup(self):
         c4 = self.c4h
         if len(c4):
             g = c4.groupby(c4["timestamp"] // D * D)
@@ -588,23 +652,29 @@ class FloorsContext(LevelPlanMixin, P.Context):
         self.sw1d_hi, self.sw1d_lo = base.swings(self.c1d, k) if len(self.c1d) > 2 * k + 1 else ([], [])
         self._fc_cache = {}
 
-    def floors_ceilings(self, t):
-        """Higher-timeframe levels known at time t: [{price, touches, tfs}] (role decided by where price is)."""
+    def floors_ceilings(self, t, tfs=None):
+        """Levels known at time t: [{price, touches, tfs}] (role decided by where price is). tfs: which timeframes'
+        swings (default fc_tfs = 4h + daily)."""
         cfg = self.cfg
-        n4 = int(np.searchsorted(self.c4h["timestamp"].to_numpy() + 4 * H, t, side="right"))
-        key = n4
-        if key in self._fc_cache:
-            return self._fc_cache[key]
-        if n4:                                            # levels only change when a 4h candle closes: judge as of then
-            t = int(self.c4h["timestamp"].iloc[n4 - 1]) + 4 * H
+        tfs = tuple(tfs or cfg["fc_tfs"])
+        src = {"15m": (self.c15, M15, self.sw15_hi, self.sw15_lo), "1h": (self.c1h, H, self.sw1h_hi, self.sw1h_lo),
+               "4h": (self.c4h, 4 * H, self.sw4h_hi, self.sw4h_lo), "1d": (self.c4h, 4 * H, self.sw1d_hi, self.sw1d_lo)}
+        df, ms = min((src[tf][:2] for tf in tfs), key=lambda x: x[1])
+        n = int(np.searchsorted(df["timestamp"].to_numpy() + ms, t, side="right"))
+        key = (tfs, n)
+        cache = self._fc_cache
+        if key in cache:
+            return cache[key]
+        if n:                                             # levels only change when a candle closes: judge as of then
+            t = int(df["timestamp"].iloc[n - 1]) + ms
         pts = []
-        for tf, (hi, lo) in (("4h", (self.sw4h_hi, self.sw4h_lo)), ("1d", (self.sw1d_hi, self.sw1d_lo))):
-            if tf not in cfg["fc_tfs"]:
-                continue
+        for tf in tfs:
+            hi, lo = src[tf][2:]
             since = t - cfg["fc_lookback_d"][tf] * D
             seen = {p for p, _ in pts}                    # a daily swing is usually also a 4h swing: count it once
             pts += [(p, tf) for ct, p, ctime in hi + lo if ct <= t and ctime >= since and p not in seen]
-        tol = cfg["fc_group_atr1h"] * self.atr1h_at(t)
+        grp = cfg["fc_group_atr1h"] if set(tfs) & {"4h", "1d"} else cfg.get("fc_target_group_atr1h", cfg["fc_group_atr1h"])
+        tol = grp * self.atr1h_at(t)
         pts.sort()
         groups = []
         for p, tf in pts:
@@ -617,8 +687,21 @@ class FloorsContext(LevelPlanMixin, P.Context):
                 groups.append(dict(pts=[p], hi=p, tfs={tf}))
         out = [dict(price=float(np.mean(g["pts"])), touches=len(g["pts"]), tfs="+".join(sorted(g["tfs"])))
                for g in groups if len(g["pts"]) >= cfg["fc_min_touches"]]
-        self._fc_cache = {key: out}
+        if len(cache) > 8:
+            cache.clear()
+        cache[key] = out
         return out
+
+
+# =====================================================================================================================
+# 4) Project + Floors/Ceilings
+# =====================================================================================================================
+class FloorsContext(LevelPlanMixin, FloorLevelMixin, P.Context):
+    """Project, but a reaction only counts at a higher-timeframe floor or ceiling; stop beyond that level, target at
+    the next 15m/1h floor/ceiling."""
+
+    def _extra(self):
+        self._fc_setup()
 
     def levels_at(self, j):
         """Project's levels plus the floors (below the previous close) and ceilings (above it)."""
@@ -673,10 +756,13 @@ class FloorsContext(LevelPlanMixin, P.Context):
         lvl = w.get("htf_price") if w["kind"] == "REVERSAL" else None   # continuation: stop beyond the correction
         tol = self.cfg["fc_group_atr1h"] * self.atr1h_at(t)
         stop_ref = None if lvl is None else lvl - (1 if side == "long" else -1) * self.cfg["fc_stop_atr1h"] * self.atr1h_at(t)
-        levels = [(x["price"], f"{x['tfs']} {'ceiling' if side == 'long' else 'floor'}") for x in self.floors_ceilings(t)
-                  if lvl is None or abs(x["price"] - lvl) > tol]
+        role = "ceiling" if side == "long" else "floor"
+        pick = lambda lv: [(x["price"], f"{x['tfs']} {role} ({x['touches']}x)") for x in lv if lvl is None or abs(x["price"] - lvl) > tol]
+        main = pick(self.floors_ceilings(t, self.cfg["fc_target_tfs"]))   # 15m / 1h floors+ceilings: the target
+        closer = pick(self.floors_ceilings(t))                            # 4h / daily: closer ideas when that's > 4R
         why = f"beyond the {'floor' if side == 'long' else 'ceiling'} {fp(lvl)}" if lvl is not None else None
-        checks, ready, sig = self._plan(i, w, checks, sig, stop_ref, why, levels, self.cfg["fc_min_rr"], "floors/ceilings")
+        checks, ready, sig = self._plan(i, w, checks, sig, stop_ref, why, main, self.cfg["fc_min_rr"], "floors/ceilings",
+                                        closer=closer, max_rr=self.cfg["fc_max_rr"])
         if ready and sig is not None:
             sig.reasons["htf_level"] = htf
         return checks, ready, sig
@@ -829,10 +915,11 @@ class AMDContext(P.Context):
                                {1: "UP", -1: "DOWN", 0: "unclear"}[tr]))
         ext = s["sweep"] if hunted else (l if not short else h)
         stop = self.widen(i, c, ext + self.sbuf(c) if short else ext - self.sbuf(c), side)
-        rr = base.net_rr(c, float(stop), float(s["target"]), cfg)
-        good = (stop > c > s["target"]) if short else (stop < c < s["target"])
+        target = float(s["target"])                       # Project's target
+        rr = base.net_rr(c, float(stop), target, cfg)
+        good = (stop > c > target) if short else (stop < c < target)
         checks.append(_chk(f"Still viable: reward:risk >= {cfg['min_rr']} after costs (stop beyond the hunt, Project's target)",
-                           good and rr >= cfg["min_rr"], f"{rr:.2f} - stop {fp(stop)}, target {fp(s['target'])}"))
+                           good and rr >= cfg["min_rr"], f"{rr:.2f} - stop {fp(stop)}, target {fp(target)}"))
         ready = all(x["ok"] is True for x in checks)
         sig = None
         if ready:
@@ -844,7 +931,7 @@ class AMDContext(P.Context):
             if d is not None:
                 reasons["delta"] = round(d, 1)
             reasons.update({k2: v for k2, v in why.items() if k2 in ("mode", "15m_rsi")})
-            sig = base.Signal(s["setup"], side, t_close, c, float(stop), float(s["target"]), reasons)
+            sig = base.Signal(s["setup"], side, t_close, c, float(stop), target, reasons)
         return checks, ready, sig
 
     def _follow_trade(self, s, t_close):
