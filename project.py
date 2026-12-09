@@ -17,7 +17,8 @@ HOW IT FINDS TRADES
      + 15m RSI turning at least as fast as learned (rsi_timing.py - incl. range mode)
      + futures delta on that 5m candle agrees (negative for shorts, positive for longs)
      + reward:risk >= 0.45 after costs (stop beyond the reaction's extreme; target the nearest 1h-or-higher swing or
-       session level on the other side, at most 2R) - NOW: target = 1:1 after costs (default_rr, target_at_levels off)
+       session level on the other side, at most 2R) - NOW: target = 1:1 after costs, or a 1h+ level if it gives
+       0.8-1.2R (default_rr, target_band)
      A watch ends if price CLOSES beyond the level/zone, or after the learned waiting time (how many 15m candles
      reversals usually take), or once it has produced an entry.
 
@@ -25,7 +26,8 @@ HOW IT FINDS TRADES
      downtrend), a continuation watch starts alongside it. If no reversal entry happens and price corrects
      (moves at least 1 x the 1h ATR away from the reaction's extreme), the bot looks for an entry WITH the trend:
        trend still the same + 5m candle closes in the trend direction + learned RSI turn + delta agrees
-     + reward:risk >= 0.45 (stop beyond the correction's extreme, target back at the reaction's extreme, max 2R) - NOW: 1:1 after costs.
+     + reward:risk >= 0.45 (stop beyond the correction's extreme, target back at the reaction's extreme, max 2R) - NOW: 1:1 after costs, or the reaction's extreme
+       if it gives 0.8-1.2R.
      It's cancelled if the reversal entry was taken, if price closes beyond the reaction level before correcting,
      if price makes a new extreme after the correction, or after 12 hours.
 
@@ -67,6 +69,8 @@ CONFIG = dict(
     max_open=4,                  # one account trades BTC, ETH, SOL and ZEC: up to 4 trades open at once
     default_rr=1.0,              # the target: 1:1 reward:risk after fees and slippage (was the nearest 1h+ level, max 2R)
     target_at_levels=False,      # True = stop short of a nearer 1h+ level / the reaction's extreme instead (the old way)
+    target_band=0.2,             # aim for 1:1, but if one of the bot's own levels gives 0.8-1.2R (after costs), target
+                                 # that level instead (the closest to 1:1 if several do). 0 = always exactly 1:1
     min_rr=0.45,                 # reward:risk isn't a reason to enter: the target is the level the setup aims for, and
                                  # the trade only has to pay at least 0.45R after fees and slippage (was 1.5)
 )
@@ -75,6 +79,25 @@ USES_MEMORY = True               # the terminal keeps Project's watches between 
 CHECKLIST_HAS_GATE = True        # its checklist already includes the RSI-timing requirement
 
 _chk = base._chk
+
+
+def band_target(c, stop, side, cands, cfg, tbuf=0.0):
+    """(target, name or None): 1:1 after costs (default_rr), unless one of the candidate levels [(price, name)] -
+    placed tbuf in front of the level - gives a reward:risk within default_rr +- target_band; then the one closest to
+    1:1. name is None when the plain 1:1 target is used."""
+    cost = base.round_trip_cost(c, cfg)
+    sg = 1 if side == "long" else -1
+    one = c + sg * (cfg["default_rr"] * (abs(c - stop) + cost) + cost)
+    band = cfg.get("target_band", 0.0)
+    best = None
+    for p, nm in cands:
+        tp = p - sg * tbuf
+        if (tp - c) * sg <= 0:
+            continue
+        rr = base.net_rr(c, stop, tp, cfg)
+        if abs(rr - cfg["default_rr"]) <= band + 1e-12 and (best is None or abs(rr - cfg["default_rr"]) < best[0]):
+            best = (abs(rr - cfg["default_rr"]), tp, nm)
+    return (best[1], best[2]) if best else (one, None)
 
 
 class Context(base.Context):
@@ -288,11 +311,11 @@ class Context(base.Context):
         price, which would make every reversal fail reward:risk."""
         cfg = self.cfg
         cost = base.round_trip_cost(c, cfg)
-        if not cfg.get("target_at_levels", True):
-            return c - cfg["default_rr"] * (stop - c + cost) - cost if side == "short" else c + cfg["default_rr"] * (c - stop + cost) + cost
         highs, lows = self.levels_at(i)
         highs = [x for x in highs if not x[1].startswith("15m")]
         lows = [x for x in lows if not x[1].startswith("15m")]
+        if not cfg.get("target_at_levels", True):     # 1:1, or a 1h+ level that lands within the band around it
+            return band_target(c, stop, side, lows if side == "short" else highs, cfg, self.tbuf(c))[0]
         if side == "short":
             dflt = c - cfg["default_rr"] * (stop - c + cost) - cost
             opp = [p for p, _ in lows if p < c]
@@ -351,8 +374,8 @@ class Context(base.Context):
             cost = base.round_trip_cost(c, cfg)
             back = w["peak"] - self.tbuf(c) if side == "long" else w["peak"] + self.tbuf(c)
             dflt = c + cfg["default_rr"] * (c - stop + cost) + cost if side == "long" else c - cfg["default_rr"] * (stop - c + cost) - cost
-            if not cfg.get("target_at_levels", True):
-                target = dflt
+            if not cfg.get("target_at_levels", True):     # 1:1, or back at the reaction's extreme if that's in the band
+                target = band_target(c, stop, side, [(w["peak"], "reaction extreme")], cfg, self.tbuf(c))[0]
             else:
                 target = min(back, dflt) if side == "long" else max(back, dflt)
         rr = base.net_rr(float(c), float(stop), float(target), cfg)

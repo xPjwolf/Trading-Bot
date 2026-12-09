@@ -377,12 +377,17 @@ class LevelPlanMixin:
         else:
             ref = min(stop_ref, ext) if side == "long" else max(stop_ref, ext)
         stop = self.widen(i, c, ref - sg * self.sbuf(c), side)
-        ahead = sorted(((p, nm) for p, nm in levels if (p - c) * sg > 2 * cost + self.tbuf(c)), key=lambda x: abs(x[0] - c))
-        if ahead:
-            p, nm = ahead[0]
-            target, tgt_why = p - sg * self.tbuf(c), f"in front of the next {nm} {fp(p)}"
-        else:
-            target, tgt_why = self._target(i, side, c, stop), f"no {what} ahead - Project's target"
+        if cfg.get("target_at_levels", True):          # the next line/level ahead, however far
+            ahead = sorted(((p, nm) for p, nm in levels if (p - c) * sg > 2 * cost + self.tbuf(c)), key=lambda x: abs(x[0] - c))
+            if ahead:
+                p, nm = ahead[0]
+                target, tgt_why = p - sg * self.tbuf(c), f"in front of the next {nm} {fp(p)}"
+            else:
+                target, tgt_why = self._target(i, side, c, stop), f"no {what} ahead - Project's target"
+        else:                                             # aim for 1:1; a line/level that lands at 0.8-1.2R wins
+            target, nm = P.band_target(c, float(stop), side, levels, cfg, self.tbuf(c))
+            tgt_why = (f"in front of a {nm} (within {cfg['target_band']:g}R of 1:1)" if nm else
+                       f"1:1 - no {what} within {cfg['target_band']:g}R of it")
         rr = base.net_rr(c, float(stop), float(target), cfg)
         good = (stop < c < target) if side == "long" else (target < c < stop)
         chk = _chk(f"Stop and target at {what} (reward:risk >= {min_rr:g} after costs)", good and rr >= min_rr,
