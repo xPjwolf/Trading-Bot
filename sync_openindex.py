@@ -6,6 +6,8 @@ sync_openindex.py - copies a short scoreboard of the paper bots to one PRIVATE O
 
 What it sends: per bot, and per bot + coin, only the number of closed trades, wins, win rate and net P&L.
 Nothing else leaves the PC: no trade list, no prices, no data files, never a key file.
+The page also shows a History table: one row per day (net P&L, trades, win rate per bot), kept in
+data/openindex_history.json.
 
 Read only: it never writes to data/paper/. Windows won't let the terminal swap in a newly saved account file while
 any program has it open, so each file is read in one go (about a millisecond, shared open) and only once it has
@@ -28,6 +30,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 PAPER = HERE / "data" / "paper"
 STATE = HERE / "data" / "openindex_sync.json"
+HISTORY = HERE / "data" / "openindex_history.json"   # one scoreboard row per day (stays on this PC, backed up with data/)
 API = os.environ.get("OPENINDEX_WIKI_URL", "https://www.openindex.ai").rstrip("/")
 TITLE = "trading-bot-journal-summary"
 META = {"type": "journal-summary", "repo": "Trading-Bot"}
@@ -126,7 +129,50 @@ def money(x):
     return f"{'-' if x < 0 else '+'}${abs(x):,.2f}"
 
 
-def render(summary, now=None):
+HISTORY_DAYS_SHOWN = 60
+
+
+def with_today(history, summary, now=None):
+    """History (date -> {bot: [trades, win_rate, net_pnl]}) with today's numbers in; a later run the same day
+    replaces that day's row, so there is one row per day (UTC)."""
+    day = time.strftime("%Y-%m-%d", time.gmtime(time.time() if now is None else now))
+    h = {d: dict(v) for d, v in (history or {}).items()}
+    h[day] = {name: [s["all"]["trades"], s["all"]["win_rate"], s["all"]["net_pnl"]] for name, s in summary.items()}
+    return dict(sorted(h.items()))
+
+
+def load_history(path=None):
+    try:
+        return json.loads(Path(path or HISTORY).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def save_history(history, path=None):
+    p = Path(path or HISTORY)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(history, indent=1), encoding="utf-8")
+    tmp.replace(p)
+
+
+def render_history(history):
+    if not history:
+        return []
+    bots = list(dict.fromkeys(b for day in history.values() for b in day))
+    md = ["", "## History (one row per day, newest first)", "",
+          "Each cell: net P&L since the bot started (closed trades) · trades · win rate.", "",
+          "| Day | " + " | ".join(bots) + " |", "|---|" + "---:|" * len(bots)]
+    for day in sorted(history, reverse=True)[:HISTORY_DAYS_SHOWN]:
+        cells = []
+        for b in bots:
+            v = history[day].get(b)
+            cells.append(f"{money(v[2])} · {v[0]} · {v[1]:.0f}%" if v else "")
+        md.append(f"| {day} | " + " | ".join(cells) + " |")
+    return md
+
+
+def render(summary, now=None, history=None):
     when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(time.time() if now is None else now))
     md = [f"# Trading-Bot journal summary", "",
           f"Paper money only. Closed trades per bot, updated {when} by `sync_openindex.py` (read only).", "",
@@ -138,6 +184,7 @@ def render(summary, now=None):
     for name, s in summary.items():
         for coin, c in s["coins"].items():
             md.append(f"| {name} | {coin} | {c['trades']} | {c['wins']} | {c['win_rate']:.1f}% | {money(c['net_pnl'])} |")
+    md += render_history(history)
     return "\n".join(md) + "\n"
 
 
@@ -200,16 +247,23 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--dry-run", action="store_true", help="print the page; send nothing")
     a = ap.parse_args(argv)
+    return run(dry_run=a.dry_run)
+
+
+def run(dry_run=False, say=print):
+    """Work out the scoreboard, add today's row to the history, update the page."""
     summary = summarize()
-    md = render(summary)
+    history = with_today(load_history(), summary)
+    md = render(summary, history=history)
     data = dict(META, bots=summary)
-    if a.dry_run:
-        print(md)
-        print(f"Dry run: nothing sent. Would update private page '{load_state().get('slug') or TITLE}' "
-              f"({len(md)} characters, {len(summary)} bots).")
+    if dry_run:                                  # nothing is sent and the history file isn't touched
+        say(md)
+        say(f"Dry run: nothing sent. Would update private page '{load_state().get('slug') or TITLE}' "
+            f"({len(md)} characters, {len(summary)} bots, {len(history)} days of history).")
         return 0
     slug, what = publish(md, data)
-    print(f"Private page {what}: {API}/page/{slug}")
+    save_history(history)                        # only once the page took it
+    say(f"Private page {what}: {API}/page/{slug}")
     return 0
 
 
