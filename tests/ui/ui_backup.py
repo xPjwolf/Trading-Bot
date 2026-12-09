@@ -25,8 +25,9 @@ with sync_playwright() as p:
     names = [str(p.relative_to(mirror)) for p in mirror.rglob('*') if p.is_file()]
     chk('mirror of data/ made in the (fake) OneDrive folder', st['where'] == 'OneDrive' and len(names) > 50, len(names))
     chk('mirror holds candles and order books', any(n.endswith('.parquet') for n in names) and any('orderbook' in n for n in names))
-    src = SANDBOX / 'data' / 'coins.json'
-    chk('copies match the originals', (mirror / 'coins.json').read_bytes() == src.read_bytes())
+    # files that haven't changed since the backup must match exactly (the young fake world rewrites many files a minute)
+    same = [n for n in names if (SANDBOX / 'data' / n).exists() and (SANDBOX / 'data' / n).stat().st_mtime < st['at'] / 1000 - 1]
+    chk('copies match the originals', same and all((mirror / n).read_bytes() == (SANDBOX / 'data' / n).read_bytes() for n in same), len(same))
     chk('no key file in the backup (the sandbox has a coinalyze_key.txt)', (SANDBOX / 'coinalyze_key.txt').exists()
         and not any('key' in str(p).lower() for p in (SANDBOX / 'fake_onedrive').rglob('*')))
     pg.click('#status'); pg.wait_for_timeout(1500)

@@ -182,7 +182,7 @@ st.add(h0 + 1000, 100.0, [("bid", 99.0, 1.0)])
 st.add(h0 + 2000, 100.0, [("ask", 101.0, 2.0)])
 check("order books: rolling to a new hour isn't needed within the hour", not st.needs_roll(h0 + H - 1))
 nh = st.roll_load(h0 + H + 5)
-check("order books: roll_load saves the finished hour to disk (2 rows)", len(pd.read_parquet(st.path_for(st.hour))) == 2 and nh[1] == [])
+check("order books: roll_load saves the finished hour to disk (2 rows)", len(pd.read_parquet(st.path_for(st.hour))) == 2 and len(nh[1]) == 0)
 st.install(*nh); st.add(h0 + H + 5, 100.0, [("bid", 98.0, 3.0)])
 check("order books: new hour starts with just its own rows", st.hour == nh[0] and len(st.rows) == 1)
 st2 = rob.HourlyStore(tmp / "x")                          # restart mid-hour: resumes the saved rows

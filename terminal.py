@@ -354,8 +354,7 @@ def ensure_rollups(store):
 
 def current_hour_raw(store):
     with LOCK:
-        rows = list(store.rows)
-    return pd.DataFrame(rows, columns=["ts", "mid", "side", "price", "size"])
+        return store.rows.frame()          # compact columns -> a copy as a table (same values as before)
 
 
 def recent_raw(store, cutoff, hours):

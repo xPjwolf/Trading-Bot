@@ -18,6 +18,7 @@ Leave the window open to keep recording. History only exists from the moment you
 
 import argparse
 import subprocess
+from array import array
 import sys
 import time
 import traceback
@@ -99,13 +100,93 @@ def find_walls(rows, mid, mult, top=3):
 
 # ---------- saving ----------
 
+COLS = ["ts", "mid", "side", "price", "size"]
+
+
+class CompactRows:
+    """The order-book rows of the hour being recorded, kept compact in memory.
+
+    Same rows as a list of {ts, mid, side, price, size} dicts, but packed into number columns: the time and mid
+    price once per snapshot, and side / price / size per row (about 17 bytes a row instead of ~200-300 for a dict),
+    so the hour being recorded across 16 exchange/coin books takes ~10x less memory. Every number keeps full
+    precision (prices and sizes as 64-bit floats, exactly what the dicts held), so the heatmap, levels and saved
+    files see exactly the same values."""
+
+    __slots__ = ("snap_ts", "snap_mid", "snap_n", "side", "price", "size", "labels")
+
+    def __init__(self):
+        self.snap_ts, self.snap_mid, self.snap_n = array("q"), array("d"), array("i")   # one entry per snapshot
+        self.side, self.price, self.size = array("b"), array("d"), array("d")            # one entry per row
+        self.labels = []                                  # side codes -> "bid" / "ask"
+
+    def __len__(self):
+        return len(self.price)
+
+    def _code(self, label):
+        try:
+            return self.labels.index(label)
+        except ValueError:
+            self.labels.append(label)
+            return len(self.labels) - 1
+
+    def add(self, ts_ms, mid, rows):
+        """One snapshot: rows of (side, price, size)."""
+        if not rows:
+            return
+        codes = {lab: self._code(lab) for lab in {r[0] for r in rows}}
+        self.snap_ts.append(int(ts_ms))
+        self.snap_mid.append(float(mid))
+        self.snap_n.append(len(rows))
+        self.side.extend([codes[r[0]] for r in rows])
+        self.price.extend([float(r[1]) for r in rows])
+        self.size.extend([float(r[2]) for r in rows])
+
+    def frame(self):
+        """The rows as a DataFrame (a copy, safe to use after the lock is released). Same columns and types as
+        pd.DataFrame(list_of_dicts): ts int64, mid/price/size float64, side text."""
+        if not len(self):
+            return pd.DataFrame(columns=COLS)
+        import numpy as np
+        n = np.array(self.snap_n, dtype="int64")
+        labels = np.array(self.labels, dtype=object)
+        return pd.DataFrame({"ts": np.repeat(np.array(self.snap_ts, dtype="int64"), n),
+                             "mid": np.repeat(np.array(self.snap_mid, dtype="float64"), n),
+                             "side": labels[np.frombuffer(self.side, dtype="int8")],
+                             "price": np.array(self.price, dtype="float64"),
+                             "size": np.array(self.size, dtype="float64")})
+
+    @classmethod
+    def from_frame(cls, df):
+        """Rows read back from the hour's saved file (resuming mid-hour after a restart). Consecutive rows with the
+        same time and mid price are one snapshot, which is how they were saved."""
+        out = cls()
+        if df is None or not len(df):
+            return out
+        side = df["side"].astype(str)
+        codes = {lab: out._code(lab) for lab in side.unique()}
+        ts = df["ts"].astype("int64").tolist()
+        mid = df["mid"].astype("float64").tolist()
+        start = 0
+        for k in range(1, len(ts) + 1):
+            if k == len(ts) or ts[k] != ts[start] or mid[k] != mid[start]:
+                out.snap_ts.append(ts[start]); out.snap_mid.append(mid[start]); out.snap_n.append(k - start)
+                start = k
+        out.side.extend(side.map(codes).tolist())
+        out.price.extend(df["price"].astype("float64").tolist())
+        out.size.extend(df["size"].astype("float64").tolist())
+        return out
+
+    def nbytes(self):
+        return sum(a.itemsize * len(a) for a in (self.snap_ts, self.snap_mid, self.snap_n, self.side, self.price, self.size))
+
+
 class HourlyStore:
     """Keeps the current UTC hour in memory and rewrites that hour's file each flush."""
 
     def __init__(self, folder: Path):
         self.folder = folder
         folder.mkdir(parents=True, exist_ok=True)
-        self.hour, self.rows = None, []
+        self.hour, self.rows = None, CompactRows()
 
     def path_for(self, hour):
         return self.folder / f"{hour}.parquet"
@@ -124,26 +205,26 @@ class HourlyStore:
         if self.hour is not None:
             self.flush()
         p = self.path_for(hour)
-        rows = []
+        rows = CompactRows()
         if p.exists():
             try:
-                rows = pd.read_parquet(p).to_dict("records")
+                rows = CompactRows.from_frame(pd.read_parquet(p))
             except Exception:                             # cut short by a crash: keep it aside, record this hour afresh
                 quarantine(p, self.folder.parent.parent)  # (otherwise every snapshot this hour would fail)
         return hour, rows
 
     def install(self, hour, rows):
-        self.hour, self.rows = hour, rows
+        self.hour, self.rows = hour, rows if isinstance(rows, CompactRows) else CompactRows.from_frame(pd.DataFrame(rows, columns=COLS))
 
     def add(self, ts_ms, mid, rows):
         if self.needs_roll(ts_ms):
             self.install(*self.roll_load(ts_ms))
-        self.rows += [dict(ts=ts_ms, mid=mid, side=s, price=p, size=z) for s, p, z in rows]
+        self.rows.add(ts_ms, mid, rows)
 
     def flush(self):
         if not self.rows:
             return
-        df = pd.DataFrame(self.rows).astype({"ts": "int64", "mid": "float64", "side": "category",
+        df = self.rows.frame().astype({"ts": "int64", "mid": "float64", "side": "category",
                                              "price": "float64", "size": "float32"})
         tmp = self.path_for(self.hour).with_suffix(".tmp")
         df.to_parquet(tmp, index=False)
@@ -153,8 +234,8 @@ class HourlyStore:
     def recent(self, hours):
         files = sorted(self.folder.glob("*.parquet"))[-(hours + 1):]
         frames = [pd.read_parquet(f) for f in files if self.hour is None or f.stem != self.hour]
-        if self.rows:
-            frames.append(pd.DataFrame(self.rows))
+        if len(self.rows):
+            frames.append(self.rows.frame())
         if not frames:
             return pd.DataFrame(columns=["ts", "mid", "side", "price", "size"])
         df = pd.concat(frames, ignore_index=True)
