@@ -1974,27 +1974,17 @@ PAGE = r"""<!DOCTYPE html>
   #botstatus.on::before { content:'●'; color:var(--up); margin-right:5px; } #botstatus.off::before { content:'●'; color:var(--faint); margin-right:5px; }
   .tbtn { background:rgba(255,255,255,.03); color:var(--text); border:1px solid var(--line-2); border-radius:6px; padding:1px 8px; font:500 10.5px var(--sans); cursor:pointer; }
   .tbtn:hover { border-color:rgba(34,211,238,.5); }
-  #botgate { margin:4px 10px 0; padding:6px 8px; border:1px solid var(--line); border-radius:8px; background:rgba(124,58,237,.06);
-             font:10.5px/1.5 var(--mono); color:#94a3b8; }
-  #botgate:empty { display:none; }
-  #botgate b { color:var(--text); font-weight:600; } #botgate .mode { font:700 9.5px var(--sans); letter-spacing:.6px; padding:1px 6px; border-radius:5px; }
-  #botgate .mode.range { background:rgba(251,191,36,.18); color:#fbbf24; } #botgate .mode.normal { background:rgba(148,163,184,.14); color:#cbd5e1; }
-  #botgate .blk { color:var(--dim); }
+  #botrange { font:700 11px var(--sans); color:#fbbf24; background:rgba(251,191,36,.16); border-radius:5px; padding:0 6px; margin-left:6px; letter-spacing:0; }
+  #botrange:empty { display:none; }
+  #botchk_hdr > span { white-space:nowrap; }
+  #botchk_hdr { cursor:pointer; user-select:none; } #botchk_hdr:hover { color:var(--text); }
+  #botchk_hdr .car { display:inline-block; width:10px; transition:transform .12s; } #botchk_hdr.open .car { transform:rotate(90deg); }
+  #botpick { width:100%; background:rgba(255,255,255,.04); color:var(--text); border:1px solid var(--line-2); border-radius:6px; padding:3px 6px;
+             font:600 11px var(--sans); margin:2px 0 4px; }
   #botcheck { padding:0 8px 4px; max-height:300px; overflow-y:auto; }
-  .ck { border:1px solid var(--line); border-radius:8px; margin-bottom:5px; background:rgba(255,255,255,.02); }
-  .ck.ready { border-color:rgba(38,208,165,.45); background:rgba(38,208,165,.06); }
-  .ckh { display:grid; grid-template-columns:1fr auto; gap:2px 8px; align-items:center; padding:5px 8px; cursor:pointer; }
-  .ckh .t { font:600 11px var(--sans); color:var(--text); } .ckh .n { font:600 10.5px var(--mono); color:var(--dim); }
-  .ck.ready .ckh .n { color:var(--up); }
-  .ckbar { grid-column:1 / -1; height:3px; border-radius:2px; background:rgba(148,163,184,.12); overflow:hidden; }
-  .ckbar i { display:block; height:100%; background:linear-gradient(90deg, var(--accent), #a78bfa); }
-  .ck.ready .ckbar i { background:var(--up); }
-  .ckh .why { grid-column:1 / -1; font-size:10.5px; color:var(--dim); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-  .ckl { display:none; padding:0 8px 6px; } .ck.exp .ckl { display:block; }
   .cki { display:grid; grid-template-columns:14px 1fr; gap:0 6px; padding:2px 0; font-size:10.5px; line-height:1.4; }
   .cki b { font-weight:700; } .cki .ok { color:var(--up); } .cki .no { color:var(--down); } .cki .wait { color:var(--faint); }
   .cki span { color:var(--text); } .cki em { grid-column:2; font-style:normal; color:var(--dim); font-family:var(--mono); font-size:10px; }
-  .cknote { font-size:10px; color:var(--dim); padding-top:3px; }
   #botkpi { display:grid; grid-template-columns:repeat(4,1fr); gap:6px; padding:8px 10px 4px; }
   #botkpi div { background:rgba(255,255,255,.025); border:1px solid var(--line); border-radius:8px; padding:5px 7px; }
   #botkpi b { display:block; font:600 13px var(--mono); } #botkpi i { font-style:normal; font-size:9.5px; color:var(--faint); letter-spacing:.5px; text-transform:uppercase; }
@@ -2110,9 +2100,8 @@ PAGE = r"""<!DOCTYPE html>
         <button class="tbtn" id="bottoggle" style="margin-left:auto">pause</button></div>
       <div id="botkpi"><div><i>equity</i><b id="bk_eq">--</b></div><div><i>today</i><b id="bk_day">--</b></div>
         <div><i>win rate</i><b id="bk_wr">--</b></div><div><i>trades</i><b id="bk_n">--</b></div></div>
-      <div id="botgate"></div>
       <div id="botopen"></div>
-      <div class="bsub"><span>Looking for a trade</span><span id="botchk_when" style="letter-spacing:0;text-transform:none;font-weight:500"></span></div>
+      <div class="bsub" id="botchk_hdr" title="what this bot is looking for right now (as of the last 5m candle close)"><span><span class="car">▸</span> Looking for a trade<span id="botrange"></span></span><span id="botchk_when" style="letter-spacing:0;text-transform:none;font-weight:500"></span></div>
       <div id="botcheck"></div>
       <div class="bsub"><span>Activity · all coins</span><span style="letter-spacing:0;text-transform:none;font-weight:500">entries, exits, skipped signals</span></div>
       <div id="botact"></div>
@@ -3017,10 +3006,13 @@ function renderBot() {
   $('bk_day').textContent = fmtUsd(d.pnl_today); $('bk_day').className = d.pnl_today >= 0 ? 'up' : 'down';
   $('bk_wr').textContent = st.trades ? st.win_rate.toFixed(0) + '%' : '--';
   $('bk_n').textContent = st.trades;
-  $('botgate').innerHTML = gateHtml(v);
+  const rg = v.gate && v.gate.range;                    // range mode: just a symbol (hover for the range)
+  $('botrange').textContent = rg ? '↔' : '';
+  $('botrange').title = rg ? `↔ Range mode: ${px(rg.bot)} – ${px(rg.top)} since ${timeShort(rg.since)} · the RSI turn needed is ${(v.gate.range_factor * 100).toFixed(0)}% of normal` : '';
   renderChecklist(v);
   if (!d.events) {                                      // this tab's details are on their way (just switched tabs)
-    $('botgate').innerHTML = ''; $('botcheck').innerHTML = '<div class="dim" style="padding:3px 6px;font-size:10.5px">loading...</div>'; $('botact').innerHTML = '';
+    if (ckShow) $('botcheck').innerHTML = '<div class="dim" style="padding:3px 6px;font-size:10.5px">loading...</div>';
+    $('botact').innerHTML = '';
   }
   const ev = (d.events || []).slice().reverse().slice(0, 8);
   $('botact').innerHTML = ev.length ? ev.map(e => `<div class="act ${e.kind}" title="${new Date(e.t).toLocaleString()}">
@@ -3034,55 +3026,44 @@ function renderBot() {
       <span class="r ${p.unrealized >= 0 ? 'up' : 'down'}">${p.unrealized_r >= 0 ? '+' : ''}${p.unrealized_r.toFixed(2)}R</span></div>`).join('');
   $('botopen').querySelectorAll('[data-coin]').forEach(el => el.onclick = () => switchCoin(el.dataset.coin));
 }
-const ckOpen = new Set(JSON.parse(localStorage.getItem('ckOpen') || '[]'));
-function renderChecklist(d) {
-  const c = d.checklist;
-  if (!c) { $('botchk_when').textContent = coin; $('botcheck').innerHTML = `<div class="dim" style="padding:3px 6px;font-size:10.5px">${d.coinStatus && d.coinStatus !== 'starting' ? d.coinStatus : `appears after the next ${coin} 5m candle closes`}</div>`; return; }
-  const t = new Date(c.candle + 300000);
-  $('botchk_when').textContent = `${coin} · as of the ${clock(t)} candle close`;
-  if (c.error) { $('botcheck').innerHTML = `<div class="dim" style="padding:3px 6px">checklist unavailable: ${c.error}</div>`; return; }
-  const esc = s => String(s).replace(/[&<>"]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
-  $('botcheck').innerHTML = c.cards.map(card => {
-    const id = `${d.key}:${coin}:${card.setup}:${card.side || ''}`;
-    const met = card.checks.filter(x => x.ok === true).length, n = card.checks.length;
-    const first = card.checks.find(x => x.ok === false);
-    const why = card.ready ? 'all conditions met - signal on this candle' : first ? `blocked: ${first.name.toLowerCase()} (${first.detail})` : 'waiting on earlier steps';
-    const rows = card.checks.map(x => `<div class="cki"><b class="${x.ok === true ? 'ok' : x.ok === false ? 'no' : 'wait'}">${x.ok === true ? '✓' : x.ok === false ? '✗' : '•'}</b>
-        <span>${esc(x.name)}</span><em>${esc(x.detail)}</em></div>`).join('');
-    return `<div class="ck ${card.ready ? 'ready' : ''} ${ckOpen.has(id) ? 'exp' : ''}" data-ck="${id}">
-      <div class="ckh"><span class="t">${esc(card.title)}${card.side && !card.title.includes(card.side) ? ' · ' + card.side : ''}</span><span class="n">${met}/${n}</span>
-      <div class="ckbar"><i style="width:${(met / n * 100).toFixed(0)}%"></i></div><span class="why" title="${esc(why)}">${esc(why)}</span></div>
-      <div class="ckl">${rows}${card.note ? `<div class="cknote">${esc(card.note)}</div>` : ''}<div class="cknote">✓ met · ✗ not met · • checked once the earlier steps pass</div></div></div>`;
-  }).join('');
-  $('botcheck').querySelectorAll('.ck').forEach(el => el.querySelector('.ckh').onclick = () => {
-    const id = el.dataset.ck; el.classList.toggle('exp');
-    el.classList.contains('exp') ? ckOpen.add(id) : ckOpen.delete(id); localStorage.setItem('ckOpen', JSON.stringify([...ckOpen]));
-  });
+// "Looking for a trade": closed until you open it; then a drop-down picks ONE entry strategy and lists what it needs
+let ckShow = localStorage.getItem('ckShow') === '1', ckPick = localStorage.getItem('ckPick') || '';
+const ckEsc = s => String(s).replace(/[&<>"]/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]));
+const ckId = card => `${card.setup}:${card.side || ''}`;
+const ckName = card => card.title + (card.side && !card.title.includes(card.side) ? ' · ' + card.side : '');
+function ckMet(card) { return card.checks.filter(x => x.ok === true).length; }
+function toggleChecklist() {
+  ckShow = !ckShow; localStorage.setItem('ckShow', ckShow ? '1' : '0');
+  $('botcheck').dataset.key = ''; renderBot();
 }
-function gateHtml(d) {
-  const g = d.gate;
-  if (!g) return d.key !== 'b2' ? '<span class="blk">RSI timing: learning from past swings - shows once the first 5m candle is judged</span>' : '';
-  const f2 = v => v == null ? '--' : v.toFixed(2);
-  const rows = Object.entries(g.tfs).filter(([tf, x]) => x.gating).map(([tf, x]) =>
-    `${tf} RSI must turn <b>≥ ${f2(x.need)}</b> pts/candle <span class="blk">(typical ${f2(x.speed)} · ${x.n} reversals · ${x.session} · ~${x.typical_bars.toFixed(0)} candles)</span><br>` +
-    `now: falling <b>${f2(x.now_short)}</b> · rising <b>${f2(x.now_long)}</b>`).join('<br>');
-  const others = Object.entries(g.tfs).filter(([tf, x]) => !x.gating).map(([tf, x]) => `${tf} ${f2(x.speed)}`).join(' · ');
-  const mode = g.range
-    ? `<span class="mode range">RANGE MODE</span> ${px(g.range.bot)} – ${px(g.range.top)} since ${timeShort(g.range.since)} · needs ${(g.range_factor * 100).toFixed(0)}% <span class="blk">(${g.range_factor_src})</span>`
-    : `<span class="mode normal">NORMAL</span> <span class="blk">full requirement · range mode at ${(g.range_factor * 100).toFixed(0)}% (${g.range_factor_src})</span>`;
-  const until = ms => timeShort(ms).split(' ').slice(2).join(' ');
-  const waiting = (g.waiting || []).map(w => w.kind === 'AMD'
-    ? `<span title="${w.origin}">AMD ${w.side} ${w.active ? '<b>stop hunt seen</b>' : w.phase === 'stopped' ? 'stopped - hunt?' : 'waiting for a stop hunt'} · until ${until(w.until)}</span>`
-    : w.kind === 'CONTINUATION'
-    ? `<span title="${w.origin}">CONT ${w.side} ${w.active ? '<b>correction reached</b>' : 'waiting for a correction'} · until ${until(w.until)}</span>`
-    : `<span title="${w.origin}">REV ${w.side} @ ${w.origin.replace(/^.* (?=[\d,.]+(-[\d,.]+)?$)/, '')} · until ${until(w.until)}</span>`);
-  const shown = waiting.slice(-3).reverse(), more = waiting.length - shown.length;
-  const wait = waiting.length ? `<br><span class="mode range" style="background:rgba(34,211,238,.15);color:#22d3ee">LOOKING FOR AN ENTRY</span> ${shown.join(' · ')}` +
-    (more > 0 ? ` <span class="blk" title="${(g.waiting || []).slice(0, more).map(w => w.kind + ' ' + w.side + ' - ' + w.origin).join('\n')}">+${more} more</span>` : '') : '';
-  const blocked = (d.signals || []).filter(x => x.blocked && (x.coin || 'BTC') === coin).slice(-3).reverse();
-  const blk = blocked.length ? '<br><span class="blk">skipped: </span>' + blocked.map(x =>
-    `<span title="${reasonTxt(x.reasons)}">${timeShort(x.time).split(' ').slice(2).join(' ')} ${shortSetup(x.setup)} ${x.side}</span>`).join(' · ') : '';
-  return `${mode}<br>${rows}${wait}${others ? `<br><span class="blk">learned on other timeframes: ${others}</span>` : ''}${blk}`;
+$('botchk_hdr').onclick = toggleChecklist;
+function renderChecklist(d) {
+  $('botchk_hdr').classList.toggle('open', ckShow);
+  const c = d.checklist, box = $('botcheck');
+  if (!c) $('botchk_when').textContent = coin;
+  else $('botchk_when').textContent = `${coin} · ${clock(new Date(c.candle + 300000))}`;
+  if (!ckShow) { if (box.innerHTML) box.innerHTML = ''; box.dataset.key = ''; return; }   // closed: nothing to build
+  const note = t => { box.dataset.key = ''; box.innerHTML = `<div class="dim" style="padding:3px 6px;font-size:10.5px">${t}</div>`; };
+  if (!c) return note(d.coinStatus && d.coinStatus !== 'starting' ? d.coinStatus : `appears after the next ${coin} 5m candle closes`);
+  if (c.error) return note(`checklist unavailable: ${ckEsc(c.error)}`);
+  if (!c.cards.length) return note('nothing to check yet');
+  const cards = c.cards, ids = cards.map(ckId);
+  if (!ids.includes(ckPick)) {                                      // default: the strategy closest to a signal
+    const best = cards.slice().sort((a, b) => (b.ready - a.ready) || (ckMet(b) / b.checks.length - ckMet(a) / a.checks.length))[0];
+    ckPick = ckId(best);
+  }
+  const key = d.key + coin + ids.join('|');
+  if (box.dataset.key !== key) {                                    // build the drop-down once (not every 2s: it would close)
+    box.dataset.key = key;
+    box.innerHTML = `<select id="botpick">${cards.map(card => `<option value="${ckEsc(ckId(card))}"></option>`).join('')}</select><div id="botpickbody"></div>`;
+    $('botpick').onchange = e => { ckPick = e.target.value; localStorage.setItem('ckPick', ckPick); renderBot(); };
+  }
+  const sel = $('botpick');
+  cards.forEach((card, i) => { sel.options[i].textContent = `${ckName(card)} · ${ckMet(card)}/${card.checks.length}${card.ready ? ' ✓ signal' : ''}`; });
+  sel.value = ckPick;
+  const card = cards[ids.indexOf(ckPick)];
+  $('botpickbody').innerHTML = card.checks.map(x => `<div class="cki"><b class="${x.ok === true ? 'ok' : x.ok === false ? 'no' : 'wait'}">${x.ok === true ? '✓' : x.ok === false ? '✗' : '•'}</b>
+      <span>${ckEsc(x.name)}</span><em>${ckEsc(x.detail)}</em></div>`).join('');
 }
 function drawBotOnChart() {
   botLines.forEach(l => candles.removePriceLine(l)); botLines = [];
