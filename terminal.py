@@ -43,10 +43,11 @@ try:
     import backup_data as bk            # daily backup of data/ to backups/ and OneDrive
     import trade_memory as tmem         # each setup's numbers + what skipped setups would have done (Patterns tab)
     import trade_brain as tbrain        # each bot's brain (not Project's): uses that memory for entries and exits
+    import phone                        # the view-only phone page + which addresses it may answer
 except ImportError as e:
     raise SystemExit(f"Missing file: {e.name}.py - keep terminal.py in the same folder as "
                      "fetch_candles.py, record_orderbook.py, open_interest.py, strategy.py, strategy_vwap.py, project.py, project_clones.py, rsi_timing.py, "
-                     "journal.py, coins.py, data_check.py, backup_data.py, trade_memory.py and trade_brain.py.")
+                     "journal.py, coins.py, data_check.py, backup_data.py, trade_memory.py, trade_brain.py and phone.py.")
 
 import ccxt
 import numpy as np
@@ -1763,6 +1764,39 @@ def _do_POST(self):
 Handler.do_POST = _do_POST
 
 
+class PhoneHandler(Handler):
+    """The phone view's server (phone.py): it can only SHOW things. The phone page at /, the full terminal page at
+    /terminal, the journal, and the read-only data addresses. Every action (pause/reset a bot, save a key, run a data
+    check or backup) is refused, so nobody on the phone link can change anything."""
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path == "/":
+            self.send(phone.PHONE_PAGE, "text/html; charset=utf-8")
+        elif path == "/terminal":
+            self.send(PAGE, "text/html; charset=utf-8")
+        elif path in phone.READ_ONLY_PATHS:
+            Handler.do_GET(self)
+        else:
+            self.send_error(404)
+
+    def do_POST(self):
+        self.send_error(403, "view only")
+
+
+def start_phone_server(main_port):
+    """Second server for the phone view, on this PC only (127.0.0.1). Tailscale shares it with your own phone."""
+    try:
+        port = free_port(max(phone.PORT, main_port + 1))
+        srv = ThreadingHTTPServer(("127.0.0.1", port), PhoneHandler)
+    except (OSError, SystemExit) as e:
+        print(f"  phone view: couldn't start ({e})")
+        return None
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
 def free_port(start=8765):
     for port in range(start, start + 20):
         with socket.socket() as s:
@@ -1835,6 +1869,9 @@ def main():
     server.daemon_threads = True                         # Ctrl+C closes the terminal even with a page still connected
     url = f"http://localhost:{port}"
     print(f"\nTERMINAL RUNNING -> {url}")
+    ph = start_phone_server(port)
+    if ph:
+        print(f"Phone view (view only) -> http://localhost:{ph.server_address[1]}   (from your phone: see PHONE.md)")
     print("Your browser should open by itself. If not, paste that address into it.")
     print("Leave this window open (it's also recording data). Close it or press Ctrl+C to stop.\n")
     if not args.no_browser:

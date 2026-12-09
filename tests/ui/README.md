@@ -15,6 +15,7 @@ Needs: `pip install playwright && playwright install chromium`, plus Node's `npm
     python tests/ui/ui_bot_lines.py          # trade arrows + entry/stop/target lines show only for the bot whose tab is open
     python tests/ui/ui_bot_drawings.py       # each bot tab shows only its own drawings (trendlines / floors / AMD)
     python tests/ui/ui_bot_panel.py          # range symbol + the closed "Looking for a trade" drop-down (one strategy at a time)
+    python tests/ui/ui_phone.py              # phone view (port 8766) on an iPhone-sized screen: open trades per bot, chart, nothing can be changed
     python tests/ui/ui_patterns.py           # Patterns tab with planted data (needs no fake world)
     python tests/ui/ui_brain.py              # brain status on Bot detail, its odds in a trade review, the Brain tab (needs no fake world)
     python tests/ui/ui_switch_speed.py       # seen charts come back from memory, futures load with candles, connections reused
