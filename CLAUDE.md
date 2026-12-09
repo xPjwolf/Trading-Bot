@@ -18,6 +18,7 @@
 - Browser tests (`tests/ui/`) only when the page changed.
 - Short chat summaries by default. Write a doc/scorecard only when the owner asks for one.
 - No subagents unless the owner asks.
+- Owner's commands: `/checkup`, `/improve`, `/ship`. **Whenever a new command (skill) is created, add a row to the cheat sheet** at `/mnt/project-files/tokens/Commands.md` (the project Library) and to the list here.
 
 ## OpenIndex (shared memory between sessions)
 - **Only before editing code or bot rules** (skip for questions and advice): run `npx @openindex/openindexwiki list -o me` and `read trading_bot_ops_ogx0zh` (private channel `trading-bot-ops`) for open findings and claimed tasks; `get <slug>` only the page you need. The owner's key lives in `~/.openindex/`: never read or print it.
