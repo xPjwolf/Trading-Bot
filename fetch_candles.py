@@ -13,6 +13,7 @@ No API key needed - candles are public market data.
 """
 
 import argparse
+import json
 import subprocess
 import threading
 import time
@@ -48,9 +49,16 @@ NO_OLDER = set()          # (exchange, symbol, timeframe) with no history before
 RECHECK = 3               # every refresh re-downloads the newest 3 saved candles: an exchange can still revise a
                           # candle for a little while after it closes (late trades), and a PC clock running ahead
                           # can save one a moment too early - the newer copy replaces the saved one
-FILL_MIN = 10             # a hole of 10+ candles inside saved history gets asked for again (shorter ones are
-FILL_PER_RUN = 2          # usually minutes with no trades); at most 2 holes per file per refresh...
-ASKED_GAPS = set()        # ...and each hole only once while the terminal runs, so real exchange outages cost nothing
+FILL_MIN_MS = 10 * 60_000 # a hole of 10+ minutes inside saved history gets asked for again: 10 candles at 1m (shorter
+                          # ones are usually minutes with no trades), 2 at 5m, any missing 15m+ candle
+FILL_PER_RUN = 2          # at most 2 holes per file per refresh...
+ASKED_GAPS = {}           # ...and each hole at most once an hour while it's still unconfirmed: (file, start) -> when asked
+RE_ASK_MS = 3_600_000
+# Holes the exchange itself has no candles for (an outage at Coinbase, or nobody traded): once an answer comes back
+# empty at least an hour after the hole ended, it's written here and never asked for again. The data check reads this
+# file and lists those holes as an exchange outage instead of a problem. {"coinbase BTC/USD 5m": [[first, last, checked]]}
+GAPS_NAME = "candle_gaps.json"           # in DATA_DIR
+GAPS_LOCK = threading.Lock()
 
 # ---- one shared request pace per exchange ----
 # Several threads talk to the same exchange (Coinbase: one candle thread per coin + its order-book thread).
@@ -169,15 +177,54 @@ def clean(df, tf_ms):
     return df.drop_duplicates("timestamp", keep="last").sort_values("timestamp").reset_index(drop=True)
 
 
-def holes(ts, tf_ms, min_len=FILL_MIN):
+def fill_min(tf_ms):
+    return max(1, -(-FILL_MIN_MS // tf_ms))
+
+
+def holes(ts, tf_ms, min_len=None):
     """Gaps of at least min_len missing candles inside sorted timestamps: [(first_missing, last_missing)]."""
     if len(ts) < 2:
         return []
+    min_len = fill_min(tf_ms) if min_len is None else min_len
     out = []
     for a, b in zip(ts[:-1], ts[1:]):
         if (b - a) // tf_ms - 1 >= min_len:
             out.append((int(a) + tf_ms, int(b) - tf_ms))
     return out
+
+
+def gaps_key(exchange_id, symbol, timeframe):
+    return f"{exchange_id} {symbol} {timeframe}"
+
+
+def load_gaps(path=None):
+    """{key: [[first_missing, last_missing, checked_ms], ...]} - holes the exchange confirmed it has nothing for."""
+    path = Path(path or DATA_DIR / GAPS_NAME)
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return {}
+    except Exception:                             # unreadable (cut short by a crash): set aside, start again
+        quarantine(path, path.parent)
+        return {}
+
+
+def confirm_gap(key, a, b, now_ms, tf_ms, keep_ms):
+    """Remember that the exchange answered "nothing" for [a, b]. Final only if asked 1h+ after the hole ended."""
+    with GAPS_LOCK:
+        gaps = load_gaps()
+        rows = [r for r in gaps.get(key, []) if r[1] >= now_ms - keep_ms and not (r[0] == a and r[1] == b)]
+        rows.append([int(a), int(b), int(now_ms)])
+        gaps[key] = sorted(rows)
+        DATA_DIR.mkdir(exist_ok=True)
+        path = DATA_DIR / GAPS_NAME
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(gaps, indent=1))
+        atomic_replace(tmp, path)
+
+
+def gap_final(row, tf_ms):
+    return row[2] >= row[1] + tf_ms + RE_ASK_MS
 
 
 def fetch_history(exchange, symbol, timeframe, since_ms, quiet=False, stop_ms=None):
@@ -226,11 +273,17 @@ def update(exchange, symbol, timeframe, days, quiet=False):
                 NO_OLDER.add(key)          # the exchange has nothing older (coin listed later) - stop asking this run
         # fill holes left inside the saved history (an exchange hiccup that answered "nothing here" once)
         ts = old["timestamp"].astype("int64").sort_values().to_numpy()
-        todo = [h for h in holes(ts[ts >= target_start], tf_ms) if (key, h[0]) not in ASKED_GAPS][-FILL_PER_RUN:]
+        now = exchange.milliseconds()
+        gkey = gaps_key(exchange.id, symbol, timeframe)
+        final = {(r[0], r[1]) for r in load_gaps().get(gkey, []) if gap_final(r, tf_ms)}
+        todo = [h for h in holes(ts[ts >= target_start], tf_ms) if h not in final
+                and now - ASKED_GAPS.get((key, h[0]), -RE_ASK_MS) >= RE_ASK_MS][-FILL_PER_RUN:]
         for a, b in todo:
-            ASKED_GAPS.add((key, a))
-            got = fetch_history(exchange, symbol, timeframe, a, True, stop_ms=b + tf_ms)
-            parts.append(pd.DataFrame([r for r in got if a <= r[0] <= b], columns=COLUMNS))
+            ASKED_GAPS[(key, a)] = now
+            got = [r for r in fetch_history(exchange, symbol, timeframe, a, True, stop_ms=b + tf_ms) if a <= r[0] <= b]
+            parts.append(pd.DataFrame(got, columns=COLUMNS))
+            if not got:                       # the exchange has nothing there either (an outage on its side)
+                confirm_gap(gkey, a, b, now, tf_ms, days * 86_400_000)
         # resume where we left off, re-checking the newest few saved candles (see RECHECK)
         since = int(old["timestamp"].max()) - (RECHECK - 1) * tf_ms
     else:

@@ -1404,7 +1404,8 @@ def run_data_check():
             names, loading, started = dict(cs["names"]), cs["loading"], bool(cs["stores"] or cs["candles"])
         if not started and loading:
             continue                                          # coin not followed this run
-        issues += dchk.check_candles(coin, frames, now_ms, loading=bool(loading))
+        gaps = {tf: dchk.known_gaps(C.COINS[coin]["symbol"], tf, fc.DATA_DIR) for tf in dchk.CHECK_TFS}
+        issues += dchk.check_candles(coin, frames, now_ms, loading=bool(loading), gaps=gaps)
         c1 = frames.get("1m")
         last = float(c1["close"].iloc[-1]) if c1 is not None and len(c1) else None
         issues += dchk.check_prices(coin, books, last if not loading else None, now_ms, names)

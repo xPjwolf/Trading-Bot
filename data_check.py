@@ -41,6 +41,16 @@ GAP_WINDOW = {"1m": 1, "5m": 7, "15m": 60, "30m": 60, "1h": 90, "4h": 180, "1d":
 CHECK_TFS = ["1m", "5m", "15m", "1h", "4h", "1d"]
 
 
+def known_gaps(symbol, tf, data_dir=None, exchange_id="coinbase"):
+    """Holes the exchange confirmed it has no candles for (written by fetch_candles to data/candle_gaps.json):
+    [(first_missing, last_missing)]."""
+    try:
+        rows = json.loads((Path(data_dir or HERE / "data") / "candle_gaps.json").read_text())
+        return [(int(r[0]), int(r[1])) for r in rows.get(f"{exchange_id} {symbol} {tf}", [])]
+    except Exception:
+        return []
+
+
 def _issue(out, coin, area, level, text):
     out.append(dict(coin=coin, area=area, level=level, text=text))
 
@@ -53,8 +63,10 @@ def _closed(df, tf, now_ms):
     return df[df["timestamp"] + TF_MS[tf] <= now_ms]
 
 
-def check_candles(coin, frames, now_ms, loading=False):
-    """frames: {timeframe: DataFrame[timestamp, open, high, low, close, volume]} (forming candle may be included)."""
+def check_candles(coin, frames, now_ms, loading=False, gaps=None):
+    """frames: {timeframe: DataFrame[timestamp, open, high, low, close, volume]} (forming candle may be included).
+    gaps: {timeframe: [(first_missing, last_missing)]} holes the exchange confirmed it has no candles for
+    (fetch_candles.known_gaps) - listed as an outage on the exchange's side, not as a problem."""
     out = []
     if loading:
         _issue(out, coin, "candles", "info", "still downloading history - checked next run")
@@ -102,6 +114,16 @@ def check_candles(coin, frames, now_ms, loading=False):
             expect = (end - start) // ms + 1
             if expect > 0:
                 miss = sorted(set(range(start, end + 1, ms)) - have)
+                known = [(a, b) for a, b in (gaps or {}).get(tf, [])]
+                outage = [t for t in miss if any(a <= t <= b for a, b in known)]
+                if outage:
+                    miss = [t for t in miss if not any(a <= t <= b for a, b in known)]
+                    where = ", ".join(f"{pd.to_datetime(a, unit='ms').strftime('%b %d %H:%M')}-"
+                                      f"{pd.to_datetime(b + ms, unit='ms').strftime('%H:%M')} UTC"
+                                      for a, b in known if any(a <= t <= b for t in outage))
+                    _issue(out, coin, "candles", "info",
+                           f"{tf}: {_plural(len(outage), 'candle')} Coinbase itself has no data for ({where}) - an outage "
+                           f"on the exchange's side, nothing to download")
                 if miss:
                     runs, run = [], 1
                     for a, b in zip(miss, miss[1:]):
@@ -376,7 +398,7 @@ def main(repair=False):
         if not frames:
             _issue(issues, coin, "candles", "info", "no saved candles yet")
             continue
-        found = check_candles(coin, frames, now_ms)
+        found = check_candles(coin, frames, now_ms, gaps={tf: known_gaps(C.COINS[coin]["symbol"], tf) for tf in CHECK_TFS})
         # saved files are only refreshed while the terminal runs, so "stopped updating" just means it's closed
         found = [i for i in found if "stopped updating" not in i["text"]]
         issues += found
