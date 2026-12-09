@@ -39,17 +39,17 @@ with sync_playwright() as p:
     pg.evaluate("localStorage.clear()")
     pg.goto(URL + '/journal'); pg.wait_for_timeout(3500)
     body = pg.inner_text('body')
-    check("dashboard: opens on Overview with the bot comparison table", 'Compare bots' in body and pg.locator('tr.cmp').count() == 8, pg.locator('tr.cmp').count())
+    check("dashboard: opens on Overview with the bot comparison table", 'Compare bots' in body and pg.locator('tr.cmp[data-k]').count() == 8, pg.locator('tr.cmp[data-k]').count())
     check("dashboard: the simple P&L chart is on Overview, one chip per bot", 'Profit & loss' in body and pg.locator('#pnlchips .chip').count() == 8)
     pg.locator('#pnlchips .chip').first.click(); pg.wait_for_timeout(300)
     check("dashboard: tapping a bot's chip hides it on the P&L chart", pg.locator('#pnlchips .chip.off').count() == 1)
     pg.locator('#pnlchips .chip').first.click(); pg.wait_for_timeout(300)
     pg.screenshot(path=str(OUT / 'dash_overview.png'))
-    pg.locator('tr.cmp').nth(2).click(); pg.wait_for_timeout(800)
+    pg.locator('tr.cmp[data-k]').nth(2).click(); pg.wait_for_timeout(800)
     check("dashboard: clicking a bot opens its detail with the activity log", 'Activity' in pg.inner_text('#sections')
           and pg.locator('#views button.on').inner_text() == 'Bot detail')
     for v, word in (('vs', 'The experiment at a glance'), ('exits', 'How trades ended'), ('signals', 'why some weren'),
-                    ('patterns', 'would have happened'), ('rules', 'settings version'), ('trades', 'Trades')):
+                    ('skipped', 'Skipped setups'), ('patterns', 'setups it skipped'), ('rules', 'settings version'), ('trades', 'Trades')):
         pg.click(f'#views button[data-v="{v}"]'); pg.wait_for_timeout(600)
         txt = pg.inner_text('#sections')
         check(f"dashboard: '{v}' tab shows its content", word in txt, txt[:80])

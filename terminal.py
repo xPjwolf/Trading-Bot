@@ -747,6 +747,46 @@ class PaperBot:
         self.gap = None
         return set()
 
+    def wick_exits(self, now, hold=()):
+        """Stops and targets also trigger on wicks. The live price is only looked at every couple of seconds (and it's
+        the order books' mid), so a quick spike through the stop or target in between used to go unnoticed. Every open
+        trade is checked against each 1-minute candle's high and low (Coinbase trades, the forming candle included)
+        from the minute after it opened. Each finished candle is checked once, with the stop/target the trade had
+        then; after a stop/target move, the minute it happened in is skipped (its earlier prices came before the move).
+        If one candle touched both, the stop counts (cautious, as everywhere else)."""
+        M = 60_000
+        coins = {strat.coin_of(p) for p in self.book.open} - set(hold)
+        for coin in coins:
+            with LOCK:
+                df = COIN[coin]["candles"].get("1m")
+            if df is None or not len(df):
+                continue
+            tail = df.tail(240)
+            ts = tail["timestamp"].to_numpy(dtype=np.int64)
+            hi, lo = tail["high"].to_numpy(dtype=float), tail["low"].to_numpy(dtype=float)
+            for p in [q for q in self.book.open if strat.coin_of(q) == coin]:
+                plan = (p["stop"], p["target"])
+                if p.get("wick_plan") != list(plan):      # new trade, or its stop/target just moved
+                    # from the minute after entry for a trade that just opened; a trade already open before this check
+                    # existed, or whose stop/target just moved, from now on (its earlier candles were judged differently)
+                    fresh = p.get("wick_plan") is None and not p.get("mgmt") and now - int(p["entry_time"]) < 120_000
+                    first = (int(p["entry_time"]) // M + 1) * M if fresh else (now // M + 1) * M
+                    p["wick_plan"], p["wick_to"] = list(plan), max(int(p.get("wick_to") or 0), first)
+                long = p["side"] == "long"
+                for t, h, l in zip(ts, hi, lo):
+                    if t < p["wick_to"]:
+                        continue
+                    done = t + M <= now                   # a finished minute (else: the one still forming)
+                    hit_stop = l <= p["stop"] if long else h >= p["stop"]
+                    hit_tgt = h >= p["target"] if long else l <= p["target"]
+                    if hit_stop or hit_tgt:
+                        when = min(int(t) + M, now)
+                        x = self.book.exit(p, p["stop"] if hit_stop else p["target"], when, "stop" if hit_stop else "target")
+                        x["wick"] = True                  # closed by a candle's wick, not the live price
+                        break
+                    if done:
+                        p["wick_to"] = int(t) + M
+
     def step(self):
         now = int(time.time() * 1000)
         prices = {c: self.price(c) for c in C.ORDER}
@@ -756,6 +796,8 @@ class PaperBot:
             for coin, px in prices.items():               # exits: each trade only watches its own coin's price
                 if px and coin not in hold:
                     self.book.on_price(now, px, coin)
+            self.wick_exits(now, hold)                    # ...and the 1m candles' highs/lows, so a quick wick through
+                                                          # the stop or target between price checks still counts
             for x in self.book.closed[before:]:
                 cx = strat.coin_of(x)
                 print(f"{time.strftime('%I:%M:%S %p')}  {self.name.upper()}: closed {cx} {x['setup']} {x['side']} "
@@ -1222,10 +1264,11 @@ def bot_settings(k, cfg):
 
 def journal_data(coin=None):
     raw = []
+    prices = {c: PaperBot.price(c) for c in C.ORDER}       # live prices, so open trades show what they're worth now
     for k, b in BOTS.items():
         with b.lock:                                      # copy under the lock; the maths happens outside it
             raw.append(dict(key=k, name=b.name, strat=STRAT_NAMES.get(k, ""), start=b.book.start, equity=b.book.equity,
-                            closed=list(b.book.closed), open=[dict(x) for x in b.book.open], cfg=b.cfg,
+                            closed=list(b.book.closed), open=b.open_with_pnl(prices), cfg=b.cfg,
                             events=list(b.events), funnel=json.loads(json.dumps(b.funnel)), rules_ver=b.rules_ver,
                             versions=dict(b.versions), enabled=b.enabled, settings=bot_settings(k, b.cfg),
                             control="b3" if k in CLONE_KEYS else None,
@@ -1985,9 +2028,9 @@ PAGE = r"""<!DOCTYPE html>
   .cki { display:grid; grid-template-columns:14px 1fr; gap:0 6px; padding:2px 0; font-size:10.5px; line-height:1.4; }
   .cki b { font-weight:700; } .cki .ok { color:var(--up); } .cki .no { color:var(--down); } .cki .wait { color:var(--faint); }
   .cki span { color:var(--text); } .cki em { grid-column:2; font-style:normal; color:var(--dim); font-family:var(--mono); font-size:10px; }
-  #botkpi { display:grid; grid-template-columns:repeat(4,1fr); gap:6px; padding:8px 10px 4px; }
+  #botkpi { display:grid; grid-template-columns:repeat(5,1fr); gap:6px; padding:8px 10px 4px; }
   #botkpi div { background:rgba(255,255,255,.025); border:1px solid var(--line); border-radius:8px; padding:5px 7px; }
-  #botkpi b { display:block; font:600 13px var(--mono); } #botkpi i { font-style:normal; font-size:9.5px; color:var(--faint); letter-spacing:.5px; text-transform:uppercase; }
+  #botkpi b { display:block; font:600 12px var(--mono); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; } #botkpi i { font-style:normal; font-size:9.5px; color:var(--faint); letter-spacing:.5px; text-transform:uppercase; }
   #botopen, #botlog { padding:2px 8px 6px; font:11px var(--mono); }
   .brow { display:grid; grid-template-columns: 54px 72px 1fr 62px; gap:6px; align-items:center; padding:3px 6px; border-radius:6px; }
   .brow:hover { background:rgba(255,255,255,.04); }
@@ -2098,7 +2141,7 @@ PAGE = r"""<!DOCTYPE html>
       <div style="padding:6px 10px 0"><span class="seg" id="bottabs"><button data-b="b3" title="Your strategy: reaction reversals + trend continuation (the control group)">Project <em id="bt_b3"></em></button><button data-b="b4" title="Project + Smart Exits: same entries, moves stop/target with 15m RSI, 1h/4h closes, delta and liquidity levels">Smart Exits <em id="bt_b4"></em></button><button data-b="b5" title="Project + Breakeven: same entries, stop to breakeven once in profit">Breakeven <em id="bt_b5"></em></button><button data-b="b6" title="Project + Trendlines: needs a 1h/4h trendline bounce or breakout">Trendlines <em id="bt_b6"></em></button><button data-b="b7" title="Project + Floors/Ceilings: only after a reaction at a 4h/daily floor or ceiling">Floors/Ceilings <em id="bt_b7"></em></button><button data-b="b8" title="Project + Learned Filter: same entries; its brain uses past taken + skipped setups to decide whether, where and how to enter and exit">Learned Filter <em id="bt_b8"></em></button><button data-b="b9" title="Project + AMD: Project's trade, entered only after a stop hunt (manipulation) and the turn (distribution); re-enters once after a hunted stop">AMD <em id="bt_b9"></em></button><button data-b="b2" title="VWAP mean reversion">VWAP Reversion <em id="bt_b2"></em></button></span></div>
       <div style="display:flex;align-items:center;gap:8px;padding:6px 10px 0"><span id="botstrat" style="font:600 10.5px var(--sans);color:var(--text);white-space:nowrap"></span><span id="botstatus" class="off">starting</span>
         <button class="tbtn" id="bottoggle" style="margin-left:auto">pause</button></div>
-      <div id="botkpi"><div><i>equity</i><b id="bk_eq">--</b></div><div><i>today</i><b id="bk_day">--</b></div>
+      <div id="botkpi"><div><i>equity</i><b id="bk_eq">--</b></div><div title="open trades at the live price, after the exit fee"><i>open P&amp;L</i><b id="bk_open">--</b></div><div><i>today</i><b id="bk_day">--</b></div>
         <div><i>win rate</i><b id="bk_wr">--</b></div><div><i>trades</i><b id="bk_n">--</b></div></div>
       <div id="botopen"></div>
       <div class="bsub" id="botchk_hdr" title="what this bot is looking for right now (as of the last 5m candle close)"><span><span class="car">▸</span> Looking for a trade<span id="botrange"></span></span><span id="botchk_when" style="letter-spacing:0;text-transform:none;font-weight:500"></span></div>
@@ -2939,8 +2982,10 @@ async function loadBot() {
   botsData = d;
   for (const k of Object.keys(BOT_PANEL)) {
     const x = d[k]; if (!x) continue;
-    const pct = (x.equity / x.start - 1) * 100;
+    const op = x.open.reduce((a, p) => a + (p.unrealized || 0), 0);       // open trades at the live price count too
+    const pct = ((x.equity + op) / x.start - 1) * 100;
     $('bt_' + k).textContent = `${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%`;
+    $('bt_' + k).title = `closed ${fmtUsd(x.equity - x.start)} · open ${x.open.length ? fmtUsd(op) : 'none'}`;
     $('bt_' + k).style.color = pct > 0 ? UP : pct < 0 ? DOWN : '';
   }
   renderBot(); drawBotOnChart(); drawBotShapes();
@@ -3003,6 +3048,10 @@ function renderBot() {
   const st = d.stats;
   $('bk_eq').textContent = '$' + d.equity.toLocaleString(undefined, { maximumFractionDigits: 0 });
   $('bk_eq').className = d.equity >= d.start ? 'up' : 'down';
+  const op = d.open.reduce((a, p) => a + (p.unrealized || 0), 0);
+  $('bk_open').textContent = d.open.length ? fmtUsd(op) : '--';
+  $('bk_open').className = d.open.length ? (op >= 0 ? 'up' : 'down') : '';
+  $('bk_eq').title = d.open.length ? `$${(d.equity + op).toLocaleString(undefined, { maximumFractionDigits: 0 })} counting open trades` : '';
   $('bk_day').textContent = fmtUsd(d.pnl_today); $('bk_day').className = d.pnl_today >= 0 ? 'up' : 'down';
   $('bk_wr').textContent = st.trades ? st.win_rate.toFixed(0) + '%' : '--';
   $('bk_n').textContent = st.trades;
