@@ -111,7 +111,21 @@ for key, r, _, _, _ in X.CLONES[2:4]:                 # the two copies with an e
     tag = "trendline" if key == "b6" else "htf_level"
     check(f"{r.NAME}: every entry records why the extra rule passed", all(s.reasons.get(tag) for s in sigs),
           sigs[0].reasons.get(tag) if sigs else None)
-    check(f"{r.NAME}: every entry still meets reward:risk after costs", all(s.rr >= r.CONFIG["min_rr"] - 1e-9 for s in sigs))
+    own = r.CONFIG["tl_min_rr" if key == "b6" else "fc_min_rr"]
+    check(f"{r.NAME}: every entry still meets its own reward:risk floor ({own:g}) after costs",
+          all(S.net_rr(s.entry, s.stop, s.target, r.CONFIG) >= own - 1e-9 for s in sigs))
+    what = "trendline" if key == "b6" else ("floor", "ceiling")
+    lvl_t = [s for s in sigs if "in front of the next" in s.reasons.get("target", "")]
+    check(f"{r.NAME}: targets are the next {'trendline' if key == 'b6' else 'floor/ceiling'} ahead (most entries)",
+          len(lvl_t) >= len(sigs) / 2, f"{len(lvl_t)} of {len(sigs)}: {sigs[0].reasons.get('target') if sigs else ''}")
+    rrs = [S.net_rr(s.entry, s.stop, s.target, r.CONFIG) for s in sigs]
+    check(f"{r.NAME}: reward:risk comes from the levels, not a set number (not all 1.5-2R)",
+          any(x < P.CONFIG["min_rr"] or x > P.CONFIG["default_rr"] + 0.05 for x in rrs), [round(x, 2) for x in rrs[:8]])
+    st = [s for s in sigs if s.setup == "REVERSAL"]
+    check(f"{r.NAME}: reversal stops sit beyond the {'line' if key == 'b6' else 'level'} the trade reacted off",
+          all("beyond the" in s.reasons.get("stop", "") for s in st) and
+          sum(1 for s in st if ("trendline" if key == "b6" else ("floor" if s.side == "long" else "ceiling")) in s.reasons["stop"]) >= len(st) / 2,
+          st[0].reasons.get("stop") if st else None)
     # no look-ahead
     cut_t = int(ctx.t5[a0 + 1800])
     full, cut = ctx_of(r.Context, r.CONFIG), ctx_of(r.Context, r.CONFIG, upto=cut_t)
