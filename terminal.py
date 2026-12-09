@@ -821,6 +821,8 @@ class PaperBot:
             try:
                 self.memory.step(self.candles_1m, now)    # follow the shadow trades (at most every 20s)
                 self.decisions.step(self.candles_1m, now) # ...and both paths of every in-trade decision
+                if self.brain is not None:
+                    self.brain.keep_fresh(now)            # what it knows is loaded from disk right after a start
             except Exception:
                 traceback.print_exc()
             changed = self.check_waiting(now, prices) if self.waiting else False

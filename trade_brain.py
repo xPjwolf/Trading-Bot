@@ -30,6 +30,7 @@ ESTIMATE - each trade it takes carries the estimate it made at entry (chance of 
 """
 
 import json
+import time
 import math
 import warnings
 
@@ -91,8 +92,21 @@ class Brain:
             try:
                 d = json.loads(path.read_text(encoding="utf-8"))
                 self.diary, self.beliefs = d.get("diary", []), d.get("beliefs", {})
-            except (FileNotFoundError, ValueError):
+                self.stats.update({k: int(v) for k, v in (d.get("stats") or {}).items() if k in self.stats})
+            except (FileNotFoundError, ValueError, AttributeError, TypeError):
                 pass
+        self._last_ref, self._saved_stats = 0.0, dict(self.stats)
+
+    def keep_fresh(self, now, every_s=30):
+        """Re-read the memory files' outcomes at most every `every_s` seconds - so what it knows (and the Brain tab)
+        is there right after a restart, not only once the next setup shows up - and keep its counters on disk."""
+        if time.time() - self._last_ref < every_s:
+            return False
+        self._last_ref = time.time()
+        self.refresh(now)
+        if self.stats != self._saved_stats:
+            self._save_diary()
+        return True
 
     # ---------- the memory, as numbers ----------
     def _finished_cached(self):
@@ -221,8 +235,9 @@ class Brain:
             try:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 tmp = self.path.with_suffix(".tmp")
-                tmp.write_text(json.dumps(dict(diary=self.diary, beliefs=self.beliefs)), encoding="utf-8")
+                tmp.write_text(json.dumps(dict(diary=self.diary, beliefs=self.beliefs, stats=self.stats)), encoding="utf-8")
                 tmp.replace(self.path)
+                self._saved_stats = dict(self.stats)
             except OSError:
                 pass
 

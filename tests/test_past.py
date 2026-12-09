@@ -108,4 +108,27 @@ check("next start: nothing studied twice", not any(T.study_past(bots, wait_s=1).
 check("Project still has no brain (control group)", bots["b3"].brain is None)
 src = open(_setup.ROOT / "terminal.py").read()
 check("runs in the background on start", "threading.Thread(target=study_past" in src)
+
+# ---------- keeps what it knows through a restart (the Brain tab showed 0 until the next setup came along) ----------
+T.HERE = Path(tempfile.mkdtemp())
+paper = T.HERE / "data" / "paper"; paper.mkdir(parents=True)
+def done_row(k, res):
+    return dict(coin="BTC", setup="REVERSAL", side="long", time=T0R + k * H, start=T0R + k * H, entry=100.0, stop=99.0, target=102.0,
+                result=res, r=1.68 if res == "target" else -1.0, exit_time=T0R + k * H + H, skip_kind="taken", features={"trend": "with"})
+T0R = int(time.time() * 1000) - 400 * H
+(paper / "project_learned_filter_account_shadows.jsonl").write_text("".join(json.dumps(done_row(k, "stop" if k % 3 else "target")) + "\n" for k in range(20)))
+(paper / "project_account_shadows.jsonl").write_text("".join(json.dumps(done_row(k + 100, "target")) + "\n" for k in range(15)))
+(paper / "project_learned_filter_account_history.jsonl").write_text("".join(json.dumps(dict(done_row(k + 200, "stop"), source="history")) + "\n" for k in range(10)))
+b2 = T.make_bots()
+lf2 = b2["b8"]
+check("before: right after a start nothing is loaded into the brain yet (the old bug)", lf2.brain.summary()["memory"] == 0)
+lf2.brain.keep_fresh(int(time.time() * 1000))
+check("after a restart its memory is read back from disk straight away: own + Project's + past trades", lf2.brain.summary()["memory"] == 45,
+      lf2.brain.summary()["memory"])
+check("...and only re-read every 30s (cheap)", lf2.brain.keep_fresh(int(time.time() * 1000)) is False)
+lf2.brain.stats["skipped"] = 7
+lf2.brain._last_ref = 0; lf2.brain.keep_fresh(int(time.time() * 1000))
+b3_ = T.make_bots()
+check("its counters (setups skipped) survive a restart too", b3_["b8"].brain.stats["skipped"] == 7)
+check("the bot loop keeps it fresh", "self.brain.keep_fresh(now)" in src)
 print(f"\n{sum(R)}/{len(R)} passed")
