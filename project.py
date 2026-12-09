@@ -17,7 +17,7 @@ HOW IT FINDS TRADES
      + 15m RSI turning at least as fast as learned (rsi_timing.py - incl. range mode)
      + futures delta on that 5m candle agrees (negative for shorts, positive for longs)
      + reward:risk >= 0.45 after costs (stop beyond the reaction's extreme; target the nearest 1h-or-higher swing or
-       session level on the other side, at most 2R)
+       session level on the other side, at most 2R) - NOW: target = 1:1 after costs (default_rr, target_at_levels off)
      A watch ends if price CLOSES beyond the level/zone, or after the learned waiting time (how many 15m candles
      reversals usually take), or once it has produced an entry.
 
@@ -25,7 +25,7 @@ HOW IT FINDS TRADES
      downtrend), a continuation watch starts alongside it. If no reversal entry happens and price corrects
      (moves at least 1 x the 1h ATR away from the reaction's extreme), the bot looks for an entry WITH the trend:
        trend still the same + 5m candle closes in the trend direction + learned RSI turn + delta agrees
-     + reward:risk >= 0.45 (stop beyond the correction's extreme, target back at the reaction's extreme, max 2R).
+     + reward:risk >= 0.45 (stop beyond the correction's extreme, target back at the reaction's extreme, max 2R) - NOW: 1:1 after costs.
      It's cancelled if the reversal entry was taken, if price closes beyond the reaction level before correcting,
      if price makes a new extreme after the correction, or after 12 hours.
 
@@ -65,6 +65,8 @@ CONFIG = dict(
     stop_buffer_pct=0.0111,      # stop this % beyond the reaction's extreme ($10 on BTC at $90k)
     target_buffer_pct=0.0111,    # target this % in front of the level
     max_open=4,                  # one account trades BTC, ETH, SOL and ZEC: up to 4 trades open at once
+    default_rr=1.0,              # the target: 1:1 reward:risk after fees and slippage (was the nearest 1h+ level, max 2R)
+    target_at_levels=False,      # True = stop short of a nearer 1h+ level / the reaction's extreme instead (the old way)
     min_rr=0.45,                 # reward:risk isn't a reason to enter: the target is the level the setup aims for, and
                                  # the trade only has to pay at least 0.45R after fees and slippage (was 1.5)
 )
@@ -281,10 +283,13 @@ class Context(base.Context):
 
     # ---------- entries + checklist (one pass, so they always agree) ----------
     def _target(self, i, side, c, stop):
-        """Nearest 1h-or-higher swing / session level on the other side, max 2R. 15m swings are left out as targets:
-        there's nearly always a small one just beyond price, which would make every reversal fail reward:risk."""
+        """1:1 after costs (default_rr). With target_at_levels on: the nearest 1h-or-higher swing / session level on the
+        other side if that's closer. 15m swings are left out as targets: there's nearly always a small one just beyond
+        price, which would make every reversal fail reward:risk."""
         cfg = self.cfg
         cost = base.round_trip_cost(c, cfg)
+        if not cfg.get("target_at_levels", True):
+            return c - cfg["default_rr"] * (stop - c + cost) - cost if side == "short" else c + cfg["default_rr"] * (c - stop + cost) + cost
         highs, lows = self.levels_at(i)
         highs = [x for x in highs if not x[1].startswith("15m")]
         lows = [x for x in lows if not x[1].startswith("15m")]
@@ -346,7 +351,10 @@ class Context(base.Context):
             cost = base.round_trip_cost(c, cfg)
             back = w["peak"] - self.tbuf(c) if side == "long" else w["peak"] + self.tbuf(c)
             dflt = c + cfg["default_rr"] * (c - stop + cost) + cost if side == "long" else c - cfg["default_rr"] * (stop - c + cost) - cost
-            target = min(back, dflt) if side == "long" else max(back, dflt)
+            if not cfg.get("target_at_levels", True):
+                target = dflt
+            else:
+                target = min(back, dflt) if side == "long" else max(back, dflt)
         rr = base.net_rr(float(c), float(stop), float(target), cfg)
         good = (stop > c and target < c) if short else (stop < c and target > c)
         checks.append(_chk(f"Reward:risk >= {cfg['min_rr']} after costs", good and rr >= cfg["min_rr"],

@@ -26,13 +26,24 @@ check("Project and its copies need only 0.45R after costs (was 1.5)", P.CONFIG["
 check("VWAP needs only 0.45R (was 1.2)", V.CONFIG["min_rr"] == 0.45)
 check("Trendlines / Floors level plans: 0.45R floor (was 1.0)", X.TREND.CONFIG["tl_min_rr"] == 0.45 and X.FLOOR.CONFIG["fc_min_rr"] == 0.45)
 check("Smart Exits never pulls a target closer than 0.45R either", X.SMART.CONFIG["se_min_pull_r"] == 0.45)
-check("targets still come from each bot's levels (Project's 2R level cap is unchanged)", P.CONFIG["default_rr"] == 2.0)
+check("Project's target is 1:1 after costs", P.CONFIG["default_rr"] == 1.0 and not P.CONFIG["target_at_levels"])
 b = S.Book(10_000.0, cfg, P.SETUPS)
 s05 = S.Signal("REVERSAL", "long", 0, 100.0, 99.0, 100.0 + 0.7, {})
 check("a trade paying well under 1R after costs can now be entered", S.net_rr(100.0, 99.0, 100.7, cfg) < 1.0 and b.enter(s05, 100.0, 0, "BTC") is not None,
       round(S.net_rr(100.0, 99.0, 100.7, cfg), 2))
 s03 = S.Signal("REVERSAL", "long", 0, 100.0, 99.0, 100.4, {})
 check("...but under 0.45R after costs is still refused", S.Book(10_000.0, cfg, P.SETUPS).enter(s03, 100.0, 0, "BTC") is None)
+
+import numpy as np, backtest as B
+class Gate3:
+    def wait_window(self, t): return 60 * 60_000
+    def check(self, t, side, price=None): return (t // 300_000) % 3 == 0, {"mode": "normal", "15m_rsi": "stub"}
+c5, c15, c1h, c4h = (B.load_candles(tf) for tf in ("5m", "15m", "1h", "4h"))
+rng = np.random.default_rng(7)
+pc = P.Context(c5, c15, c1h, c4h, delta={int(t): float(rng.normal(0, 30)) for t in c5.timestamp}, timing=Gate3(), armed={}, cfg=P.CONFIG)
+psig = [s for i in range(len(c5) - 1500, len(c5)) for s in pc.evaluate(i)]
+check("Project's entries all aim for exactly 1:1 after costs", psig and all(abs(S.net_rr(s.entry, s.stop, s.target, cfg) - 1.0) < 1e-6 for s in psig),
+      (len(psig), sorted({round(S.net_rr(s.entry, s.stop, s.target, cfg), 3) for s in psig})[:5]))
 
 # ---------- the comparison itself ----------
 f = dict(trend="with", rsi5_against=32, delta_strength=1.1, rr=1.68, hour_utc=5)
