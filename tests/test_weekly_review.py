@@ -100,6 +100,72 @@ check("due: never before the first scheduled week (Monday Dec 14 2026), even if 
 check("due: already written for that week -> not again", not W.due(root, mon + timedelta(hours=1)))
 check("due: a week with no report yet -> runs (also catches up if the PC was off Monday)", W.due(root, datetime(2026, 12, 23, 9, 0)))
 
+# ---------- exits: replayed minute by minute on saved 1m candles ----------
+import pandas as pd, trade_memory as M, trade_brain as TB, coins as C, fetch_candles as FC
+root2 = Path(tempfile.mkdtemp()); paper2 = root2 / "data" / "paper"; paper2.mkdir(parents=True)
+M1 = 60_000
+t_first, t_last = w0 - 40 * 24 * H, w1 + 24 * H
+ts = np.arange(t_first, t_last, M1, dtype=np.int64)
+px = np.full(len(ts), 100.0)
+def shape(t0, peak):
+    """from t0: 50 minutes up to `peak`, then 60 minutes down to 98.5 (through the stop at 99) - unless the target came first"""
+    a = int((t0 - t_first) // M1)
+    px[a:a + 50] = np.linspace(100.0, peak, 50)
+    px[a + 50:a + 110] = np.linspace(peak, 98.5, 60)
+setups = []                                              # (start, peak, trend, setup, rsi)
+for i in range(400):                                     # before the week: never got far (+0.3R), then the stop
+    setups.append((w0 - 35 * 24 * H + i * 2 * H, 100.3, "against" if i % 2 else "with", "REVERSAL" if i % 2 else "CONTINUATION", 60))
+for i in range(80):                                      # the week: reversals against the trend reach +1R then give it all back;
+    win = i % 4 == 0                                     # continuations with the trend go on to the target
+    setups.append((w0 + i * 2 * H + 10 * M1, 102.5 if win else 101.0, "with" if win else "against",
+                   "CONTINUATION" if win else "REVERSAL", 40))
+for t0, peak, *_ in setups:
+    shape(t0, peak)
+df = pd.DataFrame(dict(timestamp=ts, open=px, high=px, low=px, close=px, volume=1.0))
+df.to_parquet(root2 / "data" / FC.file_for("coinbase", C.COINS["BTC"]["symbol"], "1m").name)
+rows = []
+for k, (t0, peak, trend, kind_, rsi) in enumerate(setups):
+    sh = dict(coin="BTC", setup=kind_, side="long", time=int(t0), start=int(t0), entry=100.0, stop=99.0, target=102.0,
+              skip_kind="taken" if k % 2 else "max_open", features=dict(trend=trend, rsi5_against=rsi, rr=1.68, delta_strength=1.0, volume_ratio=1.0, volatility=1.0, hour_utc=int(t0 // H) % 24))
+    M.follow(sh, df, cfg, t_last)
+    rows.append(sh)
+(paper2 / "project_smart_exits_account_shadows.jsonl").write_text("".join(json.dumps(x) + "\n" for x in rows), encoding="utf-8")
+c = W.load_candles(root2)
+wk = [x for x in rows if x["time"] >= w0]
+check("exits: candles read from the saved 1m file; each setup's 5m closes from +0.5R until it ended",
+      "BTC" in c and W.exit_points(wk[0], c) and all(t % (5 * M1) == 0 and t < wk[0]["exit_time"] for t, _ in W.exit_points(wk[0], c))
+      and all((p - 100.0) >= TB.EXIT_MIN_R for _, p in W.exit_points(wk[0], c)), W.exit_points(wk[0], c)[:3])
+check("exits: no candles for a coin -> that setup isn't replayed (kept at its plain outcome, and counted)",
+      W.exit_points(dict(wk[0], coin="ZEC"), c) is None)
+src2 = W.load_sources(paper2, W.bot_list())["b4"]
+eb = W.make_brain("brain", cfg, src2["own"], src2["others"], w1, drop=(w0, w0 + 24 * H))
+same, n_pts = True, 0
+for x in wk:
+    pos = dict(coin="BTC", setup=x["setup"], side=x["side"], entry=x["entry"], stop=x["stop"], orig_stop=x["stop"],
+               target=x["target"], features=x["features"])
+    first = next(((t, p_) for t, p_ in W.exit_points(x, c) if eb.exit_check(pos, p_, w1)), None)
+    n_pts += len(W.exit_points(x, c))
+    mine = W.exit_with(eb, x, W.exit_points(x, c), cfg, w1)
+    same &= (mine[1] == (first is not None)) and (first is None or abs(mine[0] - M.r_at(x, first[1], cfg)) < 1e-12)
+check("exits: the replay asks exactly the live question (same answers as Brain.exit_check at every 5m close)", same and n_pts > 300, n_pts)
+r2 = W.run(root2, "2026-12-14", say=lambda *_: None, pause=0)
+e4 = {b["key"]: b for b in r2["bots"]}["b4"]
+ex = e4["exits"]
+check("exits: start-of-week brain had never seen a +1R give-back, so it held everything", ex["arms"]["start"]["banked"] == 0, ex["arms"]["start"])
+check("exits: end-of-week brain (fair) learned to bank the give-backs", ex["arms"]["end_fair"]["banked"] >= 20
+      and ex["arms"]["end_fair"]["total_r"] > ex["arms"]["start"]["total_r"], ex["arms"]["end_fair"])
+check("exits: verdict smarter beyond luck, gain in R", e4["exit_verdict"] == "smarter, beyond luck" and ex["improvement"]["total"] > 10,
+      (e4["exit_verdict"], round(ex["improvement"]["total"], 1)))
+banked = [x for x in e4["list"] if x["exit_end"] is not None]
+check("exits: a banked setup closes at the 5m close after costs (the same maths as a real trade)",
+      banked and all(0.3 < x["exit_end"] < 1.0 and x["result"] == "stop" for x in banked[:10]), [x["exit_end"] for x in banked[:3]])
+check("exits: winners that went on to the target aren't cut short", all(x["exit_end"] is None for x in e4["list"] if x["result"] == "target"))
+check("exits: entries and exits together: a skipped setup counts 0, a taken one its exit-replayed R",
+      e4["arms"]["end_fair"]["taken"] == 0 and e4["both"]["totals"]["end_fair"] == 0.0 and abs(e4["both"]["rules_plain"] - sum(x["r"] for x in e4["list"])) < 0.05,
+      e4["both"])
+pg2 = (root2 / "data" / "weekly_review" / "2026-12-14.html").read_text(encoding="utf-8")
+check("the page shows the exit test", "Exits:" in pg2 and "banked" in pg2 and "Whose exits" in pg2)
+
 # the terminal's side: a separate low-priority process, and the /weekly page
 import subprocess, sys, terminal as T
 r = subprocess.run([sys.executable, str(_setup.ROOT / "weekly_review.py"), "--root", str(root), "--week-end", "2026-12-14", "--quiet"],

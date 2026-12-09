@@ -13,8 +13,11 @@ THE QUESTION
   Score: a taken setup earns its plain outcome in R (after costs), a skipped one earns 0. "Got smarter" = the fair
   end-of-week brain beats the start-of-week brain on the same setups, clearly beyond luck (99% range above 0).
 
-  It only replays take/skip decisions. Exits, and the Learned Filter's entry/stop/target placement, need the candle
-  path and are not replayed here (the bot's own memory already tests those on every trade).
+  EXITS: every setup is also played minute by minute on the saved 1m candles (data/coinbase_<coin>_1m.parquet), as if
+  taken, and on each 5m close it was still open each brain is asked the live question (Brain.exit_check: bank the profit
+  now?). Banked = closed at that close after costs; otherwise its plain outcome. Same arms, same fair leave-one-day-out
+  rule, same verdict. Not replayed: the Learned Filter's extra stop/target moves from other bots' decision logs, and its
+  entry placement (those already get scored on every decision in the decision log).
 
 WHAT SUPPORTED / WENT AGAINST EACH SETUP
   For each setup: the conditions it had (trend, delta, RSI, session...) and how that group of setups has done in the
@@ -146,6 +149,87 @@ def decide(brain, x, now):
     return bool(ok), why
 
 
+M1 = 60_000
+M5 = 5 * M1
+
+
+def load_candles(root, coins=None):
+    """coin -> (1m timestamps, closes) from the saved candle files (read only), or nothing for a coin without them."""
+    import pandas as pd
+    import coins as C
+    import fetch_candles as fc
+    out = {}
+    for coin in (coins or C.COINS):
+        try:
+            name = fc.file_for("coinbase", C.COINS[coin]["symbol"], "1m").name
+            df = pd.read_parquet(Path(root) / "data" / name, columns=["timestamp", "close"])
+            df = df.sort_values("timestamp").drop_duplicates("timestamp")
+            out[coin] = (df["timestamp"].to_numpy(dtype=np.int64), df["close"].to_numpy(dtype=float))
+        except Exception:
+            pass
+    return out
+
+
+def exit_points(x, candles):
+    """The 5m closes while setup x was still open (before its plain outcome): [(time, price)], or None without candles.
+    Only the moments at least EXIT_MIN_R in profit are kept - the brain never banks a profit below that."""
+    c = candles.get(x.get("coin", "BTC"))
+    if c is None:
+        return None
+    ts, cl = c
+    start, end = int(x.get("start") or x["time"]), int(x.get("exit_time") or 0)
+    if not len(ts) or ts[0] > start or ts[-1] + M1 < end:
+        return None                                       # the candles don't cover this setup's whole life
+    a, b = np.searchsorted(ts, start, side="left"), np.searchsorted(ts, end - M1, side="left")
+    t_end = ts[a:b] + M1                                  # each candle's close time; the one that hit stop/target is left out
+    px = cl[a:b]
+    keep = (t_end % M5) == 0
+    risk = abs(float(x["entry"]) - float(x["stop"]))
+    if risk <= 0:
+        return []
+    s = 1 if x["side"] == "long" else -1
+    m = s * (px - float(x["entry"])) / risk
+    keep &= m >= tbrain.EXIT_MIN_R
+    return list(zip(t_end[keep].tolist(), px[keep].tolist()))
+
+
+def exit_with(brain, x, points, cfg, asked_at):
+    """(R, banked?, reason): the setup played with this brain's exit check on each 5m close it was open.
+    The same question as the live Brain.exit_check (tested to give identical answers), asked of the brain as it was at
+    `asked_at`; the similar past setups depend only on the setup, so they're looked up once, not at every 5m close."""
+    r0 = float(x["r"])
+    feats = x.get("features") or {}
+    if not points or not feats:
+        return r0, False, ""
+    brain.refresh(asked_at)
+    if len(brain.rows) < tbrain.MIN_MEMORY:
+        return r0, False, ""
+    entry, risk = float(x["entry"]), abs(float(x["entry"]) - float(x["stop"]))
+    if risk <= 0:
+        return r0, False, ""
+    s = 1 if x["side"] == "long" else -1
+    idx = brain.similar(x.get("coin", "BTC"), x["setup"], x["side"], feats, k=4 * tbrain.K)
+    best = brain.best_r[idx]
+    for t, px in points:
+        if not px:
+            continue
+        m = s * (px - entry) / risk
+        if m < tbrain.EXIT_MIN_R:
+            continue
+        got = idx[best >= m]
+        if len(got) < tbrain.MIN_SIMILAR:
+            continue
+        w = brain.w[got]
+        W = float(w.sum())
+        k_stop = float(w[brain.res[got] == "stop"].sum())
+        lo, _ = tbrain.wilson(k_stop, W)
+        if lo > 0.5:
+            return (float(tmem.r_at(x, px, cfg)), True,
+                    f"the brain banked +{m:.1f}R: of {len(got)} similar past setups that got this far, "
+                    f"{k_stop / W:.0%} still ended at the stop")
+    return r0, False, ""
+
+
 def factors(report, x):
     """(supporting, against): the setup's condition groups with how they've done in memory, best/worst first."""
     sup, against = [], []
@@ -210,8 +294,8 @@ def arm_stats(takes, rs):
                 avoided_r=float(rs[~takes].sum()) if len(rs) - n_take else 0.0)
 
 
-def review_bot(key, name, cfg, kind, src, w0, w1, pause=0.0):
-    """Replays one bot's week. w0/w1: week start/end (ms)."""
+def review_bot(key, name, cfg, kind, src, w0, w1, pause=0.0, candles=None):
+    """Replays one bot's week. w0/w1: week start/end (ms). candles: coin -> 1m (timestamps, closes) for the exit replay."""
     week = sorted((x for x in src["own"] if w0 <= int(x["time"]) < w1 and x.get("result") in ("target", "stop", "time")),
                   key=lambda x: int(x["time"]))
     out = dict(key=key, name=name, setups=len(week), taken_live=sum(x.get("skip_kind") == "taken" for x in week))
@@ -222,12 +306,16 @@ def review_bot(key, name, cfg, kind, src, w0, w1, pause=0.0):
     days = [(w0 + d * DAY, w0 + (d + 1) * DAY) for d in range(7)]
 
     own, oth = src["own"], src["others"]
+    pts = [exit_points(x, candles or {}) for x in week]
+    ex = {k: [None] * len(week) for k in ("start", "during", "end_fair", "end_peek")}
     start = make_brain(kind, cfg, own, oth, w0)
     start_calls = [decide(start, x, w0) for x in week]
+    ex["start"] = [exit_with(start, x, p, cfg, w0) for x, p in zip(week, pts)]
     out["memory_start"] = len(start.rows)
     time.sleep(pause)
     end = make_brain(kind, cfg, own, oth, w1, reuse=start)
     peek_calls = [decide(end, x, w1) for x in week]
+    ex["end_peek"] = [exit_with(end, x, p, cfg, w1) for x, p in zip(week, pts)]
     out["memory_end"] = len(end.rows)
 
     during_calls, fair_calls = [None] * len(week), [None] * len(week)
@@ -238,10 +326,12 @@ def review_bot(key, name, cfg, kind, src, w0, w1, pause=0.0):
         b = make_brain(kind, cfg, own, oth, d0, reuse=end)
         for i in idx:
             during_calls[i] = decide(b, week[i], d0)
+            ex["during"][i] = exit_with(b, week[i], pts[i], cfg, d0)
         time.sleep(pause)
         fb = make_brain(kind, cfg, own, oth, w1, drop=(d0, d1), reuse=end)
         for i in idx:
             fair_calls[i] = decide(fb, week[i], w1)
+            ex["end_fair"][i] = exit_with(fb, week[i], pts[i], cfg, w1)
         time.sleep(pause)
 
     rep0, rep1 = (start.report or {}), (end.report or {})
@@ -263,15 +353,38 @@ def review_bot(key, name, cfg, kind, src, w0, w1, pause=0.0):
     out["vs_rules"] = paired(score["rules"], score["end_fair"])
     out["verdict"] = out["improvement"]["verdict"]
 
+    # exits: every setup played as if taken, with each brain's "bank the profit now?" check on each 5m close
+    exr = {k: [e[0] for e in v] for k, v in ex.items()}
+    out["exits"] = dict(
+        covered=sum(p is not None for p in pts), no_candles=sum(p is None for p in pts),
+        reached=sum(bool(p) for p in pts),                # setups that got at least +0.5R before ending (the only ones it can bank)
+        arms={k: dict(banked=sum(e[1] for e in v), total_r=float(sum(exr[k])),
+                      vs_plain=float(sum(exr[k]) - sum(rs))) for k, v in ex.items()},
+        improvement=paired(exr["start"], exr["end_fair"]),
+        vs_plain=paired(rs, exr["end_fair"]),
+        vs_during=paired(exr["during"], exr["end_fair"]))
+    out["exit_verdict"] = out["exits"]["improvement"]["verdict"]
+    # both together: what the setups made with each brain deciding the entry AND the exit
+    both = {k: [er if t else 0.0 for t, er in zip(take[k], exr[k])] for k in ("start", "during", "end_fair", "end_peek")}
+    out["both"] = dict(totals={k: float(sum(v)) for k, v in both.items()}, rules_plain=float(sum(rs)),
+                       improvement=paired(both["start"], both["end_fair"]))
+
     lst = []
     for i, x in enumerate(week):
         sup, ag = factors(rep1, x)
         lst.append(dict(time=int(x["time"]), coin=x.get("coin", "BTC"), setup=x["setup"], side=x["side"],
                         live=x.get("skip_kind"), result=x["result"], r=round(rs[i], 3),
                         start=start_calls[i][0], during=during_calls[i][0], end=fair_calls[i][0],
-                        end_why=fair_calls[i][1], supporting=sup, against=ag))
+                        end_why=fair_calls[i][1], supporting=sup, against=ag,
+                        exit_start=_ex(ex["start"][i]), exit_end=_ex(ex["end_fair"][i]),
+                        exit_why=ex["end_fair"][i][2] or ex["start"][i][2]))
     out["list"] = lst
     return out
+
+
+def _ex(e):
+    """An exit replay result for the setup list: the R if a brain banked it early, else None (it ran to its plan)."""
+    return round(e[0], 3) if e[1] else None
 
 
 def week_bounds(week_end=None):
@@ -292,16 +405,18 @@ def run(root=None, week_end=None, say=print, pause=0.2):
     bots = bot_list()
     t_start = time.time()
     srcs = load_sources(paper, bots)
+    candles = load_candles(root)
     results = []
     for k, name, _, cfg, kind in bots:
         try:
-            res = review_bot(k, name, cfg, kind, srcs[k], w0, w1, pause=pause)
+            res = review_bot(k, name, cfg, kind, srcs[k], w0, w1, pause=pause, candles=candles)
         except Exception as e:                            # one bot's problem never stops the others
             res = dict(key=k, name=name, setups=0, verdict=f"couldn't review: {type(e).__name__}: {e}")
         results.append(res)
         imp = res.get("improvement")
         say(f"  {name}: {res['setups']} setups - {res['verdict']}"
-            + (f" ({imp['total']:+.2f}R over the week's setups)" if imp and imp["n"] else ""))
+            + (f" ({imp['total']:+.2f}R over the week's setups)" if imp and imp["n"] else "")
+            + (f"; exits: {res['exit_verdict']} ({res['exits']['improvement']['total']:+.2f}R)" if res.get("exits") else ""))
     rep = dict(week_start=w0, week_end=w1, made=int(time.time() * 1000), took_s=round(time.time() - t_start, 1),
                bots=results)
     out = root / "data" / "weekly_review"
@@ -311,7 +426,8 @@ def run(root=None, week_end=None, say=print, pause=0.2):
     _write(out / f"{stem}.html", page(rep))
     _write(out / "latest.json", json.dumps(dict(week_end=w1, file=f"{stem}.html", made=rep["made"],
                                                 summary=[dict(key=b["key"], name=b["name"], verdict=b["verdict"],
-                                                              setups=b["setups"]) for b in results])))
+                                                              exit_verdict=b.get("exit_verdict"), setups=b["setups"])
+                                                         for b in results])))
     say(f"  weekly review written: data/weekly_review/{stem}.html ({rep['took_s']}s)")
     return rep
 
@@ -361,15 +477,21 @@ th{{color:#8a939e;font-weight:500}} .good{{color:#4cc38a}} .bad{{color:#e5675f}}
 <div class="muted">{e(d0)} – {e(d1)} · made {e(datetime.fromtimestamp(rep['made'] / 1000).strftime('%a %b %d %I:%M %p'))} · took {rep['took_s']}s</div>
 <div class="box">Each bot's setups from the week (taken or not) are replayed through its brain as it was at the start of the week,
 as it was during the week, and as it is now. Taken = the setup's plain outcome in R after costs; skipped = 0.
-The fair end-of-week brain never judges a day whose answers it learned from. "Smarter" needs the gain's 99% range above 0.
-Only take/skip calls are replayed, not exits.</div>
-<table><tr><th>Bot</th><th>Setups</th><th>Start → end (fair)</th><th>Verdict</th></tr>"""]
+The fair end-of-week brain never judges a day whose answers it learned from. "Smarter" needs the gain's 99% range above 0.<br>
+<b>Exits:</b> every setup is also played minute by minute on the saved 1m candles, as if taken, and on each 5-minute close
+each brain is asked the live question "bank the profit now?" (only from +0.5R). Banked = closed there after costs; otherwise
+it runs to its stop, target or time limit.</div>
+<div class="wrap"><table><tr><th>Bot</th><th>Setups</th><th>Entries: start → end</th><th>Entries verdict</th>
+<th>Exits: start → end</th><th>Exits verdict</th></tr>"""]
+    cls = lambda v: "good" if "smarter" in (v or "") else "bad" if "worse" in (v or "") else "muted"
     for b in rep["bots"]:
         imp = b.get("improvement") or {}
-        cls = "good" if "smarter" in b["verdict"] else "bad" if "worse" in b["verdict"] else "muted"
+        ei = (b.get("exits") or {}).get("improvement") or {}
         parts.append(f"<tr><td>{e(b['name'])}</td><td>{b['setups']}</td><td>{_r(imp.get('total')) if imp.get('n') else '–'}</td>"
-                     f"<td class='{cls}'>{e(b['verdict'])}</td></tr>")
-    parts.append("</table>")
+                     f"<td class='{cls(b['verdict'])}'>{e(b['verdict'])}</td>"
+                     f"<td>{_r(ei.get('total')) if ei.get('n') else '–'}</td>"
+                     f"<td class='{cls(b.get('exit_verdict'))}'>{e(b.get('exit_verdict') or '–')}</td></tr>")
+    parts.append("</table></div>")
     for b in rep["bots"]:
         parts.append(f"<h2>{e(b['name'])}</h2>")
         if "arms" not in b:
@@ -390,11 +512,30 @@ Only take/skip calls are replayed, not exits.</div>
             parts.append(f"<tr><td>{e(label)}</td><td>{a['taken']}</td><td>{a['skipped']}</td><td>{_r(a['total_r'])}</td>"
                          f"<td>{_r(a['avg_r'])}</td><td>{_pct(a['right_calls'])}</td><td>{_r(a['avoided_r'])}</td></tr>")
         parts.append("</table>")
+        x_ = b.get("exits")
+        if x_:
+            ei = x_["improvement"]
+            rng = f" (likely {_r(ei['lo'])} to {_r(ei['hi'])} per setup)" if ei.get("lo") is not None else ""
+            parts.append(f"<div class='box'><b>Exits: {e(b['exit_verdict'])}</b>. {x_['reached']} of {x_['covered']} setups got to +0.5R "
+                         f"or more before ending (only those can be banked early)"
+                         + (f"; {x_['no_candles']} had no saved candles to replay" if x_["no_candles"] else "")
+                         + f". The end-of-week brain's exits vs the start-of-week brain's: {_r(ei['total'])}{rng}. "
+                         f"vs never banking early: {_r(x_['vs_plain']['total'])} ({e(x_['vs_plain']['verdict'])}).</div>")
+            parts.append("<div class='wrap'><table><tr><th>Whose exits</th><th>Banked early</th><th>Total (every setup, as if taken)</th>"
+                         "<th>vs never banking early</th></tr>")
+            for k, label in ARM_NAMES[1:]:
+                a = x_["arms"][k]
+                parts.append(f"<tr><td>{e(label)}</td><td>{a['banked']}</td><td>{_r(a['total_r'])}</td><td>{_r(a['vs_plain'])}</td></tr>")
+            parts.append("</table></div>")
+            bt = b["both"]
+            parts.append(f"<div class='muted'>Entries and exits together: start-of-week brain {_r(bt['totals']['start'])}, "
+                         f"end-of-week brain (fair) {_r(bt['totals']['end_fair'])}, rules alone {_r(bt['rules_plain'])} "
+                         f"({e(bt['improvement']['verdict'])}).</div>")
         if b.get("learned") or b.get("dropped"):
             parts.append("<div>" + "".join(f"<span class='tag good'>learned: {e(x)}</span>" for x in b["learned"])
                          + "".join(f"<span class='tag bad'>dropped: {e(x)}</span>" for x in b["dropped"]) + "</div>")
         lst = b["list"]
-        changed = [x for x in lst if x["start"] != x["end"]]
+        changed = [x for x in lst if x["start"] != x["end"] or x.get("exit_start") != x.get("exit_end")]
         parts.append(f"<details{' open' if changed else ''}><summary>{len(changed)} setups where the brain changed its mind</summary>"
                      + _setup_table(changed[:SHOW_SETUPS]) + "</details>")
         parts.append(f"<details><summary>Every setup this week ({len(lst)}{', newest ' + str(SHOW_SETUPS) + ' shown' if len(lst) > SHOW_SETUPS else ''})"
@@ -408,14 +549,16 @@ def _setup_table(rows):
     if not rows:
         return "<div class='muted'>none</div>"
     yn = lambda v: "–" if v is None else ("take" if v else "<span class='bad'>skip</span>")
+    xs = lambda v: "held" if v is None else f"banked {v:+.2f}R"
     out = ["<div class='wrap'><table><tr><th>When</th><th>Setup</th><th>Live</th><th>Outcome</th><th>Start</th><th>During</th><th>End</th>"
-           "<th>For it</th><th>Against it</th></tr>"]
+           "<th>Exit: start / end</th><th>For it</th><th>Against it</th></tr>"]
     for x in rows:
         tag = lambda i: (f"<span class='tag'>{'✓ ' if i['proven'] else ''}{e(i['what'])} {i['avg_r']:+.2f}R</span>")
         out.append(f"<tr><td>{e(datetime.fromtimestamp(x['time'] / 1000).strftime('%a %H:%M'))}</td>"
                    f"<td>{e(x['coin'])} {e(x['setup'])} {e(x['side'])}</td><td>{e(str(x['live']))}</td>"
                    f"<td class='{'good' if x['r'] > 0 else 'bad'}'>{e(x['result'])} {x['r']:+.2f}R</td>"
                    f"<td>{yn(x['start'])}</td><td>{yn(x['during'])}</td><td title='{e(x.get('end_why') or '')}'>{yn(x['end'])}</td>"
+                   f"<td title='{e(x.get('exit_why') or '')}'>{xs(x.get('exit_start'))} / {xs(x.get('exit_end'))}</td>"
                    f"<td>{''.join(tag(i) for i in x['supporting']) or '–'}</td><td>{''.join(tag(i) for i in x['against']) or '–'}</td></tr>")
     out.append("</table></div>")
     return "".join(out)
