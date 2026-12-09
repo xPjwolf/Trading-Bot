@@ -19,6 +19,7 @@ What it checks, per coin:
   bots         open trades whose stop or target has been passed without the trade closing
 """
 import json
+from safe_io import atomic_replace   # swaps a finished temp file in, retrying while Windows has it open
 import os
 import time
 from pathlib import Path
@@ -267,7 +268,7 @@ def save(report):
         REPORT.parent.mkdir(exist_ok=True)
         tmp = REPORT.with_suffix(".tmp")
         tmp.write_text(json.dumps(report, indent=1))
-        tmp.replace(REPORT)
+        atomic_replace(tmp, REPORT)
     except OSError:
         pass
 

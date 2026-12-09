@@ -20,6 +20,7 @@ OPENINDEX_WIKI_TOKEN. The key is only ever sent to https://www.openindex.ai.
 
 import argparse
 import json
+from safe_io import atomic_replace   # swaps a finished temp file in, retrying while Windows has it open
 import os
 import sys
 import time
@@ -153,7 +154,7 @@ def save_history(history, path=None):
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(".tmp")
     tmp.write_text(json.dumps(history, indent=1), encoding="utf-8")
-    tmp.replace(p)
+    atomic_replace(tmp, p)
 
 
 def render_history(history):
@@ -239,7 +240,9 @@ def publish(markdown, data):
     if page.get("visibility") != "private":
         sys.exit("Safety stop: OpenIndex didn't confirm the page is private. Check it at openindex.ai.")
     STATE.parent.mkdir(parents=True, exist_ok=True)
-    STATE.write_text(json.dumps(dict(st, slug=page["slug"]), indent=2), encoding="utf-8")
+    tmp = STATE.with_suffix(".tmp")                      # the page id: losing it would mean paying for a new page
+    tmp.write_text(json.dumps(dict(st, slug=page["slug"]), indent=2), encoding="utf-8")
+    atomic_replace(tmp, STATE)
     return page["slug"], "created (10c)"
 
 

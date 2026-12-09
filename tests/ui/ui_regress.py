@@ -48,9 +48,12 @@ with sync_playwright() as p:
     rng=lambda c: pg.evaluate(f"(()=>{{const r={c}.timeScale().getVisibleLogicalRange();return r?[Math.round(r.from),Math.round(r.to)]:null}})()")
     for tfb in ['1m','5m','15m','30m','1h','4h','1d','1w','15m']:
         pg.click(f'#tfbar button[data-tf="{tfb}"]'); pg.wait_for_timeout(1800)
-        n=pg.evaluate('bars.length'); m=rng('chart')
-        allr=[rng(c) for c in ['rsiChart','deltaChart','oiChart','fundChart','liqChart']]
-        check(f'tf {tfb}: chart + 5 indicator panels aligned on newest candles', all(x==m for x in allr) and m[1]>=n-1, f'{m} of {n}')
+        for _ in range(12):                               # the panels follow the chart within a few redraws
+            n=pg.evaluate('bars.length'); m=rng('chart')
+            allr=[rng(c) for c in ['rsiChart','deltaChart','oiChart','fundChart','liqChart']]
+            if all(x==m for x in allr) and m and m[1]>=n-1: break
+            pg.wait_for_timeout(500)
+        check(f'tf {tfb}: chart + 5 indicator panels aligned on newest candles', all(x==m for x in allr) and m[1]>=n-1, f'{m} of {n} panels {allr}')
     # race: incremental load in flight while switching timeframe
     pg.click('#tfbar button[data-tf="1m"]'); pg.wait_for_timeout(1800)
     pg.evaluate("window.__p = loadCandles(false)"); pg.click('#tfbar button[data-tf="1h"]'); pg.wait_for_timeout(2500)

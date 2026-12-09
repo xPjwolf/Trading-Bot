@@ -7,6 +7,7 @@ BTC keeps the $25 bucket it has always used.
 """
 
 import json
+from safe_io import atomic_replace   # swaps a finished temp file in, retrying while Windows has it open
 import math
 import threading
 from pathlib import Path
@@ -41,7 +42,7 @@ def _save():
         META.parent.mkdir(parents=True, exist_ok=True)
         tmp = META.with_suffix(".tmp")
         tmp.write_text(json.dumps(_meta, indent=1), encoding="utf-8")
-        tmp.replace(META)
+        atomic_replace(tmp, META)
     except Exception:
         pass
 

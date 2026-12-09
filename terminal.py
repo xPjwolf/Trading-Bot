@@ -40,6 +40,7 @@ try:
     import journal                      # the Trade Journal page (/journal)
     import coins as C                   # the coin list + per-coin settings (bucket size, decimals, wall sizes)
     import data_check as dchk           # interval check of the data the bots use (no extra requests)
+    from safe_io import atomic_replace, quarantine   # saves that retry while Windows has a file open; damaged files set aside
     import backup_data as bk            # daily backup of data/ to backups/ and OneDrive
     import trade_memory as tmem         # each setup's numbers + what skipped setups would have done (Patterns tab)
     import trade_brain as tbrain        # each bot's brain (not Project's): uses that memory for entries and exits
@@ -341,14 +342,39 @@ def rollup_dir(store):
     return store.folder.parent / (store.folder.name + "_5m")
 
 
+def _read_book_file(f, rollup=False):
+    """Read one finished order-book file. A damaged one (cut short by a crash or power cut) no longer breaks the
+    heatmap / levels on every refresh: a 5m summary is deleted (it gets rebuilt from the hour's file), a damaged
+    hour file is set aside in data/damaged. Returns None for a file that couldn't be read."""
+    try:
+        return pd.read_parquet(f)
+    except Exception:
+        if rollup:
+            try:
+                f.unlink()
+                print(f"{time.strftime('%I:%M:%S %p')}  {f.parent.name}/{f.name} summary was damaged - rebuilding it")
+            except OSError:
+                pass
+        else:
+            quarantine(f, HERE / "data")
+        return None
+
+
 def ensure_rollups(store):
     out = rollup_dir(store)
     out.mkdir(parents=True, exist_ok=True)
     for f in sorted(store.folder.glob("*.parquet")):
         if f.stem == store.hour or (out / f.name).exists():
             continue
+        raw = _read_book_file(f)
+        if raw is None:
+            continue
         try:
-            avg_bins(pd.read_parquet(f), FIVE_MIN).to_parquet(out / f.name, index=False)
+            # its own temporary file, then swapped in whole: a crash (or the page and the recorder summarizing the
+            # same hour at once) can never leave a half-written summary behind
+            tmp = out / f"{f.stem}.{threading.get_ident()}.tmp"
+            avg_bins(raw, FIVE_MIN).to_parquet(tmp, index=False)
+            atomic_replace(tmp, out / f.name)
         except Exception as e:
             print(f"    (couldn't summarize {f.name}: {e})")
 
@@ -360,15 +386,16 @@ def current_hour_raw(store):
 
 def recent_raw(store, cutoff, hours):
     files = sorted(store.folder.glob("*.parquet"))[-(hours + 2):]
-    raw = pd.concat([pd.read_parquet(f) for f in files if f.stem != store.hour] + [current_hour_raw(store)],
-                    ignore_index=True)
+    frames = [_read_book_file(f) for f in files if f.stem != store.hour]
+    raw = pd.concat([x for x in frames if x is not None] + [current_hour_raw(store)], ignore_index=True)
     return raw[raw["ts"] >= cutoff]
 
 
 def rollups_since(store, cutoff):
     ensure_rollups(store)
     first_hour = datetime.fromtimestamp(cutoff / 1000, tz=timezone.utc).strftime("%Y-%m-%d_%H")
-    parts = [pd.read_parquet(f) for f in sorted(rollup_dir(store).glob("*.parquet")) if f.stem >= first_hour]
+    parts = [_read_book_file(f, rollup=True) for f in sorted(rollup_dir(store).glob("*.parquet")) if f.stem >= first_hour]
+    parts = [x for x in parts if x is not None]
     parts.append(avg_bins(current_hour_raw(store), FIVE_MIN))
     parts = [p for p in parts if not p.empty]
     if not parts:
@@ -541,7 +568,7 @@ class PaperBot:
         self.funnel = self.new_funnel()                   # what happened to every setup it found (dashboard "Signals")
         self._last_step, self.gap = None, None            # sleep/hibernate catch-up (see catch_up)
         try:
-            d = json.loads(self.FILE.read_text(encoding="utf-8"))
+            d = self._read_account()
             self.book.equity, self.book.start = d["equity"], d["start"]
             self.book.open, self.book.closed = d["open"], d["closed"]
             self.enabled, self.signals = d.get("enabled", True), d.get("signals", [])
@@ -550,9 +577,7 @@ class PaperBot:
             self.funnel = d.get("funnel") or self.funnel
             self.archived = d.get("archived", 0)
             if self.archived:                             # older closed trades live in the archive file
-                lines = self.ARCHIVE.read_text(encoding="utf-8").splitlines()[:self.archived]
-                self.book.closed = [json.loads(x) for x in lines if x.strip()] + self.book.closed
-                self.archived = len(lines)
+                self.book.closed = self._read_archive() + self.book.closed
             le = d.get("last_eval", 0)
             for c, v in (le.items() if isinstance(le, dict) else [("BTC", le)]):   # older files: one number (BTC)
                 if c in self.per:
@@ -560,7 +585,10 @@ class PaperBot:
         except FileNotFoundError:
             pass
         except Exception as e:
-            print(f"  {name}: couldn't read saved account ({e}) - starting a fresh one")
+            # never let the fresh account overwrite the old file: keep it aside in data/damaged so nothing is lost
+            kept = quarantine(self.FILE, HERE / "data") if self.FILE.exists() else None
+            print(f"  {name}: couldn't read saved account ({e}) - starting a fresh one"
+                  + (f"; the old file was kept in {kept}" if kept else ""))
         self.versions.setdefault(self.rules_ver, int(time.time() * 1000))
         self.memory = tmem.SetupMemory(self.FILE, cfg)    # every setup's plain outcome, taken or not ("shadow trades")
         bpath = self.FILE.with_name(self.FILE.stem + "_brain.json")   # the brain's diary of what it learned
@@ -583,12 +611,51 @@ class PaperBot:
         else:
             f[what] = f.get(what, 0) + 1
 
+    def _read_account(self):
+        """The saved account. If the file can't be read but a finished temporary copy from the last save is there
+        (the PC stopped between writing it and swapping it in), use that."""
+        try:
+            return json.loads(self.FILE.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            raise
+        except Exception:
+            tmp = self.FILE.with_suffix(".tmp")
+            try:
+                d = json.loads(tmp.read_text(encoding="utf-8"))
+            except Exception:
+                raise ValueError(f"{self.FILE.name} is damaged") from None
+            print(f"  {self.name}: {self.FILE.name} was damaged - using the copy from its last save")
+            return d
+
+    def _archive_lines(self):
+        try:
+            return self.ARCHIVE.read_text(encoding="utf-8").splitlines()
+        except FileNotFoundError:
+            return []
+
+    def _read_archive(self):
+        """The first `archived` trades of the archive. A half-written line (the PC stopped mid-save) is skipped
+        rather than losing the whole account."""
+        out = []
+        for x in self._archive_lines()[:self.archived]:
+            try:
+                out.append(json.loads(x))
+            except ValueError:
+                pass
+        self.archived = len(out)
+        return out
+
     def save(self):
         self.FILE.parent.mkdir(parents=True, exist_ok=True)
         closed = self.book.closed
         cut = max(0, len(closed) - self.KEEP)
         if cut > self.archived:                           # append to the archive FIRST: a crash then only leaves extra lines,
-            with open(self.ARCHIVE, "a", encoding="utf-8") as f:     # which loading ignores (it reads `archived` lines)
+            lines = self._archive_lines()                 # which loading ignores (it reads `archived` lines)...
+            if len(lines) != self.archived:               # ...but trim them before adding more, or the next load would
+                tmp = self.ARCHIVE.with_suffix(".tmp")    # read those leftovers in place of the real trades
+                tmp.write_text("".join(x + "\n" for x in lines[:self.archived]), encoding="utf-8")
+                atomic_replace(tmp, self.ARCHIVE)
+            with open(self.ARCHIVE, "a", encoding="utf-8") as f:
                 f.write("".join(json.dumps(x) + "\n" for x in closed[self.archived:cut]))
             self.archived = cut
         d = dict(equity=self.book.equity, start=self.book.start, open=self.book.open, closed=closed[self.archived:],
@@ -596,7 +663,7 @@ class PaperBot:
                  signals=self.signals[-80:], events=self.events[-150:], versions=self.versions, funnel=self.funnel)
         tmp = self.FILE.with_suffix(".tmp")
         tmp.write_text(json.dumps(d), encoding="utf-8")
-        tmp.replace(self.FILE)
+        atomic_replace(tmp, self.FILE)                    # retries while the backup/antivirus has the file open
 
     def reset(self):
         with self.lock:

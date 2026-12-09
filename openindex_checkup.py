@@ -20,6 +20,7 @@ Only the problem text goes out (e.g. "BTC 1m: 3 candles missing"), never data fi
 
 import argparse
 import json
+from safe_io import atomic_replace   # swaps a finished temp file in, retrying while Windows has it open
 import re
 import sys
 import time
@@ -133,7 +134,7 @@ def save_board(board, path=None):
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(".tmp")
     tmp.write_text(json.dumps(board, indent=1), encoding="utf-8")
-    tmp.replace(p)
+    atomic_replace(tmp, p)
 
 
 def run_board(now_ms=None, dry_run=False, say=print, call=None, tok=None):

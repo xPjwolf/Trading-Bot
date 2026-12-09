@@ -23,6 +23,7 @@ FILES (per bot, next to its account file in data/paper/)
 """
 
 import json
+from safe_io import atomic_replace   # swaps a finished temp file in, retrying while Windows has it open
 import math
 import re
 import time
@@ -224,6 +225,10 @@ class SetupMemory:
                     pass                                  # a half-written last line after a crash
         except FileNotFoundError:
             pass
+        # the PC stopped between writing a finished shadow trade and saving the open list: it's in both files, and
+        # following it again would count its outcome twice in the bots' memory. Keep the finished copy only.
+        done_keys = {self.key(x) for x in self.done}
+        self.open = [x for x in self.open if self.key(x) not in done_keys]
         self._seen = {self.key(x) for x in self.open + self.done[-2000:]}
 
     @staticmethod
@@ -294,7 +299,7 @@ class SetupMemory:
         self.OPEN.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.OPEN.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.open), encoding="utf-8")
-        tmp.replace(self.OPEN)
+        atomic_replace(tmp, self.OPEN)
 
     def reset(self):
         """Account reset: keep the old shadow history aside rather than deleting it."""
@@ -451,6 +456,12 @@ class DecisionLog:
                     pass
         except FileNotFoundError:
             pass
+        done_keys = {self.dkey(x) for x in self.done}      # finished but still listed as open (PC stopped between saves)
+        self.open = [x for x in self.open if self.dkey(x) not in done_keys]
+
+    @staticmethod
+    def dkey(x):
+        return (x.get("bot"), x.get("trade"), x.get("t"), x.get("action"), x.get("kind"))
 
     def record(self, bot, pos, rule, action, price, now, feats=None, old_stop=None, old_target=None, note=""):
         """Write down one decision. action: 'exit' (closed early at price), 'move' (stop/target changed from
@@ -534,7 +545,7 @@ class DecisionLog:
         self.OPEN.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.OPEN.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.open), encoding="utf-8")
-        tmp.replace(self.OPEN)
+        atomic_replace(tmp, self.OPEN)
 
     def reset(self):
         stamp = int(time.time())

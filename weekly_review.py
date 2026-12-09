@@ -36,6 +36,7 @@ SAFE BY DESIGN
 import argparse
 import html
 import json
+from safe_io import atomic_replace   # swaps a finished temp file in, retrying while Windows has it open
 import math
 import sys
 import time
@@ -435,7 +436,7 @@ def run(root=None, week_end=None, say=print, pause=0.2):
 def _write(path, text):
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(text, encoding="utf-8")
-    tmp.replace(path)
+    atomic_replace(tmp, path)
 
 
 def due(root=None, now=None):

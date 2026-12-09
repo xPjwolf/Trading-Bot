@@ -201,7 +201,9 @@ def pick_symbols(key, coins=None):
     try:
         import json
         META_FILE.parent.mkdir(parents=True, exist_ok=True)
-        META_FILE.write_text(json.dumps({"denom": DENOM, "exchange": EXCHANGE_OF, "symbols": SYMBOLS}), encoding="utf-8")
+        tmp = META_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"denom": DENOM, "exchange": EXCHANGE_OF, "symbols": SYMBOLS}), encoding="utf-8")
+        atomic_replace(tmp, META_FILE)
     except Exception:
         pass
     return out

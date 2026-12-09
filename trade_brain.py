@@ -30,6 +30,7 @@ ESTIMATE - each trade it takes carries the estimate it made at entry (chance of 
 """
 
 import json
+from safe_io import atomic_replace   # swaps a finished temp file in, retrying while Windows has it open
 import time
 import math
 import warnings
@@ -236,7 +237,7 @@ class Brain:
                 self.path.parent.mkdir(parents=True, exist_ok=True)
                 tmp = self.path.with_suffix(".tmp")
                 tmp.write_text(json.dumps(dict(diary=self.diary, beliefs=self.beliefs, stats=self.stats)), encoding="utf-8")
-                tmp.replace(self.path)
+                atomic_replace(tmp, self.path)
                 self._saved_stats = dict(self.stats)
             except OSError:
                 pass
