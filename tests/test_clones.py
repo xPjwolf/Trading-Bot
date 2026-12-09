@@ -115,15 +115,16 @@ for key, r, _, _, _ in X.CLONES[2:4]:                 # the two copies with an e
     check(f"{r.NAME}: every entry still meets its own reward:risk floor ({own:g}) after costs",
           all(S.net_rr(s.entry, s.stop, s.target, r.CONFIG) >= own - 1e-9 for s in sigs))
     rrs = [S.net_rr(s.entry, s.stop, s.target, r.CONFIG) for s in sigs]
-    band = r.CONFIG["target_band"]
-    check(f"{r.NAME}: every target is within {band:g}R of 1:1", all(abs(x - 1.0) <= band + 1e-9 for x in rrs),
-          sorted(round(x, 2) for x in rrs)[:3] + sorted(round(x, 2) for x in rrs)[-3:])
-    lvl_t = [s for s in sigs if "in front of a" in s.reasons.get("target", "")]
-    check(f"{r.NAME}: when a {'trendline' if key == 'b6' else 'floor/ceiling'} sits within the band, that's the target",
-          len(lvl_t) > 0 and all(abs(S.net_rr(s.entry, s.stop, s.target, r.CONFIG) - 1.0) <= band + 1e-9 for s in lvl_t),
-          f"{len(lvl_t)} of {len(sigs)}: {lvl_t[0].reasons.get('target') if lvl_t else ''}")
-    plain = [s for s in sigs if s not in lvl_t]
-    check(f"{r.NAME}: otherwise exactly 1:1", all(abs(S.net_rr(s.entry, s.stop, s.target, r.CONFIG) - 1.0) < 1e-6 for s in plain), len(plain))
+    mx = r.CONFIG["tl_max_rr" if key == "b6" else "fc_max_rr"]
+    tfs = r.CONFIG["tl_target_tfs" if key == "b6" else "fc_target_tfs"]
+    check(f"{r.NAME}: no target pays more than {mx:g}R", all(x <= mx + 1e-6 for x in rrs), sorted(round(x, 2) for x in rrs)[-3:])
+    nxt = [s for s in sigs if "in front of the next" in s.reasons.get("target", "")]
+    check(f"{r.NAME}: targets sit in front of the next {'/'.join(tfs)} {'trendline' if key == 'b6' else 'floor/ceiling'} ahead",
+          len(nxt) > len(sigs) / 3 and all(any(f"next {tf}" in s.reasons["target"] or f"next {tf}+" in s.reasons["target"]
+                                               for tf in tfs) for s in nxt),
+          f"{len(nxt)} of {len(sigs)}: {nxt[0].reasons.get('target') if nxt else ''}")
+    check(f"{r.NAME}: R:R isn't fixed (targets come from the levels)", len({round(x, 2) for x in rrs}) > len(rrs) / 2,
+          sorted(round(x, 2) for x in rrs)[:5])
     st = [s for s in sigs if s.setup == "REVERSAL"]
     check(f"{r.NAME}: reversal stops sit beyond the {'line' if key == 'b6' else 'level'} the trade reacted off",
           all("beyond the" in s.reasons.get("stop", "") for s in st) and

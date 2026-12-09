@@ -20,7 +20,7 @@ def case(rsi_hot=True, close_inside=True, knife=False, start_hour=10):
 sig,ctx,i=case()
 v=ctx.vwap[i]
 check('stretch to +2σ then close back inside -> short', len(sig)==1 and sig[0].side=='short', [(x.side, round(x.entry), round(x.stop), round(x.target), round(S.net_rr(x.entry,x.stop,x.target,V.CONFIG),2), x.reasons) for x in sig])
-if sig: check('target is VWAP, stop above recent highs and ≥1 ATR', abs(sig[0].target-v)<1e-6 and sig[0].stop>=ctx.h[i-2:i+1].max() and sig[0].stop-sig[0].entry>=ctx.atr[i]-1e-6)
+if sig: check('target is 1:1 after costs (toward VWAP), stop above recent highs and ≥1 ATR', abs(S.net_rr(sig[0].entry,sig[0].stop,sig[0].target,V.CONFIG)-1)<1e-9 and sig[0].target<sig[0].entry and sig[0].stop>=ctx.h[i-2:i+1].max() and sig[0].stop-sig[0].entry>=ctx.atr[i]-1e-6)
 check('RSI not overbought -> no trade', len(case(rsi_hot=False)[0])==0, round(float(np.nanmax(case(rsi_hot=False)[1].rsi[-2:])),1))
 check('still closing above the band -> no trade yet', len(case(close_inside=False)[0])==0)
 check('touched +3σ (trend day) -> no trade', len(case(knife=True)[0])==0)
@@ -30,7 +30,7 @@ sig2,ctx2,i2=case(); c5=ctx2.c5.copy()
 for col in ['open','close']: c5[col]=180000-c5[col]
 c5['high'],c5['low']=180000-ctx2.c5['low'],180000-ctx2.c5['high']
 ctx3=V.Context(c5); s3=ctx3.evaluate(len(c5)-1)
-check('mirror image -> long back to VWAP', len(s3)==1 and s3[0].side=='long' and abs(s3[0].target-ctx3.vwap[-1])<1e-6, [(x.side,round(x.entry),round(x.stop),round(x.target)) for x in s3])
+check('mirror image -> long with a 1:1 target', len(s3)==1 and s3[0].side=='long' and abs(S.net_rr(s3[0].entry,s3[0].stop,s3[0].target,V.CONFIG)-1)<1e-9, [(x.side,round(x.entry),round(x.stop),round(x.target)) for x in s3])
 bk=S.Book(10_000, V.CONFIG, V.SETUPS); 
 if sig:
     p=bk.enter(sig[0], sig[0].entry, 0); bk.on_candle(2*3600_000+1, sig[0].entry+5, sig[0].entry-5, sig[0].entry)

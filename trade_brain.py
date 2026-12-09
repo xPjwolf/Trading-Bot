@@ -592,7 +592,7 @@ class LearnedFilter(Brain):
         m_exit = r0 * (1 + c) + c
 
         def sim(x):
-            hit = np.where(res == "target", x <= rr0 + 1e-9, best >= x)
+            hit = np.where(res == "target", x <= rr0 + 0.02, best >= x)    # 0.02R: costs make "1:1" a hair over 1
             miss = np.where(res == "time", (m_exit - c) / (1 + c), -1.0)
             return np.where(hit, (x - c) / (1 + c), miss)
         x0 = abs(sig.target - sig.entry) / risk

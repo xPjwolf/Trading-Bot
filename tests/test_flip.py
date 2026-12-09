@@ -43,19 +43,25 @@ rng = np.random.default_rng(7)
 pc = P.Context(c5, c15, c1h, c4h, delta={int(t): float(rng.normal(0, 30)) for t in c5.timestamp}, timing=Gate3(), armed={}, cfg=P.CONFIG)
 psig = [s for i in range(len(c5) - 1500, len(c5)) for s in pc.evaluate(i)]
 prr = [S.net_rr(s.entry, s.stop, s.target, cfg) for s in psig]
-check("Project's entries aim for 1:1 after costs, give or take 0.2R", psig and all(abs(x - 1.0) <= 0.2 + 1e-9 for x in prr),
-      (len(psig), round(min(prr), 2), round(max(prr), 2)))
-check("...most are exactly 1:1, some sit at a 1h+ level inside the band", sum(abs(x - 1) < 1e-6 for x in prr) > len(prr) / 2
-      and any(abs(x - 1) > 1e-6 for x in prr), (sum(abs(x - 1) < 1e-6 for x in prr), len(prr)))
+check("Project's entries all aim for exactly 1:1 after costs", psig and all(abs(x - 1.0) < 1e-6 for x in prr),
+      (len(psig), round(min(prr), 4), round(max(prr), 4)))
+sc = X.SMART.CONFIG                                   # the band lives on Smart Exits now
+ps = P.Context(c5, c15, c1h, c4h, delta={int(t): float(np.random.default_rng(7).normal(0, 30)) for t in c5.timestamp}, timing=Gate3(), armed={}, cfg=sc)
+ssig = [s for i in range(len(c5) - 1500, len(c5)) for s in ps.evaluate(i)]
+srr = [S.net_rr(s.entry, s.stop, s.target, sc) for s in ssig]
+check("Smart Exits' entries aim for 1:1, give or take 0.2R", ssig and all(abs(x - 1.0) <= 0.2 + 1e-9 for x in srr),
+      (len(ssig), round(min(srr), 2), round(max(srr), 2)))
+check("...most are exactly 1:1, some sit at a 1h+ level inside the band", sum(abs(x - 1) < 1e-6 for x in srr) > len(srr) / 2
+      and any(abs(x - 1) > 1e-6 for x in srr), (sum(abs(x - 1) < 1e-6 for x in srr), len(srr)))
 lv = [(101.1, "1h swing high"), (101.8, "4h swing high")]
-t1, n1 = P.band_target(100.0, 99.0, "long", lv, cfg)
-check("band: a level giving 0.8-1.2R is the target", n1 == "1h swing high" and 0.8 <= S.net_rr(100.0, 99.0, t1, cfg) <= 1.2,
-      round(S.net_rr(100.0, 99.0, t1, cfg), 2))
-t2, n2 = P.band_target(100.0, 99.0, "long", [(101.8, "4h swing high"), (100.5, "x")], cfg)
-check("band: no level inside it -> exactly 1:1", n2 is None and abs(S.net_rr(100.0, 99.0, t2, cfg) - 1) < 1e-9)
-t3, n3 = P.band_target(100.0, 101.0, "short", [(99.1, "a"), (98.95, "b")], cfg)
-check("band: shorts too, the level closest to 1:1 wins", n3 == "b" and abs(S.net_rr(100.0, 101.0, t3, cfg) - 1) < 0.2, (n3, round(S.net_rr(100.0, 101.0, t3, cfg), 2)))
-check("band: 0 turns it off (always exactly 1:1)", P.band_target(100.0, 99.0, "long", lv, dict(cfg, target_band=0.0))[1] is None)
+t1, n1 = P.band_target(100.0, 99.0, "long", lv, sc)
+check("band: a level giving 0.8-1.2R is the target", n1 == "1h swing high" and 0.8 <= S.net_rr(100.0, 99.0, t1, sc) <= 1.2,
+      round(S.net_rr(100.0, 99.0, t1, sc), 2))
+t2, n2 = P.band_target(100.0, 99.0, "long", [(101.8, "4h swing high"), (100.5, "x")], sc)
+check("band: no level inside it -> exactly 1:1", n2 is None and abs(S.net_rr(100.0, 99.0, t2, sc) - 1) < 1e-9)
+t3, n3 = P.band_target(100.0, 101.0, "short", [(99.1, "a"), (98.95, "b")], sc)
+check("band: shorts too, the level closest to 1:1 wins", n3 == "b" and abs(S.net_rr(100.0, 101.0, t3, sc) - 1) < 0.2, (n3, round(S.net_rr(100.0, 101.0, t3, sc), 2)))
+check("band: 0 turns it off (always exactly 1:1)", P.band_target(100.0, 99.0, "long", lv, dict(sc, target_band=0.0))[1] is None)
 
 # ---------- the comparison itself ----------
 f = dict(trend="with", rsi5_against=32, delta_strength=1.1, rr=1.68, hour_utc=5)
