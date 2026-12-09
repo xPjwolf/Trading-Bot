@@ -8,6 +8,7 @@ a temporary folder, never your real data.
                saves retry while the file is busy; the brain's diary save retries instead of silently skipping
   order books  a damaged 5m summary or hour file no longer breaks the heatmap / levels on every refresh
   small files  coins.json, the data-check report, OpenIndex state files and the weekly review save via retrying swaps
+  power cuts   every safe save is flushed to the disk before it's swapped in
 """
 import json, tempfile, time, threading
 from pathlib import Path
@@ -164,6 +165,21 @@ check("no small file is saved with a plain swap any more (all retry while busy)"
 check("the OpenIndex page id is saved via a temp file (losing it would cost a new page)",
       "STATE.write_text(" not in src["sync_openindex"])
 check("futures market list is saved via a temp file", "META_FILE.write_text(" not in src["open_interest"])
+
+# ---------- power cuts: the finished file is flushed to the disk before it's swapped in ----------
+import os
+synced, real_fsync = [], os.fsync
+os.fsync = lambda fd: synced.append(fd) or real_fsync(fd)
+try:
+    t1 = T.HERE / "x.tmp"; t1.write_text("hello")
+    safe_io.atomic_replace(t1, T.HERE / "x.json")
+finally:
+    os.fsync = real_fsync
+check("every safe save is flushed to the disk before the swap (survives a sudden power cut)", synced and (T.HERE / "x.json").read_text() == "hello")
+t0 = time.perf_counter()
+for k in range(50):
+    t1 = T.HERE / "y.tmp"; t1.write_text("x" * 1000); safe_io.atomic_replace(t1, T.HERE / "y.json")
+check("...and it stays quick (50 saves)", time.perf_counter() - t0 < 5, f"{time.perf_counter() - t0:.2f}s")
 
 print(f"\n{sum(R)}/{len(R)} passed")
 raise SystemExit(0 if all(R) else 1)
