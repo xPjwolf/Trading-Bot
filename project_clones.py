@@ -17,12 +17,12 @@ results can be compared side by side.
                              the lines: stop just beyond the line it bounced off / broke through (or the reaction's
                              extreme if that went further), target in front of the next trendline ahead (e.g. a short
                              off falling resistance targets the support line below). No fixed reward:risk - it only
-                             has to pay at least tl_min_rr (0.45R) after costs.
+                             has to pay at least tl_min_rr (1:1) after costs.
   Project + Floors/Ceilings  Project's entry rules PLUS: the reaction must happen at a higher-timeframe floor or
                              ceiling (4h / daily swing levels, grouped when they line up). Then it scales down and
                              enters on the 5m like Project. Stop beyond that floor/ceiling (or the reaction's extreme),
                              target in front of the next floor/ceiling on the other side (short off a ceiling -> the
-                             floor below). No fixed reward:risk - at least fc_min_rr (0.45R) after costs.
+                             floor below). No fixed reward:risk - at least fc_min_rr (1:1) after costs.
   Project + AMD              Project finds the trade, but this copy doesn't enter yet. AMD = Accumulation,
                              Manipulation, Distribution ("power of three"): price ranges (accumulation), then a quick
                              push the WRONG way takes out the stops beyond the range (manipulation, a stop hunt), then
@@ -70,9 +70,8 @@ SMART_EXITS = dict(
     se_be_after_r=0.5,         # on a weak move, once >= 0.5R in profit, the stop goes to at least breakeven
     se_near_target_r=0.25,     # within 0.25R of the target and the move still supportive (score >= 1)...
     se_hold_score=1,           # ...push the target to the next level and lock in half the open profit
-    se_min_pull_r=0.45,        # a weak move never pulls the target closer than +0.45R after costs (no "target" wins at a loss)
+    se_min_pull_r=0.3,         # a weak move never pulls the target closer than +0.3R after costs (no "target" wins at a loss)
     se_min_move_r=0.1,         # ignore stop/target nudges smaller than 0.1R (of the risk at entry)
-    target_band=0.2,           # starting target: 1:1 after costs, but a 1h+ level that gives 0.8-1.2R wins (closest to 1:1)
 )
 BREAKEVEN = dict(
     be_trigger_r=0.75,         # you said 0.5R-1.0R: starts in the middle. Measured after costs, like the journal.
@@ -86,8 +85,8 @@ TRENDLINES = dict(
     tl_near_atr1h=0.5,         # "bounced off the line" = the reaction's extreme came within 0.5 x 1h ATR of it
     tl_break_fresh_bars=6,     # a breakout counts for 6 candles of its timeframe (6h on 1h, 24h on 4h)
     tl_flat_atr=0.05,          # a line moving < 0.05 x ATR per candle counts as flat (for naming triangles)
-    tl_min_rr=0.45,            # stop and target come from the lines, not a set reward:risk: the trade only needs to pay
-                               # at least 0.45R after costs
+    tl_min_rr=1.0,             # stop and target come from the lines, not a set reward:risk: the trade only needs to pay
+                               # at least 1:1 after costs
     tl_max_rr=4.0,             # next line more than 4R away -> the furthest closer line (4h too) within 4R, else 4R
 )
 FLOORS = dict(
@@ -101,24 +100,12 @@ FLOORS = dict(
     fc_show=8,                 # how many of the nearest levels to draw on the chart
     fc_stop_atr1h=0.25,        # stop sits 0.25 x 1h ATR beyond the floor/ceiling it reacted at (or beyond the reaction's
                                # extreme if that went further)
-    fc_min_rr=0.45,            # stop and target come from the levels, not a set reward:risk: at least 0.45R after costs
+    fc_min_rr=1.0,             # stop and target come from the levels, not a set reward:risk: at least 1:1 after costs
     fc_max_rr=4.0,             # next level more than 4R away -> the furthest closer one (4h/daily too) within 4R, else 4R
-)
-# Every copy's shared target rules (Project itself, the control group, keeps its original 1.5R floor and 1h+ level
-# targets): aim for 1:1 after costs and only need 0.45R after costs. Each copy's own block above can change these.
-COPY_RULES = dict(
-    default_rr=1.0,            # 1:1 reward:risk after fees and slippage
-    target_at_levels=False,    # not Project's old "nearest 1h+ level" target
-    target_band=0.0,           # exactly 1:1 unless the copy says otherwise (Smart Exits: 0.2)
-    min_rr=0.45,               # reward:risk isn't a reason to enter: at least 0.45R after costs
 )
 LEARNED_FILTER = dict(
     lf_wait_min=30,            # waiting for a better entry (memory's call): give up after 30 minutes
     lf_uses_project_memory=True,   # learn from Project's taken + skipped setups too (same signals, twice the evidence)
-    lf_target_per_kind=2,      # target ideas offered to its brain: the nearest 2 of each kind (1h+ level, 4h/daily floor or
-                               # ceiling, 15m/1h floor or ceiling, trendline) ahead...
-    lf_target_min_rr=0.45,     # ...that pay at least 0.45R...
-    lf_target_max_rr=4.0,      # ...and at most 4R after costs. It moves off 1:1 only when its memory proves one pays more
 )
 
 AMD = dict(
@@ -384,7 +371,7 @@ class LevelPlanMixin:
     def level_target(self, c, stop, side, levels, closer, min_rr, max_rr, what):
         """(target, why): in front of the next of `levels` ahead. If that pays more than max_rr (after costs), the
         furthest of levels + closer that pays min_rr..max_rr instead; none -> exactly max_rr. Nothing ahead -> the
-        furthest closer idea in range, else 1:1."""
+        furthest closer idea in range, else None (the caller uses Project's target)."""
         cfg, sg = self.cfg, (1 if side == "long" else -1)
         cost, tb = base.round_trip_cost(c, cfg), self.tbuf(c)
         ahead = lambda lv: sorted(((p - sg * tb, nm, p) for p, nm in lv if (p - c) * sg > 2 * cost + tb),
@@ -405,7 +392,7 @@ class LevelPlanMixin:
             return tp, f"{why} - in front of the {nm} {fp(p)} instead"
         if main:                                          # far away with nothing in between: cap it at max_rr
             return c + sg * (max_rr * (abs(c - stop) + cost) + cost), f"{why} - capped at {max_rr:g}R"
-        return P.one_to_one(c, stop, side, cfg), f"{why} - 1:1"
+        return None, f"{why} - Project's target"
 
     def _plan(self, i, w, checks, sig, stop_ref, stop_why, levels, min_rr, what, closer=(), max_rr=None):
         """Swap Project's stop/target/R:R for level-based ones. stop_ref: price the stop must sit beyond (None = keep
@@ -424,6 +411,8 @@ class LevelPlanMixin:
         stop = self.widen(i, c, ref - sg * self.sbuf(c), side)
         if max_rr is not None:                            # the next line/level ahead, closer ideas past max_rr
             target, tgt_why = self.level_target(c, float(stop), side, levels, closer, min_rr, max_rr, what)
+            if target is None:
+                target = self._target(i, side, c, stop)
         elif cfg.get("target_at_levels", True):          # the next line/level ahead, however far
             ahead = sorted(((p, nm) for p, nm in levels if (p - c) * sg > 2 * cost + self.tbuf(c)), key=lambda x: abs(x[0] - c))
             if ahead:
@@ -431,10 +420,6 @@ class LevelPlanMixin:
                 target, tgt_why = p - sg * self.tbuf(c), f"in front of the next {nm} {fp(p)}"
             else:
                 target, tgt_why = self._target(i, side, c, stop), f"no {what} ahead - Project's target"
-        else:                                             # aim for 1:1; a line/level that lands at 0.8-1.2R wins
-            target, nm = P.band_target(c, float(stop), side, levels, cfg, self.tbuf(c))
-            tgt_why = (f"in front of a {nm} (within {cfg['target_band']:g}R of 1:1)" if nm else
-                       f"1:1 - no {what} within {cfg['target_band']:g}R of it")
         rr = base.net_rr(c, float(stop), float(target), cfg)
         good = (stop < c < target) if side == "long" else (target < c < stop)
         chk = _chk(f"Stop and target at {what} (reward:risk >= {min_rr:g} after costs)", good and rr >= min_rr,
@@ -930,11 +915,10 @@ class AMDContext(P.Context):
                                {1: "UP", -1: "DOWN", 0: "unclear"}[tr]))
         ext = s["sweep"] if hunted else (l if not short else h)
         stop = self.widen(i, c, ext + self.sbuf(c) if short else ext - self.sbuf(c), side)
-        # its own plain 1:1 (after costs) from this entry and the stop beyond the hunt
-        target = P.one_to_one(c, float(stop), side, cfg)
+        target = float(s["target"])                       # Project's target
         rr = base.net_rr(c, float(stop), target, cfg)
         good = (stop > c > target) if short else (stop < c < target)
-        checks.append(_chk(f"Still viable: reward:risk >= {cfg['min_rr']} after costs (stop beyond the hunt, 1:1 target)",
+        checks.append(_chk(f"Still viable: reward:risk >= {cfg['min_rr']} after costs (stop beyond the hunt, Project's target)",
                            good and rr >= cfg["min_rr"], f"{rr:.2f} - stop {fp(stop)}, target {fp(target)}"))
         ready = all(x["ok"] is True for x in checks)
         sig = None
@@ -1038,49 +1022,6 @@ class AMDContext(P.Context):
         return out
 
 
-# =====================================================================================================================
-# 6) Project + Learned Filter: Project's exact entries; the target ideas its brain chooses between
-# =====================================================================================================================
-class LearnedContext(TrendlineMixin, FloorLevelMixin, P.Context):
-    """Project's rules, unchanged. Each signal also carries target ideas (sig.target_options) for the brain:
-    the 1h+ swing / session levels, floors and ceilings (15m/1h and 4h/daily) and trendlines (15m/1h/4h) ahead,
-    each placed in front of the level and paying lf_target_min_rr..lf_target_max_rr after costs."""
-
-    def _extra(self):
-        self._tl_setup()
-        self._fc_setup()
-
-    def target_options(self, i, sig):
-        cfg, c, side = self.cfg, float(sig.entry), sig.side
-        sg = 1 if side == "long" else -1
-        cost, tb, t = base.round_trip_cost(c, cfg), self.tbuf(c), int(sig.time)
-        cands = {}
-        highs, lows = self.levels_at(i)
-        cands["level"] = [(p, nm) for p, nm in (highs if side == "long" else lows) if not nm.startswith("15m")]
-        role = "ceiling" if side == "long" else "floor"
-        cands["htf floor"] = [(x["price"], f"{x['tfs']} {role}") for x in self.floors_ceilings(t)]
-        cands["ltf floor"] = [(x["price"], f"{x['tfs']} {role}") for x in self.floors_ceilings(t, cfg["fc_target_tfs"])]
-        lines, _ = self.trendlines(t)
-        cands["line"] = [(x["p1"] + x["slope"] * (t - x["t1"]), f"{x['tf']} {x['kind']} trendline") for x in lines]
-        out = []
-        for group in cands.values():                      # the nearest few ideas of each kind
-            ahead = sorted(((p - sg * tb, nm) for p, nm in group if (p - c) * sg > 2 * cost + tb), key=lambda x: abs(x[0] - c))
-            for tp, nm in ahead[:cfg["lf_target_per_kind"]]:
-                rr = base.net_rr(c, float(sig.stop), tp, cfg)
-                if cfg["lf_target_min_rr"] <= rr <= cfg["lf_target_max_rr"]:
-                    out.append((float(tp), f"{nm} {fp(tp + sg * tb)}"))
-        return out
-
-    def evaluate(self, i, commit=True):
-        sigs = super().evaluate(i, commit)
-        for sig in sigs:                                  # extra information only: the decisions are Project's
-            try:
-                sig.target_options = self.target_options(i, sig)
-            except Exception:
-                sig.target_options = []
-        return sigs
-
-
 def amd_waiting(mem):
     """Project's watches plus the setups the AMD copy is following (for 'looking for an entry')."""
     out = P.waiting_summary(mem)
@@ -1101,15 +1042,15 @@ def _rules(name, Context, cfg, **hooks):
                                  CHECKLIST_HAS_GATE=True, waiting_summary=P.waiting_summary, **hooks)
 
 
-SMART = _rules("Project + Smart Exits", P.Context, dict(P.CONFIG, **COPY_RULES) | dict(**SMART_EXITS), manage_candle=se_manage_candle)
-BE = _rules("Project + Breakeven", P.Context, dict(P.CONFIG, **COPY_RULES) | dict(**BREAKEVEN),
+SMART = _rules("Project + Smart Exits", P.Context, dict(P.CONFIG, **SMART_EXITS), manage_candle=se_manage_candle)
+BE = _rules("Project + Breakeven", P.Context, dict(P.CONFIG, **BREAKEVEN),
             manage_candle=be_manage_candle, manage_price=be_manage_price)
-TREND = _rules("Project + Trendlines", TrendlineContext, dict(P.CONFIG, **COPY_RULES) | dict(**TRENDLINES))
-FLOOR = _rules("Project + Floors/Ceilings", FloorsContext, dict(P.CONFIG, **COPY_RULES) | dict(**FLOORS))
+TREND = _rules("Project + Trendlines", TrendlineContext, dict(P.CONFIG, **TRENDLINES))
+FLOOR = _rules("Project + Floors/Ceilings", FloorsContext, dict(P.CONFIG, **FLOORS))
 # Project's exact rules; its brain (trade_brain.LearnedFilter, set up in terminal.make_bots) decides whether, where and
 # how to enter and exit from memory of past taken and skipped setups.
-LEARN = _rules("Project + Learned Filter", LearnedContext, dict(P.CONFIG, **COPY_RULES) | dict(**TRENDLINES, **FLOORS, **LEARNED_FILTER))
-AMDR = _rules("Project + AMD", AMDContext, dict(P.CONFIG, **COPY_RULES) | dict(**AMD), SEES_TRADES=True)
+LEARN = _rules("Project + Learned Filter", P.Context, dict(P.CONFIG, **LEARNED_FILTER))
+AMDR = _rules("Project + AMD", AMDContext, dict(P.CONFIG, **AMD), SEES_TRADES=True)
 AMDR.waiting_summary = amd_waiting
 
 # key, rules, saved account file, one-line description (journal), short tag on the chart

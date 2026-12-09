@@ -65,45 +65,12 @@ CONFIG = dict(
     stop_buffer_pct=0.0111,      # stop this % beyond the reaction's extreme ($10 on BTC at $90k)
     target_buffer_pct=0.0111,    # target this % in front of the level
     max_open=4,                  # one account trades BTC, ETH, SOL and ZEC: up to 4 trades open at once
-    # Project = the control group: back to its original rules - target the nearest 1h-or-higher level, at most 2R
-    # (default_rr from strategy.CONFIG), and reward:risk >= 1.5 after costs (min_rr from strategy.CONFIG). The copies
-    # (project_clones.py) use their own target rules on top of COPY_RULES.
-    target_at_levels=True,       # True = the nearest 1h+ level / the reaction's extreme, capped at default_rr (2R)
-    target_band=0.0,             # (copies only) accept a level within this many R of 1:1; 0 = off
 )
 SETUPS = ("REVERSAL", "CONTINUATION")
 USES_MEMORY = True               # the terminal keeps Project's watches between candles
 CHECKLIST_HAS_GATE = True        # its checklist already includes the RSI-timing requirement
 
 _chk = base._chk
-
-
-def one_to_one(c, stop, side, cfg):
-    """The target that pays default_rr (1:1) after fees and slippage, for entry c and this stop."""
-    cost = base.round_trip_cost(c, cfg)
-    sg = 1 if side == "long" else -1
-    return float(c + sg * (cfg["default_rr"] * (abs(c - stop) + cost) + cost))
-
-
-def band_target(c, stop, side, cands, cfg, tbuf=0.0):
-    """(target, name or None): 1:1 after costs (default_rr), unless one of the candidate levels [(price, name)] -
-    placed tbuf in front of the level - gives a reward:risk within default_rr +- target_band; then the one closest to
-    1:1. name is None when the plain 1:1 target is used."""
-    cost = base.round_trip_cost(c, cfg)
-    sg = 1 if side == "long" else -1
-    one = one_to_one(c, stop, side, cfg)
-    band = cfg.get("target_band", 0.0)
-    if band <= 0:
-        return one, None
-    best = None
-    for p, nm in cands:
-        tp = p - sg * tbuf
-        if (tp - c) * sg <= 0:
-            continue
-        rr = base.net_rr(c, stop, tp, cfg)
-        if abs(rr - cfg["default_rr"]) <= band + 1e-12 and (best is None or abs(rr - cfg["default_rr"]) < best[0]):
-            best = (abs(rr - cfg["default_rr"]), tp, nm)
-    return (best[1], best[2]) if best else (one, None)
 
 
 class Context(base.Context):
@@ -312,16 +279,13 @@ class Context(base.Context):
 
     # ---------- entries + checklist (one pass, so they always agree) ----------
     def _target(self, i, side, c, stop):
-        """Project: the nearest 1h-or-higher swing / session level on the other side, at most default_rr (2R) after
-        costs. Copies (target_at_levels off): 1:1 after costs, or a 1h+ level within target_band of it. 15m swings are left out as targets: there's nearly always a small one just beyond
-        price, which would make every reversal fail reward:risk."""
+        """Nearest 1h-or-higher swing / session level on the other side, max 2R. 15m swings are left out as targets:
+        there's nearly always a small one just beyond price, which would make every reversal fail reward:risk."""
         cfg = self.cfg
         cost = base.round_trip_cost(c, cfg)
         highs, lows = self.levels_at(i)
         highs = [x for x in highs if not x[1].startswith("15m")]
         lows = [x for x in lows if not x[1].startswith("15m")]
-        if not cfg.get("target_at_levels", True):     # 1:1, or a 1h+ level that lands within the band around it
-            return band_target(c, stop, side, lows if side == "short" else highs, cfg, self.tbuf(c))[0]
         if side == "short":
             dflt = c - cfg["default_rr"] * (stop - c + cost) - cost
             opp = [p for p, _ in lows if p < c]
@@ -380,10 +344,7 @@ class Context(base.Context):
             cost = base.round_trip_cost(c, cfg)
             back = w["peak"] - self.tbuf(c) if side == "long" else w["peak"] + self.tbuf(c)
             dflt = c + cfg["default_rr"] * (c - stop + cost) + cost if side == "long" else c - cfg["default_rr"] * (stop - c + cost) - cost
-            if not cfg.get("target_at_levels", True):     # 1:1, or back at the reaction's extreme if that's in the band
-                target = band_target(c, stop, side, [(w["peak"], "reaction extreme")], cfg, self.tbuf(c))[0]
-            else:
-                target = min(back, dflt) if side == "long" else max(back, dflt)
+            target = min(back, dflt) if side == "long" else max(back, dflt)
         rr = base.net_rr(float(c), float(stop), float(target), cfg)
         good = (stop > c and target < c) if short else (stop < c and target > c)
         checks.append(_chk(f"Reward:risk >= {cfg['min_rr']} after costs", good and rr >= cfg["min_rr"],

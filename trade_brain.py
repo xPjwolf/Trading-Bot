@@ -576,45 +576,6 @@ class LearnedFilter(Brain):
                                                  fill_rate=filled, similar=len(idx)), mean
         return best_c
 
-    def choose_target(self, idx, sig, options):
-        """Which target idea (1:1, a 1h+ level, a floor/ceiling, a trendline...) the similar past setups idx say pays
-        best, or None to keep the planned 1:1. options: [(price, name)] in front of each idea.
-        Each past setup is replayed with the target at that distance (in its own R): it reached it if its best point
-        got there before it ended; one that hit its own target first can't tell what came after, so a further target
-        counts as a loss there (the cautious outcome). A change counts only if it beats the plan by more than luck
-        (z = 3) on 30+ similar setups and in both the older and newer half."""
-        if not options or len(idx) < MIN_SIMILAR:
-            return None
-        risk = abs(sig.entry - sig.stop)
-        if risk <= 0:
-            return None
-        res, best, rr0, c, r0, t = self.res[idx], self.best_r[idx], self.rr0[idx], self.cost_r[idx], self.r[idx], self.t[idx]
-        m_exit = r0 * (1 + c) + c
-
-        def sim(x):
-            hit = np.where(res == "target", x <= rr0 + 0.02, best >= x)    # 0.02R: costs make "1:1" a hair over 1
-            miss = np.where(res == "time", (m_exit - c) / (1 + c), -1.0)
-            return np.where(hit, (x - c) / (1 + c), miss)
-        x0 = abs(sig.target - sig.entry) / risk
-        base_out = sim(x0)
-        order = np.argsort(t)
-        half = len(idx) // 2
-        old, new = order[:half], order[half:]
-        pick, top = None, 0.0
-        for price, name in options:
-            x = abs(price - sig.entry) / risk
-            if abs(x - x0) < 0.05:
-                continue
-            diff = sim(x) - base_out
-            mean = float(diff.mean())
-            sd = float(diff.std(ddof=1)) if len(diff) > 1 else 0.0
-            lo = mean - Z_GRID * sd / math.sqrt(len(diff))
-            if lo <= 0 or mean <= top or not (diff[old].mean() > 0 and diff[new].mean() > 0):
-                continue
-            pick, top = dict(price=float(price), name=name, x=x, gain_r=mean, gain_lo=lo, similar=len(idx),
-                             hit_rate=float((sim(x) > 0).mean())), mean
-        return pick
-
     def plan(self, coin, sig, feats, now):
         """Everything the Learned Filter decides for a new setup: take it or not, and where to enter and exit."""
         self.stats["judged"] += 1
@@ -644,14 +605,7 @@ class LearnedFilter(Brain):
         if len(avoid) > len(take) and est["avg_r"] < 0:
             plan.update(take=False, reason=f"the brain: in proven losing conditions ({'; '.join(avoid[:3])})")
             return plan
-        idx = self.similar(coin, sig.setup, sig.side, feats, k=2 * K)
-        tg = self.choose_target(idx, sig, getattr(sig, "target_options", None))
-        pl = None if tg else self.placement(idx)
-        if tg:
-            plan.update(target_price=tg["price"], target_name=tg["name"],
-                        note=f"memory says: target the {tg['name']} ({tg['x']:.1f}R away) instead of 1:1 - similar setups "
-                             f"reached it {tg['hit_rate']:.0%} of the time (+{tg['gain_r']:.2f}R per setup on {tg['similar']})")
-            est["plan_note"] = plan["note"]
+        pl = self.placement(self.similar(coin, sig.setup, sig.side, feats, k=2 * K))
         if pl:
             bits = []
             if pl["depth_r"]:

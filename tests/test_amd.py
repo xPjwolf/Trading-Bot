@@ -72,9 +72,7 @@ try:
     s = got.get(k + 5, [None])[0]
     check("AMD: stop goes beyond the hunt's low (not Project's old stop)", s and s.stop < P0 - 3 * a5 and s.stop > P0 - 4 * a5,
           s and round((s.stop - P0) / a5, 2))
-    check("AMD: its own plain 1:1 target from its entry and stop (not Project's target)",
-          s and abs(S.net_rr(s.entry, s.stop, s.target, cfg) - 1.0) < 1e-9 and s.target != sig0.target,
-          s and round(S.net_rr(s.entry, s.stop, s.target, cfg), 4))
+    check("AMD: keeps Project's target", s and s.target == sig0.target)
     check("AMD: the entry explains the hunt and the wait", s and "stop hunt" in s.reasons.get("amd", "") and "waited" in s.reasons, s and s.reasons)
     st = ctx.mem["amd"][0]
     check("AMD: setup marked as in the trade", st["phase"] == "entered" and st["entry_t"] == s.time, st["phase"])
