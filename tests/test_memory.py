@@ -133,7 +133,8 @@ check("patterns: coin filter", len(J.pattern_rows(closed, shadows, "ETH")) == 0 
 bot = dict(key="bz", name="Z", start=10_000, equity=10_000, closed=[dict(x, qty=1, entry=1, stop=1, target=1, why="target", fees=0) for x in closed],
            open=[], cfg=cfg, shadows=shadows, shadows_open=[dict(coin="BTC")])
 d = J.dashboard([bot])["bots"][0]
-check("dashboard: each bot carries its Patterns report and how many setups are still being followed", d["patterns"]["n"] == 2 and d["shadows_open"] == 1)
+check("dashboard: each bot carries its Patterns reports (taken and skipped kept apart) and how many setups are still being followed",
+      d["patterns_taken"]["n"] + d["patterns_skipped"]["n"] == 2 and d["patterns_skipped"]["real"] == 0 and d["patterns_taken"]["shadow"] == 0 and d["shadows_open"] == 1)
 check("dashboard: the snapshot numbers aren't sent with every trade row (keeps the page light)", all("features" not in x for x in d["trades"]))
 t = time.time(); big = [dict(rows[j % len(rows)], t=T0 + j) for j in range(20_000)]
 J.pattern_report(big); ms = (time.time() - t) * 1000
@@ -184,7 +185,7 @@ check("end to end: a trade it takes carries the setup's numbers", len(b.book.ope
 jd = T.journal_data
 T.BOTS.clear(); T.BOTS["bt"] = b
 d = T.journal_data()
-check("end to end: the dashboard shows the bot's Patterns and the setup being followed", d["bots"][0]["shadows_open"] == 1 and "patterns" in d["bots"][0])
+check("end to end: the dashboard shows the bot's Patterns and the setup being followed", d["bots"][0]["shadows_open"] == 1 and "patterns_skipped" in d["bots"][0])
 page = J.JOURNAL_PAGE
-check("page: has the Patterns tab, explained in plain words", "'Patterns'" in page and "would</b> have happened" in page and "patternsView" in page)
+check("page: has the Patterns tab, explained in plain words", "'Patterns'" in page and "setups it did not take</b>" in page and "real trades</b>" in page and "patternsView" in page)
 print(f"\n{sum(R)}/{len(R)} passed")

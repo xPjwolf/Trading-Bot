@@ -787,6 +787,42 @@ def pnl_curve(trades):
     return out
 
 
+SKIP_LABEL = {"max_open": "Account full (max trades open)", "same": "Already in a trade on that coin", "cooldown": "Cooldown after a recent trade",
+              "exposure": "Exposure cap (10x equity)", "rr": "Reward:risk too low after costs", "moved": "Price had already moved past the entry",
+              "no_price": "No live price", "blocked": "Turned down by this bot's extra rule", "brain": "Its brain said skip",
+              "unfilled": "Waited for a better entry that never came", "other": "Other"}
+
+
+def skipped_view(shadows, coin=None, rows=300):
+    """Setups the bot did NOT take, followed to the end as if taken: what skipping them was worth. Kept apart from real
+    trades on purpose (they cost nothing and earned nothing)."""
+    done = [x for x in shadows or [] if x.get("r") is not None and x.get("skip_kind") != "taken"
+            and (not coin or coin_of(x) == coin)]
+    done.sort(key=lambda x: x.get("exit_time") or x["time"])
+    def stats(g):
+        n = len(g)
+        rs = [float(x["r"]) for x in g]
+        tot = sum(rs)
+        return dict(n=n, wins=sum(r > 0 for r in rs), win_rate=(sum(r > 0 for r in rs) / n * 100) if n else None,
+                    avg_r=(tot / n) if n else None, total_r=tot)
+    by = {}
+    for x in done:
+        by.setdefault(x.get("skip_kind") or "other", []).append(x)
+    reasons = sorted(({"kind": k, "label": SKIP_LABEL.get(k, k), **stats(g)} for k, g in by.items()), key=lambda z: -z["n"])
+    recent = [dict(time=int(x["time"]), coin=coin_of(x), setup=x["setup"], side=x["side"], skip=x.get("skip", ""),
+                   kind=x.get("skip_kind"), entry=x.get("entry"), stop=x.get("stop"), target=x.get("target"),
+                   result=x.get("result"), r=float(x["r"]), exit_time=x.get("exit_time"))
+              for x in reversed(done[-rows:])]
+    return dict(stats=stats(done), reasons=reasons, rows=recent, total=len(done))
+
+
+def open_pnl(opened):
+    """Live P&L of open trades (what you'd bank closing now, after the exit fee/slippage): $ and R, when known."""
+    us = [x["unrealized"] for x in opened if x.get("unrealized") is not None]
+    rs = [x["unrealized_r"] for x in opened if x.get("unrealized_r") is not None]
+    return (round(sum(us), 2) if us else 0.0), (round(sum(rs), 3) if rs else 0.0), len(us) == len(opened)
+
+
 def dashboard(bots, coin=None, now=None, max_rows=400, decisions=None):
     """Everything the dashboard shows. bots: list of dicts with key, name, strat, start, equity, closed, open, cfg, events,
     and optionally control (key of the bot it's compared against), funnel, rules_ver, versions, settings."""
@@ -817,11 +853,20 @@ def dashboard(bots, coin=None, now=None, max_rows=400, decisions=None):
             g["win_rate"] = g["wins"] / g["trades"] * 100
             g["avg_r"] = g["r"] / g["trades"]
         recent = sorted(closed, key=lambda x: -x["exit_time"])[:max_rows]
+        u_usd, u_r, u_known = open_pnl(opened)
+        curve = pnl_curve(closed)
+        if opened and now and u_known:                    # the chart's last point: closed P&L + what's open right now
+            curve = (curve or [[int(min(x["entry_time"] for x in opened)), 0.0]]) + [[int(now), round((curve[-1][1] if curve else 0.0) + u_usd, 2)]]
         trades = [dict({k: v for k, v in x.items() if k not in ("reasons", "mgmt", "features", "brain")}, id=trade_id(x), coin=coin_of(x),
                        exit_kind=exit_kind(x), reasons=x.get("reasons", {}), moves=len(x.get("mgmt") or [])) for x in recent]
         cfg = b["cfg"]
         row = dict(key=b["key"], name=b["name"], strat=b.get("strat", ""), control=b.get("control"), start=b["start"],
-                   equity=b["equity"], stats=st, by_setup=by, by_coin=by_coin, pnl_curve=pnl_curve(closed),
+                   equity=b["equity"], stats=st, by_setup=by, by_coin=by_coin, pnl_curve=curve, curve_live=bool(opened and now and u_known),
+                   open_pnl=u_usd, open_r=u_r, open_known=u_known,
+                   equity_live=(b["equity"] + u_usd) if not coin else None,
+                   skipped=skipped_view(b.get("shadows"), coin),
+                   patterns_taken=patterns_for(b["key"] + ":taken", b["closed"], [], coin),
+                   patterns_skipped=patterns_for(b["key"] + ":skipped", [], b.get("shadows"), coin),
                    trades=trades, trades_total=len(closed),
                    open=[dict({k: v for k, v in x.items() if k not in ("mgmt", "features", "brain")}, id=trade_id(x), coin=coin_of(x),
                               moves=len(x.get("mgmt") or [])) for x in opened],
@@ -830,7 +875,6 @@ def dashboard(bots, coin=None, now=None, max_rows=400, decisions=None):
                    settings=b.get("settings") or [], risk_pct=cfg.get("risk_pct"), max_hold_h=cfg.get("max_hold_h"),
                    max_open=cfg.get("max_open"), enabled=b.get("enabled", True),
                    events=[e for e in (b.get("events") or [])[-150:] if not coin or e.get("coin", "BTC") == coin],
-                   patterns=patterns_for(b["key"], b["closed"], b.get("shadows"), coin),
                    brain=brain_view(b.get("brain"), b["closed"], b.get("funnel"), coin),
                    shadows_open=sum(1 for x in (b.get("shadows_open") or []) if not coin or coin_of(x) == coin))
         if b.get("brain") is not None:
@@ -862,7 +906,7 @@ h1 { margin:0 0 4px; font-size:22px; } h1 b { background:linear-gradient(90deg,#
 section { background:rgba(12,16,26,.72); border:1px solid var(--line); border-radius:12px; padding:18px 20px; margin-bottom:16px; }
 h2 { margin:0; font-size:15px; letter-spacing:.5px; } h2 span { color:var(--dim); font-weight:400; font-size:12px; margin-left:8px; }
 .sub { color:var(--dim); font-size:12px; margin:2px 0 12px; }
-.kpis { display:grid; grid-template-columns:repeat(6,1fr); gap:10px; margin-bottom:12px; }
+.kpis { display:grid; grid-template-columns:repeat(7,1fr); gap:10px; margin-bottom:12px; }
 .kpis div { background:rgba(255,255,255,.03); border:1px solid rgba(148,163,184,.08); border-radius:10px; padding:10px 12px; }
 .kpis b { display:block; font:600 19px var(--mono); } .kpis i { font-style:normal; color:var(--dim); font-size:11px; }
 .up { color:var(--up); } .down { color:var(--down); } .dim { color:var(--dim); }
@@ -910,6 +954,11 @@ body.open #shade { display:block; } body.open #drawer { transform:none; }
 .views button { background:none; color:var(--dim); border:1px solid transparent; border-radius:8px; padding:7px 13px; font:600 12.5px var(--sans); cursor:pointer; }
 .views button:hover { color:var(--text); }
 .views button.on { color:var(--text); background:rgba(34,211,238,.1); border-color:rgba(34,211,238,.35); }
+.views .grp { display:flex; align-items:center; gap:2px; padding-right:10px; margin-right:6px; border-right:1px solid var(--line); }
+.views .grp:last-child { border-right:none; }
+.views .grp > span { font:600 9.5px var(--sans); letter-spacing:1px; text-transform:uppercase; color:var(--faint); margin-right:4px; }
+#updated { color:var(--faint); font-size:11.5px; } #updated.stale { color:#fbbf24; }
+.ghost { font-style:italic; opacity:.85; }
 .filters { display:flex; gap:14px; flex-wrap:wrap; align-items:center; margin-bottom:14px; }
 .filters .tabs { margin:0; } .filters label { color:var(--faint); font-size:11px; text-transform:uppercase; letter-spacing:1px; margin-right:4px; }
 .wrap { overflow-x:auto; }
@@ -940,7 +989,7 @@ tr.own td:first-child { color:var(--acc); }
 </style></head><body>
 <h1>Paper bots · <b>dashboard</b></h1>
 <div class="lead">How every paper bot is doing, how Project's copies compare with Project, and every trade with the full story (click any trade).
-All results are after fees and slippage. Refreshes every 15 seconds.</div>
+All results are after fees and slippage. <span id="updated">loading...</span></div>
 <div class="views" id="views"></div>
 <div class="filters"><div class="tabs" id="ctabs"></div><div class="tabs" id="bsel"></div></div>
 <div id="sections"><section class="empty">loading...</section></div>
@@ -963,12 +1012,16 @@ const SETUP = { SWEEP: 'Sweep & reversal', FVG: 'Wall-backed FVG', VWAP: 'VWAP r
 const EXIT_COL = { target: '#26d0a5', stop: '#ff5b6b', 'moved stop': '#fbbf24', 'managed exit': '#a78bfa', time: '#64748b', other: '#94a3b8' };
 const EXIT_SHORT = { target: 'target', stop: 'stop', 'moved stop': 'moved stop', 'managed exit': 'closed early', time: 'time limit', other: 'other', open: 'open' };
 const BOT_COL = ['#22d3ee', '#f472b6', '#a78bfa', '#fbbf24', '#34d399', '#fb923c', '#60a5fa', '#e879f9'];
-const VIEWS = [['overview', 'Overview'], ['vs', 'Side by side'], ['exits', 'How trades ended'], ['signals', 'Signals'],
-               ['patterns', 'Patterns'], ['brain', 'Brain'], ['rules', 'Rules'], ['bot', 'Bot detail'], ['trades', 'Trades']];
+// tabs in three groups: what the bots actually traded, the setups they passed on (never mixed in with real results),
+// and what they learned from both
+const VIEW_GROUPS = [['Trades taken', [['overview', 'Overview'], ['trades', 'Trades'], ['bot', 'Bot detail'], ['exits', 'How trades ended'], ['vs', 'Side by side']]],
+                     ['Not taken', [['skipped', 'Skipped setups'], ['signals', 'Signals']]],
+                     ['Learning', [['patterns', 'Patterns'], ['brain', 'Brain'], ['rules', 'Rules']]]];
+const VIEWS = VIEW_GROUPS.flatMap(g => g[1]);
 const COINS = ['BTC', 'ETH', 'SOL', 'ZEC'];
 async function getJSON(u) { const r = await fetch(u, { cache: 'no-store' }); if (!r.ok) throw new Error(r.status); return r.json(); }
 const store = (k, v) => { localStorage.setItem(k, typeof v === 'string' ? v : JSON.stringify(v)); };
-let data = null, detailChart = null, openId = null, charts = [];
+let data = null, detailChart = null, openId = null, charts = [], lastOk = 0;
 let view = localStorage.getItem('dashView') || 'overview';
 let ctab = localStorage.getItem('journalCoin') || 'all';
 let botSel = localStorage.getItem('journalTab') || 'b3';            // the bot shown on "Bot detail"
@@ -990,17 +1043,28 @@ const table = (head, rows, empty) => `<div class="wrap"><table><tr>${head.map(h 
 function compare(bots) {
   const rows = bots.map(b => { const st = b.stats, c = st.confidence; return `<tr class="cmp" data-k="${b.key}" style="cursor:pointer">
     <td><span class="chip" style="border:none;padding:0;cursor:pointer"><i style="background:${colorOf(b.key)}"></i></span> <b>${esc(b.name)}</b>${b.enabled ? '' : ' <span class="dim">(paused)</span>'}<br><span class="dim" style="white-space:normal">${esc(b.strat)}</span></td>
-    <td class="${cls(st.pnl)}">${st.return_pct >= 0 ? '+' : ''}${st.return_pct.toFixed(1)}%<br><span class="dim">${sUsd(st.pnl)}</span></td><td>${st.trades}</td><td>${b.open.length}</td>
+    <td class="${cls(st.pnl)}">${sUsd(st.pnl)}<br><span class="dim">${st.return_pct >= 0 ? '+' : ''}${st.return_pct.toFixed(1)}%</span></td>
+    <td class="${b.open.length ? cls(b.open_pnl) : 'dim'}">${b.open.length ? sUsd(b.open_pnl) + `<br><span class="dim">${sR(b.open_r)}</span>` : '--'}</td>
+    <td>${st.trades}</td><td>${b.open.length}</td>
     <td>${st.trades ? pct(st.win_rate) : '--'}</td><td class="${cls(st.avg_r)}">${st.trades ? sR(st.avg_r) : '--'}</td><td class="dim">${range(c)}</td>
     <td>${pf(st)}</td><td class="down">${st.max_drawdown_pct.toFixed(1)}%</td><td style="min-width:170px">${verd(c)}</td></tr>`; });
   return section('Compare bots', `each bot has its own $10,000 paper account · ${coinWord()} · click a row for that bot's details`,
-    table(['bot', 'return', 'closed', 'open', 'win rate', 'avg per trade', 'likely range', 'profit factor', 'max drawdown', 'verdict'], rows, 'no bots')
-    + `<div class="sub" style="margin-top:8px">"Avg per trade" is in R (1R = the amount risked), after fees and slippage. "Likely range" is where the true average
+    table(['bot', 'closed P&L', 'open P&L (live)', 'closed', 'open', 'win rate', 'avg per trade', 'likely range', 'profit factor', 'max drawdown', 'verdict'], rows, 'no bots')
+    + `<div class="sub" style="margin-top:8px">"Closed P&L" is banked. "Open P&L" is what the open trades would bank if closed right now (after the exit fee),
+       so it moves with the price. Every other column counts closed trades only.<br>"Avg per trade" is in R (1R = the amount risked), after fees and slippage. "Likely range" is where the true average
        probably sits (95%) given how many trades there are: while it straddles 0, the bot can't be told apart from break-even yet.</div>`);
+}
+function skippedOverview(bots) {
+  const rows = bots.map(b => { const s = b.skipped.stats; return `<tr class="cmp" data-sk="${b.key}" style="cursor:pointer"><td><b>${esc(b.name)}</b></td>
+    <td>${s.n}</td><td>${s.n ? pct(s.win_rate) : '--'}</td><td class="${cls(s.avg_r)}">${s.n ? sR(s.avg_r) : '--'}</td>
+    <td class="${cls(s.total_r)}">${s.n ? sR(s.total_r) : '--'}</td>
+    <td class="dim" style="white-space:normal">${!s.n ? 'none finished yet' : s.total_r < 0 ? `Skipping them <span class="up">saved ${sR(-s.total_r)}</span>` : `Skipping them <span class="down">missed ${sR(s.total_r)}</span>`}</td></tr>`; });
+  return section('Setups the bots did not take', `kept apart from real trades: no money in or out · followed to the end as if taken · ${coinWord()} · click a row for the list`,
+    table(['bot', 'skipped & finished', 'would have won', 'avg would-have', 'total would-have', 'so far'], rows, 'no bots'));
 }
 function pnlChart(bots) {
   const chips = bots.map(b => `<span class="chip ${hidden.has(b.key) ? 'off' : ''}" data-k="${b.key}"><i style="background:${colorOf(b.key)}"></i>${esc(b.name)}</span>`).join('');
-  return section('Profit & loss', `running total in $ from closed trades · ${coinWord()} · tap a name to hide or show it`,
+  return section('Profit & loss', `running total in $ from closed trades; the last point adds open trades at today's price · ${coinWord()} · tap a name to hide or show it`,
     `<div class="chips" id="pnlchips">${chips}</div><div class="pnl" id="pnlchart"></div>`);
 }
 function drawPnl(bots) {
@@ -1099,30 +1163,34 @@ function signalsView(bots) {
 // ---------------- Patterns: which conditions win, from real trades + what skipped setups WOULD have done ----------------
 const PV = { take: 'good', avoid: 'bad', unclear: 'unclear', few: 'early' };
 function patternsView(b) {
-  const p = b.patterns || { n: 0, features: [], take: [], avoid: [] };
-  const intro = `<div class="plain">Every setup this bot found is here: trades it took, <b>plus setups it skipped</b> (account full, cooldown, a copy's extra rule...)
-    followed to the end on 1-minute candles as if they'd been taken, so you see what <b>would</b> have happened. Each group gets a verdict only with
-    30+ trades, a strict 99% range clear of break-even, and the same result in the older and the newer half of the data, so a lucky spell
-    doesn't count. Every bot except Project has a brain that uses this same memory when it enters and exits (see Bot detail).</div>`;
-  if (!p.n) return section('Patterns', `${esc(b.name)} · ${coinWord()}`, intro + `<div class="empty">Nothing yet. Each setup is recorded from now on; skipped ones
-    appear once they reach their stop, target or time limit${b.shadows_open ? ` (${b.shadows_open} being followed now)` : ''}.</div>`);
+  const common = `Each group gets a verdict only with 30+ results, a strict 99% range clear of break-even, and the same result in the older and the
+    newer half of the data, so a lucky spell doesn't count.`;
+  return patternBlock(b, b.patterns_taken, 'Patterns in trades it took',
+      `<div class="plain">Only <b>real trades</b> ${esc(b.name)} took, with their real results (stop moves and early exits included). ${common}</div>`, 'trades')
+    + patternBlock(b, b.patterns_skipped, 'Patterns in setups it skipped',
+      `<div class="plain">Only <b>setups it did not take</b> (account full, cooldown, an extra rule, its brain...), followed to the end on 1-minute candles as if taken.
+       Not real money: this shows which skipped situations would have paid. ${common} The bots' brains learn from both kinds together.</div>`, 'skipped setups');
+}
+function patternBlock(b, p, title, intro, word) {
+  p = p || { n: 0, features: [], take: [], avoid: [] };
+  if (!p.n) return section(title, `${esc(b.name)} · ${coinWord()}`, intro + `<div class="empty">Nothing yet${word === 'skipped setups' && b.shadows_open
+    ? ` (${b.shadows_open} skipped setup${b.shadows_open > 1 ? 's' : ''} being followed now)` : ''}.</div>`);
   const o = p.overall;
   const li = (arr, empty) => arr.length ? `<ul style="margin:0;padding-left:18px">${arr.slice(0, 6).map(g => `<li>${esc(g.feature)}: <span style="font-weight:600;color:var(--text)">${esc(g.group)}</span>
     <span class="${cls(g.avg_r)}">${sR(g.avg_r)}</span> <span class="dim">(${g.n})</span></li>`).join('')}</ul>` : `<p>${empty}</p>`;
   const head = `<div class="big3">
-      <div><h4>All setups</h4><b class="${cls(o.avg_r)}">${sR(o.avg_r)}</b><p>${p.n} outcomes: ${p.real} real trades + ${p.shadow} skipped setups followed to the end
-        ${b.shadows_open ? `· ${b.shadows_open} still being followed` : ''} · ${pct(o.win_rate)} won</p></div>
-      <div><h4>Take more like these</h4>${li(p.take, 'none proven yet')}</div>
-      <div><h4>Avoid these</h4>${li(p.avoid, 'none proven yet')}</div></div>`;
+      <div><h4>All ${word}</h4><b class="${cls(o.avg_r)}">${sR(o.avg_r)}</b><p>${p.n} finished · ${pct(o.win_rate)} won</p></div>
+      <div><h4>Proven winners</h4>${li(p.take, 'none proven yet')}</div>
+      <div><h4>Proven losers</h4>${li(p.avoid, 'none proven yet')}</div></div>`;
   const cards = p.features.map(f => {
-    const rows = f.groups.map(g => `<tr><td style="white-space:normal">${esc(g.name)}</td><td>${g.n} <span class="dim">(${g.real} real · ${g.shadow} would-have)</span></td>
+    const rows = f.groups.map(g => `<tr><td style="white-space:normal">${esc(g.name)}</td><td>${g.n}</td>
       <td>${pct(g.win_rate)}</td><td class="${cls(g.avg_r)}">${sR(g.avg_r)}</td><td class="dim">${g.lo == null ? '--' : sR(g.lo) + ' to ' + sR(g.hi)}</td>
       <td><span class="verd ${PV[g.verdict]}">${esc(g.label)}</span></td></tr>`);
     return `<div class="card"><h3>${esc(f.title)}</h3><div class="sub">${esc(f.about)}${f.covered < p.n ? ` · ${f.covered} of ${p.n} have this number` : ''}</div>
-      ${table(['group', 'trades', 'won', 'avg', 'likely range', 'verdict'], rows, '')}</div>`; }).join('');
-  return section('Patterns', `${esc(b.name)} · ${coinWord()} · ${dfmt(p.first)} to ${dfmt(p.last)}`, intro + head + `<div class="cards" style="grid-template-columns:repeat(auto-fill,minmax(min(600px,100%),1fr))">${cards}</div>`
-    + `<div class="sub" style="margin-top:10px">"Would-have" results use the same entry, stop, target and time limit as a real trade, after fees and slippage; if one
-       1-minute candle touched both the stop and the target, it counts as a loss. Real trades of the Project copies include their stop moves and early exits.</div>`);
+      ${table(['group', word === 'trades' ? 'trades' : 'setups', 'won', 'avg', 'likely range', 'verdict'], rows, '')}</div>`; }).join('');
+  return section(title, `${esc(b.name)} · ${coinWord()} · ${dfmt(p.first)} to ${dfmt(p.last)}`, intro + head
+    + `<details><summary class="dim" style="cursor:pointer;margin:4px 0 10px">every condition, group by group (${p.features.length})</summary>
+       <div class="cards" style="grid-template-columns:repeat(auto-fill,minmax(min(600px,100%),1fr))">${cards}</div></details>`);
 }
 
 // ---------------- Brain: one bot's brain growing - what it learned, how honest its odds are, what its decisions were worth ----------------
@@ -1197,8 +1265,9 @@ function rulesView(bots) {
 // ---------------- Bot detail: one bot's numbers, equity curve, open trades and activity ----------------
 function kpis(b) {
   const st = b.stats;
-  return `<div class="kpis"><div><b class="${cls(st.pnl)}">${st.return_pct >= 0 ? '+' : ''}${st.return_pct.toFixed(1)}%</b><i>return (${sUsd(st.pnl)})</i></div>
-    <div><b>${st.trades}</b><i>closed trades · ${b.open.length} open</i></div><div><b>${st.trades ? pct(st.win_rate) : '--'}</b><i>win rate</i></div>
+  return `<div class="kpis"><div><b class="${cls(st.pnl)}">${sUsd(st.pnl)}</b><i>closed P&L (${st.return_pct >= 0 ? '+' : ''}${st.return_pct.toFixed(1)}%)</i></div>
+    <div><b class="${b.open.length ? cls(b.open_pnl) : ''}">${b.open.length ? sUsd(b.open_pnl) : '--'}</b><i>open P&L now · ${b.open.length} open</i></div>
+    <div><b>${st.trades}</b><i>closed trades</i></div><div><b>${st.trades ? pct(st.win_rate) : '--'}</b><i>win rate</i></div>
     <div><b>${pf(st)}</b><i>profit factor</i></div><div><b class="${cls(st.avg_r)}">${st.trades ? sR(st.avg_r) : '--'}</b><i>avg per trade</i></div>
     <div><b class="down">${st.max_drawdown_pct.toFixed(1)}%</b><i>max drawdown</i></div></div>`;
 }
@@ -1209,14 +1278,15 @@ function botView(b) {
      <td class="${cls(g.avg_r)}">${sR(g.avg_r)}</td><td class="${cls(g.pnl)}">${sUsd(g.pnl)}</td></tr>`; });
   const open = b.open.map(x => `<tr class="t" data-b="${b.key}" data-id="${x.id}"><td><b>${x.coin}</b></td><td>${SETUP[x.setup] || x.setup}</td>
      <td class="${x.side === 'long' ? 'up' : 'down'}">${x.side}</td><td>${tfmt(x.entry_time)}</td><td>${pz(x.entry)}</td><td>${pz(x.stop)}</td><td>${pz(x.target)}</td>
-     <td>${x.moves ? x.moves + ' move' + (x.moves > 1 ? 's' : '') : '--'}</td></tr>`);
+     <td>${x.moves ? x.moves + ' move' + (x.moves > 1 ? 's' : '') : '--'}</td>
+     <td class="${cls(x.unrealized)} ghost">${x.unrealized == null ? '--' : sUsd(x.unrealized) + ' · ' + sR(x.unrealized_r)}</td></tr>`);
   const ev = (b.events || []).slice().reverse().map(e => `<tr><td class="dim">${tfmt(e.t)}</td><td><b>${e.coin}</b></td><td style="white-space:normal">${esc(e.text)}</td></tr>`);
-  return section(esc(b.name), `${esc(b.strat)} · risk ${b.risk_pct}% per trade · equity ${usd(b.equity, 2)} · ${coinWord()}`,
+  return section(esc(b.name), `${esc(b.strat)} · risk ${b.risk_pct}% per trade · equity ${usd(b.equity, 2)}${b.equity_live != null && b.open.length ? ` (${usd(b.equity_live, 2)} counting open trades)` : ''} · ${coinWord()}`,
       `<div style="margin-bottom:10px">${verd(b.stats.confidence)}</div>${brainLine(b)}${kpis(b)}
       <div class="two"><div>${table(['setup', 'trades', 'win rate', 'avg', 'P&L'], rows, 'no closed trades yet')}
       ${crow.length ? '<div style="height:10px"></div>' + table(['coin (all coins)', 'trades', 'win rate', 'avg', 'P&L'], crow, '') : ''}</div>
       <div><div class="dim" style="font-size:11px;margin-bottom:4px">running P&L ($)</div><div class="eq" id="eq_bot"></div></div></div>`)
-    + section('Open trades', esc(b.name), table(['coin', 'setup', 'side', 'entered', 'entry', 'stop', 'target', 'adjusted'], open, 'no open trades'))
+    + section('Open trades', esc(b.name), table(['coin', 'setup', 'side', 'entered', 'entry', 'stop', 'target', 'adjusted', 'P&L now'], open, 'no open trades'))
     + section('Activity', `${esc(b.name)} · entries, exits, stop/target moves and skipped signals · newest first`, table(['when', 'coin', 'what'], ev, 'nothing yet'));
 }
 function modelLine(m) {
@@ -1262,14 +1332,43 @@ function tradesView(bots) {
     return `<tr class="t" data-b="${b.key}" data-id="${x.id}"><td>${esc(b.name)}</td><td><b>${x.coin}</b></td><td>${pill}</td><td>${SETUP[x.setup] || x.setup}</td>
       <td class="${x.side === 'long' ? 'up' : 'down'}">${x.side}</td><td>${tfmt(x.entry_time)}</td><td>${open ? '<span class="dim">open</span>' : tfmt(x.exit_time) + ' · ' + EXIT_SHORT[x.exit_kind || 'other']}</td>
       <td>${held < 60 ? held + 'm' : (held / 60).toFixed(1) + 'h'}</td><td>${pz(x.entry)}</td><td>${open ? `<span class="dim">stop ${pz(x.stop)} · target ${pz(x.target)}</span>` : pz(x.exit)}</td>
-      <td class="${open ? '' : cls(x.r)}">${open ? '--' : sR(x.r)}</td><td class="${open ? '' : cls(x.pnl)}">${open ? '--' : sUsd(x.pnl)}</td>
+      <td class="${cls(open ? x.unrealized_r : x.r)}${open ? ' ghost' : ''}" ${open ? 'title="open: what it would bank closing now"' : ''}>${open ? (x.unrealized_r == null ? '--' : sR(x.unrealized_r)) : sR(x.r)}</td>
+      <td class="${cls(open ? x.unrealized : x.pnl)}${open ? ' ghost' : ''}">${open ? (x.unrealized == null ? '--' : sUsd(x.unrealized)) : sUsd(x.pnl)}</td>
       <td class="why" title="${esc(why)}">${esc(why)}</td></tr>`; });
   const chips = [['all', 'All bots'], ...bots.map(b => [b.key, b.name])].map(([k, n]) => `<button data-tb="${k}" class="${k === tradeBot ? 'on' : ''}">${esc(n)}</button>`).join('');
-  return `<section><h2>Trades <span id="tcount">${rows.length ? `${rows.length} · newest first · click a row for the full story` : ''}${capped ? ' · showing each bot\'s newest 400 closed' : ''}</span></h2>
+  return `<section><h2>Trades taken <span id="tcount">${rows.length ? `${rows.length} · newest first · click a row for the full story` : ''}${capped ? ' · showing each bot\'s newest 400 closed' : ''}</span></h2>
     <div class="tabs" id="tbtabs">${chips}</div>
     <div class="wrap"><table id="trades">${rows.length ? `<tr><th>bot</th><th>coin</th><th>result</th><th>setup</th><th>side</th><th>entered</th><th>exited</th><th>held</th>
       <th>entry</th><th>exit</th><th>R</th><th>P&L</th><th>why it entered</th></tr>` + html.join('')
+      + `<tr><td colspan="13" class="dim" style="white-space:normal">Real trades only. Open trades show their live value in italics. Setups a bot passed on are on <b>Skipped setups</b>.</td></tr>`
       : '<tr><td class="empty">No trades yet - the bots are watching for setups. Trades appear here as soon as they open.</td></tr>'}</table></div></section>`;
+}
+
+// ---------------- Skipped setups: what the bot passed on, and what those setups did afterwards ----------------
+const RES = { target: 'reached target', stop: 'hit stop', time: 'time limit' };
+function skippedView(b) {
+  const k = b.skipped, s = k.stats;
+  const intro = `<div class="plain">Setups ${esc(b.name)} found but <b>did not trade</b>, followed on 1-minute candles with the same entry, stop, target and time
+    limit as a real trade would have had (after fees). No money moved: this shows whether its reasons for skipping helped or hurt.
+    ${b.shadows_open ? `${b.shadows_open} skipped setup${b.shadows_open > 1 ? 's are' : ' is'} still being followed.` : ''}</div>`;
+  if (!s.n) return section('Skipped setups', `${esc(b.name)} · ${coinWord()}`, intro + '<div class="empty">None finished yet.</div>');
+  const head = `<div class="big3" style="grid-template-columns:repeat(4,1fr)">
+    <div><h4>Skipped & finished</h4><b>${s.n}</b></div>
+    <div><h4>Would have won</h4><b>${pct(s.win_rate)}</b><p>${s.wins} of ${s.n}</p></div>
+    <div><h4>Avg would-have</h4><b class="${cls(s.avg_r)}">${sR(s.avg_r)}</b></div>
+    <div><h4>Total would-have</h4><b class="${cls(s.total_r)}">${sR(s.total_r)}</b><p>${s.total_r < 0 ? 'skipping them saved this much' : 'skipping them missed this much'}</p></div></div>`;
+  const why = k.reasons.map(g => `<tr><td style="white-space:normal">${esc(g.label)}</td><td>${g.n}</td><td>${pct(g.win_rate)}</td>
+    <td class="${cls(g.avg_r)}">${sR(g.avg_r)}</td><td class="${cls(g.total_r)}">${sR(g.total_r)}</td>
+    <td class="dim">${g.total_r < 0 ? 'this reason saved money' : 'this reason cost money'}</td></tr>`);
+  const list = k.rows.map(x => `<tr><td>${tfmt(x.time)}</td><td><b>${x.coin}</b></td><td>${SETUP[x.setup] || x.setup}</td>
+    <td class="${x.side === 'long' ? 'up' : 'down'}">${x.side}</td><td style="white-space:normal;max-width:320px" class="dim">${esc(x.skip)}</td>
+    <td>${pz(x.entry)} <span class="dim">stop ${pz(x.stop)} · target ${pz(x.target)}</span></td>
+    <td>${RES[x.result] || esc(x.result || '')}</td><td class="${cls(x.r)} ghost">${sR(x.r)}</td></tr>`);
+  return section('Skipped setups', `${esc(b.name)} · ${coinWord()} · not real trades`, intro + head
+      + '<h4 class="dim" style="margin:4px 0 6px">Why they were skipped, and what that was worth</h4>'
+      + table(['reason', 'setups', 'would have won', 'avg', 'total', ''], why, '')
+      + `<h4 class="dim" style="margin:16px 0 6px">Every skipped setup <span style="font-weight:400">· newest first${k.total > k.rows.length ? ` · newest ${k.rows.length} of ${k.total}` : ''}</span></h4>`
+      + table(['found', 'coin', 'setup', 'side', 'why skipped', 'plan', 'what happened', 'would-have R'], list, ''));
 }
 
 // ---------------- page ----------------
@@ -1278,12 +1377,13 @@ function render() {
   if (!data) return;
   const bots = data.bots;
   charts.forEach(c => c.remove()); charts = [];
-  $('views').innerHTML = VIEWS.map(([k, n]) => `<button data-v="${k}" class="${k === view ? 'on' : ''}">${n}</button>`).join('');
+  $('views').innerHTML = VIEW_GROUPS.map(([g, vs]) => `<div class="grp"><span>${g}</span>${vs.map(([k, n]) =>
+    `<button data-v="${k}" class="${k === view ? 'on' : ''}">${n}</button>`).join('')}</div>`).join('');
   $('views').querySelectorAll('button').forEach(b => b.onclick = () => go(b.dataset.v));
   $('ctabs').innerHTML = [['all', 'All coins'], ...COINS.map(c => [c, c])].map(([k, n]) => `<button data-c="${k}" class="${k === ctab ? 'on' : ''}">${n}</button>`).join('');
   $('ctabs').querySelectorAll('button').forEach(b => b.onclick = () => { ctab = b.dataset.c; store('journalCoin', ctab); load(); });
   const bsel = $('bsel');
-  bsel.style.display = view === 'bot' || view === 'vs' || view === 'patterns' || view === 'brain' ? '' : 'none';
+  bsel.style.display = view === 'bot' || view === 'vs' || view === 'patterns' || view === 'brain' || view === 'skipped' ? '' : 'none';
   const brains = bots.filter(b => b.brain_tab);
   if (!brains.some(b => b.key === brainSel)) brainSel = brains.length ? (brains.find(b => b.key === 'b8') || brains[0]).key : '';
   const clones = bots.filter(b => b.vs);
@@ -1293,7 +1393,8 @@ function render() {
   bsel.innerHTML = `<label>${view === 'vs' ? 'Copy' : 'Bot'}</label>` + pickList.map(b => `<button data-k="${b.key}" class="${b.key === picked ? 'on' : ''}">${esc(b.name)}</button>`).join('');
   bsel.querySelectorAll('button').forEach(x => x.onclick = () => { if (view === 'vs') { vsSel = x.dataset.k; store('dashVs', vsSel); } else if (view === 'brain') { brainSel = x.dataset.k; store('dashBrain', brainSel); } else { botSel = x.dataset.k; store('journalTab', botSel); } render(); });
   let html = '';
-  if (view === 'overview') html = compare(bots) + pnlChart(bots);
+  if (view === 'overview') html = compare(bots) + pnlChart(bots) + skippedOverview(bots);
+  else if (view === 'skipped') html = skippedView(bots.find(b => b.key === botSel));
   else if (view === 'vs') html = clones.length ? vsSummary(clones) + vsDetail(clones.find(b => b.key === vsSel)) : section('Side by side', '', '<div class="empty">No Project copies are running.</div>');
   else if (view === 'exits') html = exitsView(bots);
   else if (view === 'signals') html = signalsView(bots);
@@ -1307,6 +1408,7 @@ function render() {
   if (view === 'bot') drawBotEquity(bots.find(b => b.key === botSel));
   if (view === 'brain') drawBrain(brains.find(b => b.key === brainSel));
   $('sections').querySelectorAll('tr.cmp[data-k]').forEach(r => r.onclick = () => go('bot', () => { botSel = r.dataset.k; store('journalTab', botSel); }));
+  $('sections').querySelectorAll('tr.cmp[data-sk]').forEach(r => r.onclick = () => go('skipped', () => { botSel = r.dataset.sk; store('journalTab', botSel); }));
   $('sections').querySelectorAll('tr.cmp[data-vs]').forEach(r => r.onclick = () => { vsSel = r.dataset.vs; store('dashVs', vsSel); render(); });
   $('sections').querySelectorAll('#pnlchips .chip').forEach(c => c.onclick = () => {
     const k = c.dataset.k; hidden.has(k) ? hidden.delete(k) : hidden.add(k); store('dashHidden', [...hidden]); render(); });
@@ -1314,8 +1416,15 @@ function render() {
   $('sections').querySelectorAll('tr.t').forEach(r => r.onclick = () => openTrade(r.dataset.b, r.dataset.id));
 }
 async function load() {
-  try { data = await getJSON('/api/journal' + (ctab === 'all' ? '' : '?coin=' + ctab)); render(); if (openId) openTrade(openId[0], openId[1], true); }
-  catch (e) { $('sections').innerHTML = `<section class="empty">Can't reach the terminal (${esc(e.message)}). Is terminal.py still running?</section>`; }
+  const clock = ms => new Date(ms).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit', second: '2-digit' });
+  try {
+    data = await getJSON('/api/journal' + (ctab === 'all' ? '' : '?coin=' + ctab)); lastOk = Date.now(); render(); if (openId) openTrade(openId[0], openId[1], true);
+    $('updated').textContent = `Updated ${clock(lastOk)} · refreshes every 15 seconds`; $('updated').className = '';
+  } catch (e) {
+    $('updated').className = 'stale';
+    if (!data) $('sections').innerHTML = `<section class="empty">Can't reach the terminal (${esc(e.message)}). Is terminal.py still running?</section>`;
+    $('updated').textContent = `Can't reach the terminal - ${data ? 'showing data from ' + clock(lastOk) : 'is terminal.py running?'} · retrying every 15 seconds`;
+  }
 }
 function closeDrawer() { document.body.classList.remove('open'); openId = null; if (detailChart) { detailChart.remove(); detailChart = null; } }
 $('dx').onclick = closeDrawer; $('shade').onclick = closeDrawer;
