@@ -1549,8 +1549,8 @@ BACKUP = {"status": None, "running": False, "asked": 0.0}
 
 
 def backup_worker():
-    """Backs up data/ once a day (zip in backups/, copy in OneDrive), first check 10 minutes after start,
-    or right away when asked from the page. Never includes key files."""
+    """Brings the backup (a mirror of data/ in OneDrive, only new or changed files copied) up to date once a day,
+    first check 10 minutes after start, or right away when asked from the page. Never includes key files."""
     BACKUP["status"] = bk.load_status()
     next_check = time.time() + bk.FIRST_CHECK_S
     while True:
@@ -3233,8 +3233,9 @@ function backupBox(h) {
   if (d.running) msg = '<span class="dim">backing up...</span>';
   else if (!s) msg = `<span class="dim">no backup yet - the first one runs ~10 min after start, then every ${d.every_h || 24}h</span>`;
   else if (!s.ok) msg = `<span class="r">failed ${when(s.at)}: ${s.error || 'unknown error'}</span>`;
-  else msg = `<span class="${s.cloud_file ? 'g' : 'y'}">${s.cloud_file ? 'saved + copied to OneDrive' : 'saved on this PC only'}</span>`
-    + `<span class="dim">${when(s.at)} · ${s.mb} MB${s.skipped ? ' · ' + s.skipped + ' file(s) skipped (busy)' : ''}${s.cloud_error ? ' · ' + s.cloud_error : ''}</span>`;
+  else msg = `<span class="${s.cloud_file ? 'g' : 'y'}">${s.cloud_file ? 'up to date in OneDrive' : 'up to date on this PC only'}</span>`
+    + `<span class="dim">${when(s.at)} · ${s.copied != null ? s.copied + ' new/changed file' + (s.copied === 1 ? '' : 's') + ' (' + s.copied_mb + ' MB) · ' : ''}${s.mb} MB in total${s.history_mb ? ' + ' + s.history_mb + ' MB of previous versions' : ''}${s.skipped ? ' · ' + s.skipped + ' file(s) skipped (busy)' : ''}${s.cloud_error ? ' · ' + s.cloud_error : ''}</span>`
+    + (s.space_note ? `<span class="y">${s.space_note}</span>` : '');
   return `<div id="bkbox"><b>Backup</b>${msg}${btn}</div>`;
 }
 // the interval data check: problems in the data the bots trade on

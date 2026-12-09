@@ -9,8 +9,8 @@ folders with fake exchanges / a fake Coinalyze, never your real data.
   futures     a "file in use" error while saving is no longer taken for a rejected key; one download that keeps
               failing no longer holds up every other coin's data; a malformed bar is skipped; an unreadable file is
               set aside and downloaded again
-  backups     half-written backups left by a shutdown are cleared; two backups in the same minute don't share a file;
-              every backup is re-read and checked before it counts
+  backups     half-copied files left by a shutdown are cleared; two backups at once take turns; a copy that came
+              out the wrong size never replaces the good one
   data check  repeated / blank rows inside futures files are reported
 """
 import _setup
@@ -196,37 +196,37 @@ check("futures: one download that keeps failing doesn't hold up the others",
 oi.STATUS.clear(); oi.STATUS.update(saved_state[4])
 oi.path_for = real_path
 
-# ---------- backups ----------
+# ---------- backups (a mirror of data/, only new or changed files copied) ----------
+import os
 data = tmp / "bk" / "data"; (data / "paper").mkdir(parents=True)
 (data / "paper" / "a.json").write_text("{}"); (data / "x.parquet").write_bytes(b"abc" * 1000)
 out, cloud = tmp / "bk" / "backups", tmp / "bk" / "cloud"
-out.mkdir()
-left = out / "data-2026-01-01_0000.zip.part"; left.write_bytes(b"x" * 1000)
-import os
+mir = cloud / bk.CLOUD_FOLDER / bk.MIRROR
+mir.mkdir(parents=True)
+left = mir / "x.parquet.999.part"; left.write_bytes(b"x" * 1000)
 os.utime(left, (time.time() - 7200, time.time() - 7200))
-fresh = out / "data-2026-01-01_0001.zip.part"; fresh.write_bytes(b"x")       # a backup being written right now
+fresh = mir / "y.parquet.998.part"; fresh.write_bytes(b"x")                # a copy being written right now
 s1 = bk.make_backup(data=data, out=out, cloud=cloud, status_file=tmp / "bk" / "st.json", say=lambda *a: None)
-s2 = bk.make_backup(data=data, out=out, cloud=cloud, status_file=tmp / "bk" / "st.json", say=lambda *a: None)
-check("backups: a half-written backup left by a shutdown is cleared", not left.exists())
+check("backups: a half-copied file left by a shutdown is cleared", s1["ok"] and not left.exists(), s1)
 check("backups: ...but never one that's still being written", fresh.exists())
-check("backups: two backups in the same minute are two files", s1["ok"] and s2["ok"] and s1["file"] != s2["file"]
-      and len(list(out.glob("data-*.zip"))) == 2, (s1.get("file"), s2.get("file")))
-check("backups: both copied to the cloud folder in full", len(list((cloud / bk.CLOUD_FOLDER).glob("data-*.zip"))) == 2)
-broken = tmp / "bk" / "broken.zip"
-with zipfile.ZipFile(broken, "w", compression=zipfile.ZIP_STORED) as z:
-    z.writestr("data/a.txt", "abc" * 1000); z.writestr("data/b.txt", "xyz")
-b = bytearray(broken.read_bytes()); i = b.find(b"abcabc"); b[i + 10] = ord("Q"); broken.write_bytes(bytes(b))
-try:
-    bk._verify(broken, 2); caught = False
-except Exception:
-    caught = True
-check("backups: a zip that doesn't match its checksums is caught before it counts", caught)
-real_write = zipfile.ZipFile.write
-zipfile.ZipFile.write = lambda self, *a, **k: None            # a zip that silently came out empty
-s3 = bk.make_backup(data=data, out=out, cloud=False, status_file=tmp / "bk" / "st3.json", say=lambda *a: None)
-zipfile.ZipFile.write = real_write
-check("backups: a backup missing files is reported as failed, and no broken zip is left",
-      not s3["ok"] and not list(out.glob(f"*.{os.getpid()}.part")), (s3.get("ok"), s3.get("error")))
+fresh.unlink()
+(data / "x.parquet").write_bytes(b"abcd" * 1000); os.utime(data / "x.parquet", (time.time() + 5, time.time() + 5))
+res = []
+th = [threading.Thread(target=lambda: res.append(bk.make_backup(data=data, out=out, cloud=cloud, status_file=tmp / "bk" / "st.json",
+                                                                 say=lambda *a: None))) for _ in range(2)]
+[t.start() for t in th]; [t.join() for t in th]
+check("backups: two at once (button + daily) take turns: both fine, the file copied once",
+      all(r["ok"] for r in res) and sorted(r["copied"] for r in res) == [0, 1] and (mir / "x.parquet").read_bytes() == b"abcd" * 1000,
+      [(r["ok"], r["copied"]) for r in res])
+real_copy = bk.shutil.copyfile
+def short_copy(src, dst):
+    Path(dst).write_bytes(Path(src).read_bytes()[:10])                      # a copy that came out cut short
+bk.shutil.copyfile = short_copy
+(data / "x.parquet").write_bytes(b"efgh" * 1000); os.utime(data / "x.parquet", (time.time() + 10, time.time() + 10))
+s3 = bk.make_backup(data=data, out=out, cloud=cloud, status_file=tmp / "bk" / "st.json", say=lambda *a: None)
+bk.shutil.copyfile = real_copy
+check("backups: a copy that comes out the wrong size is never swapped in (old copy kept, no .part left)",
+      s3["skipped"] == 1 and (mir / "x.parquet").read_bytes() == b"abcd" * 1000 and not list(mir.rglob("*.part")), s3)
 
 # ---------- data check: futures file contents ----------
 dd = tmp / "dc"; (dd / "open_interest").mkdir(parents=True)

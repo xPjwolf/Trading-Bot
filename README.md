@@ -28,7 +28,7 @@ A live trading terminal for **BTC, ETH, SOL and ZEC**, running locally in your b
 | `trade_memory.py` | The bots' memory: each setup's numbers, plus what skipped setups would have done (the dashboard's Patterns tab) |
 | `backtest.py` | Tests the strategies on saved history and writes `backtest_report.html` |
 | `data_check.py` | Checks the data the bots trade on, every 30 min inside the terminal (or run it yourself) |
-| `backup_data.py` | Backs up your `data/` folder once a day (inside the terminal) to `backups/` and OneDrive |
+| `backup_data.py` | Backs up your `data/` folder to OneDrive once a day (inside the terminal), copying only new or changed files |
 | `tests/` | Automatic checks of the bots and data handling, run by GitHub on every update (`python tests/run_all.py` runs them yourself) |
 
 ## Setup (once per computer)
@@ -52,8 +52,8 @@ A live trading terminal for **BTC, ETH, SOL and ZEC**, running locally in your b
 `.gitignore` keeps these files on your computer only:
 
 - `coinalyze_key.txt` and any other key or secret files. **Never upload these, even to a private repo.**
-- `data/`: candles, order books, futures data, and your paper accounts and journal. It's too big and grows daily, so it's backed up to `backups/` and OneDrive instead (see below).
-- `backups/`, which holds the backup zips.
+- `data/`: candles, order books, futures data, and your paper accounts and journal. It's too big and grows daily, so it's backed up to OneDrive instead (see below).
+- `backups/`, which holds the backup when OneDrive isn't set up (and any old backup zips).
 - Generated files (`chart.html`, `backtest_report.html`, `backtest_trades.csv`) and Python cache files.
 - Windows duplicate downloads, like `fetch_candles (2).py`.
 
@@ -61,19 +61,26 @@ If you ever use exchange API keys, never turn on **withdrawals** for them.
 
 ## Backing up your data
 
-**Automatic:** while the terminal runs, it backs up `data/` once a day (first check ~10 minutes after start):
-- a zip in `backups/` on this PC (the newest 10 are kept), and
-- a copy in **OneDrive, in a folder called `Trading-Bot backups`** (the newest 7 are kept).
+**Automatic:** while the terminal runs, it backs up `data/` to **OneDrive, in a folder called `Trading-Bot backups`**, once a day
+(first check ~10 minutes after start):
+- `Trading-Bot backups/data` is an exact copy of your `data/` folder as of the last backup.
+- Only new or changed files are copied. A finished hour of order books never changes, so it's copied once and never again.
+  The backup stays about the size of your data instead of piling up copies.
+- `Trading-Bot backups/history/<date>` keeps the previous version of any file that changed or disappeared, for 7 days.
+- If your `data/` folder ever looks emptied out, the backup refuses to touch the copy and says so.
+- The panel warns you when the backup gets near the 5 GB of a free OneDrive.
 
-OneDrive is found by itself once the OneDrive app is signed in on this PC. Until then backups stay on this PC only.
-Key files (`coinalyze_key.txt` and the like) are never put in a backup.
+OneDrive is found by itself once the OneDrive app is signed in on this PC. Until then the same backup goes to `backups/` in this folder.
+Key files (`coinalyze_key.txt` and the like) are never copied.
 
 Click the live dot at the top to see the last backup, or press **back up now**. You can also run it yourself:
 ```
 python backup_data.py
 ```
 
-To restore, unzip a backup into this folder so the `data/` folder comes back.
+**To restore:** close the terminal, then copy `Trading-Bot backups/data` back into this folder. For an older copy of one file, look in `history/`.
+
+Backup zips from before this change (`data-*.zip`) are left where they are; delete them whenever you like.
 
 ## Data check
 
