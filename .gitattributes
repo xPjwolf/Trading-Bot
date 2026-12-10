@@ -1,0 +1,48 @@
+# Line endings: text files are stored AND checked out with LF on every machine (Windows and Linux), whatever
+# each PC's core.autocrlf says, so live files stay byte-identical to GitHub (docs/DEPLOY.md hash checks use
+# git hash-object --no-filters). dev/check_repo_hygiene.py requires every tracked file to be explicit text + LF.
+
+# Fallback for anything not listed below.
+* text=auto eol=lf
+
+# Text files (explicit).
+*.py            text eol=lf
+*.md            text eol=lf
+*.txt           text eol=lf
+*.yml           text eol=lf
+*.yaml          text eol=lf
+*.json          text eol=lf
+*.toml          text eol=lf
+*.cfg           text eol=lf
+*.ini           text eol=lf
+*.csv           text eol=lf
+*.html          text eol=lf
+*.css           text eol=lf
+*.js            text eol=lf
+.gitignore      text eol=lf
+.gitattributes  text eol=lf
+# Batch and PowerShell files stay LF too: the live schedule_openindex_checkup.cmd is LF today and runs fine.
+# cmd.exe misreads only labels/goto in LF files; dev/check_repo_hygiene.py blocks those in .cmd files.
+*.cmd           text eol=lf
+*.bat           text eol=lf
+*.ps1           text eol=lf
+
+# Binary files: never converted, never diffed as text (none are tracked today; the hygiene check blocks them).
+*.png      binary
+*.jpg      binary
+*.jpeg     binary
+*.gif      binary
+*.ico      binary
+*.pdf      binary
+*.zip      binary
+*.7z       binary
+*.gz       binary
+*.tgz      binary
+*.parquet  binary
+*.feather  binary
+*.pkl      binary
+*.pickle   binary
+*.joblib   binary
+*.db       binary
+*.sqlite   binary
+*.sqlite3  binary

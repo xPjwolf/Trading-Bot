@@ -50,3 +50,69 @@ tests/ui/.cache/
 .pytest_cache/
 *.egg-info/
 pip-log.txt
+
+# ============================================================
+#  Added by the git hygiene review (dev/check_repo_hygiene.py enforces the same rules in CI)
+#  Never add a rule that matches all *.md, *.json, *.csv, *.html or *.txt: it would hide real files.
+# ============================================================
+
+# --- Local-only AI handoffs, bundles and audit notes (live folder only, never public) ---
+# The .md notes are anchored to the top folder (leading /) so docs/ and tests/ are never affected.
+*bundle*.txt
+/*_ONBOARDING.md
+/OPENINDEX_*.md
+/AI-Collaboration-*.md
+*.patch
+*.diff
+
+# --- Live-only markers (docs/DEPLOY.md): never committed, never deployed ---
+/LIVE_INSTANCE
+/DEPLOYED_VERSION
+
+# --- Logs, databases, raw data dumps and saved models, anywhere ---
+*.log
+*.db
+*.sqlite
+*.sqlite3
+*.parquet
+*.feather
+*.pkl
+*.pickle
+*.joblib
+*.jsonl
+
+# --- Archives (*.zip is above) and leftovers: backups, swap files, merge leftovers, Office lock files ---
+*.7z
+*.rar
+*.tar
+*.gz
+*.tgz
+*.bak
+*.tmp
+*.orig
+*.rej
+*.swp
+*~
+~$*
+
+# --- More credential shapes (never opened, just never uploaded) ---
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+credentials*.json
+wiki.json
+.netrc
+.pypirc
+.openindex/
+
+# --- Local AI / editor settings ---
+.claude/settings.local.json
+.vscode/
+.idea/
+
+# --- Browser-test screenshots (normally in the sandbox; guards a misconfigured run) ---
+tests/ui/screens/
+
+# --- Windows duplicate downloads beyond (5), e.g. "terminal (12).py" ---
+* ([0-9]*).*

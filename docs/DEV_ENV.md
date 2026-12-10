@@ -1,13 +1,13 @@
 # Development Python environment (DEV only)
 
-How the Git checkout (`C:\Users\pwolf\Documents\GitHub\Trading-Bot`) gets its own Python packages without touching the live terminal's Python. Nothing here runs in, or is deployed to, the live folder.
+How the Git checkout (`%USERPROFILE%\Documents\GitHub\Trading-Bot`) gets its own Python packages without touching the live terminal's Python. Nothing here runs in, or is deployed to, the live folder.
 
 ## What it is
 
 - **Interpreter:** the PC's existing Microsoft Store Python 3.13, the same one live uses. No other Python is installed.
 - **`.venv/`** inside the checkout holds every package. A virtual environment switches off the user's shared site-packages (where live's packages live), so live's packages are invisible to DEV and DEV installs can't land there.
 - **`constraints.txt`** pins every package, including the indirect ones, to the exact versions live runs today. `requirements.txt` stays unchanged: it lists *what* is needed, `constraints.txt` says *which version*.
-- **`dev/`** holds the tools: `setup_venv.ps1` (create or update `.venv`), `check_env.py` (folder, isolation and package checks), `test_check_env.py` (CI checks of those safeguards), `run_tests.ps1` (test wrapper, switched off for now) and `inventory-windows-py313.txt` (the resolved package list on Windows, no personal paths).
+- **`dev/`** holds the tools: `setup_venv.ps1` (create or update `.venv`), `check_env.py` (folder, isolation and package checks), `test_check_env.py` (CI checks of those safeguards), `run_tests.ps1` (test wrapper, switched off for now), `inventory-windows-py313.txt` (the resolved package list on Windows, no personal paths), and `check_repo_hygiene.py` + `test_check_repo_hygiene.py` (the mandatory pre-publication check, also run in CI, that keeps keys, data, logs, bundles, personal paths and CRLF out of the public repo; see CLAUDE.md "Before publishing").
 - `dev/`, `constraints.txt`, `.venv/` and `.tmp/` are outside the deployment's allowed paths (`docs/DEPLOY.md`), so they never reach live.
 
 ## Set up or update
