@@ -12,12 +12,15 @@ How it stays safe (fails closed):
   or data/ that merely sits in the folder.
 - Names come first. A file whose name or type is prohibited, not on the allow-list, has unusual characters, or is
   not a plain file (symlink, submodule, conflict entry...) is reported and its contents are NEVER read.
-- Only approved source and documentation files are content-scanned (CRLF, batch labels, personal paths,
-  secret-shaped text), always by exact path (literal pathspecs), never by wildcard.
+- Only approved source and documentation blobs are read, by object id, after the name and entry checks. Each must
+  be plain UTF-8 text (no NUL bytes, control characters, byte-order mark or other encodings) whatever
+  .gitattributes says; anything else is reported as binary/unsupported content. Content checks (CRLF, batch labels,
+  personal paths, secret-shaped text) run here in Python on that verified text, never through git grep -I, which
+  silently skips files that look binary.
 - It prints file names, rule names and counts only: never file contents, secret values or personal path values.
 - Any Git error stops the check with a failure.
 """
-import argparse, fnmatch, re, subprocess, sys
+import argparse, fnmatch, hashlib, re, subprocess, sys
 from pathlib import Path, PurePosixPath
 
 MAX_BYTES = 1_000_000
@@ -41,7 +44,13 @@ PROHIBITED = [
     ("bundle, patch or AI handoff note", ["*bundle*.txt", "*.patch", "*.diff", "/*_onboarding.md",
                                           "/openindex_*.md", "/ai-collaboration-*.md"]),
     ("live-only marker", ["/live_instance", "/deployed_version"]),
-    ("local tool settings", [".claude/settings.local.json", ".vscode/*", ".idea/*"]),
+    ("local tool settings", [".claude/settings.local.json", "*/.claude/settings.local.json", ".vscode/*",
+                             "*/.vscode/*", ".idea/*", "*/.idea/*"]),
+    ("local environment, cache or system file", ["__pycache__/*", "*/__pycache__/*", "*.pyc", ".venv/*", "*/.venv/*",
+                                                 "venv/*", "*/venv/*", ".tmp/*", "*/.tmp/*", ".pytest_cache/*",
+                                                 "*/.pytest_cache/*", ".ipynb_checkpoints/*", "*/.ipynb_checkpoints/*",
+                                                 "*.egg-info/*", "tests/ui/.cache/*", "thumbs.db", "desktop.ini",
+                                                 ".ds_store"]),
     ("generated report", ["/chart.html", "/backtest_report.html", "/backtest_trades.csv", "tests/ui/screens/*"]),
 ]
 WINDOWS_DUPLICATE = re.compile(r" \(\d+\)\.[^/]*$")
@@ -53,26 +62,27 @@ DIR_EXT = {".github/workflows/": {".yml"}, "dev/": {".py", ".ps1", ".txt"},
            "docs/": {".md"}, "tests/": {".py", ".md"}}
 
 # Personal absolute paths: a Windows, Linux or Mac user folder. Placeholder user names are fine.
-PATH_GREP = r"[A-Za-z]:[\\/]+Users[\\/]+[A-Za-z0-9._-]+|/(home|Users)/[A-Za-z0-9._-]+"
 PATH_RE = re.compile(r"[A-Za-z]:[\\/]+Users[\\/]+([A-Za-z0-9._-]+)|/(?:home|Users)/([A-Za-z0-9._-]+)")
 PLACEHOLDER_USERS = {"name", "someone", "user", "username", "you", "example", "public", "default"}
-# The only approved real paths: the LIVE-folder guards in the dev tools (kept until the LIVE_INSTANCE guard replaces
-# them). Each is pinned to its file AND the exact shape of its one line; the user name itself is not written here.
-_USER = r"[A-Za-z]:\\Users\\[A-Za-z0-9._-]+\\Downloads\\cmd"
+# The only approved real paths: the three LIVE-folder guard lines in the dev tools, kept unchanged until the
+# LIVE_INSTANCE guard replaces them. Each is pinned to its file and the SHA-256 of its exact line (UTF-8, without the
+# line break), so a different user name, drive letter, folder or even spacing fails. The path itself is not written
+# here and is never printed. Changing a guard line means a reviewed PR that updates its fingerprint.
 FUNCTIONAL_PATH_GUARDS = {
-    "dev/check_env.py": re.compile(r'LIVE_DIR = Path\(r"' + _USER + r'"\)'),
-    "dev/run_tests.ps1": re.compile(r"\$LiveDir = '" + _USER + "'"),
-    "dev/setup_venv.ps1": re.compile(r"\$LiveDir = '" + _USER + "'"),
+    "dev/check_env.py": "dc67b4ebc28c4fcfba5857c5a0638fb16b6bee3f99bab7c8a62bb53574db01c5",
+    "dev/run_tests.ps1": "da93699f55cd8972f8a3221aba3c9292fe170dae89d91db1e8417ee08ac10c28",
+    "dev/setup_venv.ps1": "da93699f55cd8972f8a3221aba3c9292fe170dae89d91db1e8417ee08ac10c28",
 }
 
-SECRET_PATTERNS = {
+SECRET_PATTERNS = {name: re.compile(pattern, re.M) for name, pattern in {
     "private key block": r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
     "GitHub token": r"gh[pousr]_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,}",
     "API secret key": r"(^|[^A-Za-z0-9])sk-(ant-)?[A-Za-z0-9_-]{32,}",
     "AWS access key": r"AKIA[0-9A-Z]{16}",
     "Slack token": r"xox[abprs]-[A-Za-z0-9-]{10,}",
-}
-CMD_LABELS = ["^[[:space:]]*:[A-Za-z]", "goto", "call[[:space:]]+:"]
+}.items()}
+CMD_LABELS = re.compile(r"^[ \t]*:[A-Za-z]|goto|call\s+:", re.I | re.M)
+ALLOWED_CONTROLS = {"\t", "\n", "\r"}            # CR is allowed here only so it can be reported as CRLF below
 
 # Synthetic names (never real files) that .gitignore must keep ignoring / must never hide.
 MUST_IGNORE = [
@@ -84,6 +94,9 @@ MUST_IGNORE = [
     "notes.zip", "notes.7z", "notes.tar", "notes.tgz", "notes.rar", "chart.html", "backtest_report.html",
     "backtest_trades.csv", "terminal (2).py", "terminal (12).py", "tests/ui/screens/a.png", "tests/ui/.cache/x.js",
     "__pycache__/x.pyc", ".venv/x.py", ".tmp/x.txt", ".vscode/settings.json",
+    "tests/.vscode/x.py", "docs/.idea/x.md", "dev/.claude/settings.local.json", "tests/__pycache__/x.py",
+    "dev/.venv/x.py", "tests/venv/x.py", "docs/.tmp/x.md", "tests/.pytest_cache/x.py", "tests/.ipynb_checkpoints/x.py",
+    "dev/x.egg-info/PKG-INFO",
 ]
 MUST_NOT_IGNORE = [
     "terminal.py", "README.md", "PHONE.md", "CLAUDE.md", "requirements.txt", "constraints.txt",
@@ -92,17 +105,17 @@ MUST_NOT_IGNORE = [
     "tests/ui/README.md", "docs/DEPLOY.md", "docs/ARCHITECTURE.md", "docs/NEW_GUIDE.md", "docs/OPENINDEX_GUIDE.md",
     "docs/ONBOARDING_NOTES.md", "docs/patching.md", "dev/new_tool.py", "dev/check_repo_hygiene.py",
     "dev/inventory-windows-py313.txt", ".github/workflows/tests.yml", ".gitattributes",
+    "docs/vscode-setup.md", "docs/idea-notes.md", "dev/claude_settings_notes.md", "tests/test_venv_guard.py",
+    "docs/cache.md",
 ]
 
 
-def git(repo, *args, data=None, ok=(0,), literal=False):
-    # literal=True: paths after "--" are exact names, never wildcards (git grep; check-ignore refuses this option)
-    cmd = ["git", *(["--literal-pathspecs"] if literal else []), "-c", "core.quotepath=off", "-c", "color.ui=never",
-           "-C", str(repo), *args]
+def git(repo, *args, data=None, ok=(0,), raw=False):
+    cmd = ["git", "-c", "core.quotepath=off", "-c", "color.ui=never", "-C", str(repo), *args]
     r = subprocess.run(cmd, input=data, capture_output=True)
     if r.returncode not in ok:
         raise SystemExit(f"repo hygiene: git {args[0]} failed (exit {r.returncode}); check stopped")
-    return r.stdout.decode("utf-8", "replace")
+    return r.stdout if raw else r.stdout.decode("utf-8", "replace")
 
 
 def zsplit(text):
@@ -151,20 +164,37 @@ def entries(repo, rev):
     return out
 
 
-def grep(repo, rev, paths, *args):
-    """git grep over exact approved paths only. Returns (path, rest) pairs; never prints anything."""
-    found = []
-    for i in range(0, len(paths), 100):              # never call with an empty path list (that means "everything")
-        chunk = paths[i:i + 100]
-        where = ["--cached"] if rev is None else []
-        tail = [] if rev is None else [rev]
-        out = git(repo, "grep", *where, "-I", *args, *tail, "--", *chunk, ok=(0, 1), literal=True)
-        for line in out.splitlines():
-            if rev is not None:
-                line = line[len(rev) + 1:]          # "rev:path..."
-            path, _, rest = line.partition(":")
-            found.append((path, rest))
-    return found
+def read_blobs(repo, shas):
+    """Raw bytes of the given blobs, by object id. Called only with approved, size-checked files."""
+    wanted = sorted(set(shas))
+    if not wanted:
+        return {}
+    out = git(repo, "cat-file", "--batch", data=("\n".join(wanted) + "\n").encode(), raw=True)
+    blobs, pos = {}, 0
+    for _ in wanted:
+        nl = out.index(b"\n", pos)
+        head = out[pos:nl].split()
+        if len(head) != 3 or head[1] != b"blob":
+            raise SystemExit("repo hygiene: unexpected object while reading an approved file; check stopped")
+        size = int(head[2])
+        blobs[head[0].decode()] = out[nl + 1:nl + 1 + size]
+        pos = nl + 1 + size + 1
+    return blobs
+
+
+def as_text(data):
+    """(text, None) for plain UTF-8 text, or (None, reason) for binary or unsupported encoded content."""
+    if data.startswith(b"\xef\xbb\xbf"):
+        return None, "byte-order mark"
+    if b"\0" in data:
+        return None, "NUL byte"
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None, "not valid UTF-8"
+    if any((c < " " and c not in ALLOWED_CONTROLS) or "\x7f" <= c <= "\x9f" for c in text):
+        return None, "control characters"
+    return text, None
 
 
 def check_source(repo, rev=None):
@@ -201,34 +231,34 @@ def check_source(repo, rev=None):
         if a.get("text") != "set" or a.get("eol") != "lf":
             add("not marked as text with LF in .gitattributes", p)
 
-    for p in sorted({p for p, _ in grep(repo, rev, paths, "-l", "-F", "-e", "\r")}):  # 4. contents (approved only)
-        add("stored with CRLF line endings", p)
-
-    cmds = [p for p in paths if p.lower().endswith((".cmd", ".bat"))]
-    label_args = [x for pat in CMD_LABELS for x in ("-e", pat)]
-    for p in sorted({p for p, _ in grep(repo, rev, cmds, "-l", "-i", "-E", *label_args)} if cmds else ()):
-        add("batch-file label or goto (unsafe with LF endings)", p)
-
-    real, guards = {}, {}
-    for p, rest in grep(repo, rev, paths, "-n", "-E", "-e", PATH_GREP):
-        text = rest.partition(":")[2]
-        users = [u for m in PATH_RE.finditer(text) for u in m.groups() if u]
-        if all(u.lower() in PLACEHOLDER_USERS for u in users):
+    readable = [p for p in paths if int(size.get(approved[p], 0)) <= MAX_BYTES]   # 4. contents (approved only)
+    blobs = read_blobs(repo, [approved[p] for p in readable])
+    guards = {}
+    for p in readable:
+        text, why = as_text(blobs[approved[p]])
+        if why:
+            add("binary or unsupported encoded content in a text file", p, why)
             continue
-        rule = FUNCTIONAL_PATH_GUARDS.get(p)
-        if rule and rule.fullmatch(text.strip()):
-            guards[p] = guards.get(p, 0) + 1
-        else:
-            real[p] = real.get(p, 0) + 1
-    for p, n in sorted(real.items()):
-        add("personal absolute path", p, f"{n} line(s)")
-    for p, n in sorted(guards.items()):
-        if n > 1:
-            add("approved LIVE-folder guard appears more than once", p, f"{n} lines")
-
-    for name, pattern in SECRET_PATTERNS.items():
-        for p in sorted({p for p, _ in grep(repo, rev, paths, "-l", "-E", "-e", pattern)}):
-            add(f"secret-shaped text ({name})", p)
+        if "\r" in text:
+            add("stored with CRLF line endings", p)
+        if p.lower().endswith((".cmd", ".bat")) and CMD_LABELS.search(text):
+            add("batch-file label or goto (unsafe with LF endings)", p)
+        real = 0
+        for line in text.split("\n"):
+            users = [u for m in PATH_RE.finditer(line) for u in m.groups() if u]
+            if all(u.lower() in PLACEHOLDER_USERS for u in users):
+                continue
+            if FUNCTIONAL_PATH_GUARDS.get(p) == hashlib.sha256(line.encode("utf-8")).hexdigest():
+                guards[p] = guards.get(p, 0) + 1
+            else:
+                real += 1
+        if real:
+            add("personal absolute path", p, f"{real} line(s)")
+        if guards.get(p, 0) > 1:
+            add("approved LIVE-folder guard appears more than once", p, f"{guards[p]} lines")
+        for name, pattern in SECRET_PATTERNS.items():
+            if pattern.search(text):
+                add(f"secret-shaped text ({name})", p)
     return problems
 
 

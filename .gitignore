@@ -106,8 +106,8 @@ wiki.json
 .pypirc
 .openindex/
 
-# --- Local AI / editor settings ---
-.claude/settings.local.json
+# --- Local AI / editor settings (any folder; .vscode/ and .idea/ already match at any depth) ---
+**/.claude/settings.local.json
 .vscode/
 .idea/
 
