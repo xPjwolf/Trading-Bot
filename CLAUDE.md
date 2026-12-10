@@ -16,7 +16,8 @@
 Until each item below exists and has been reviewed, the operation it protects is **prohibited**. Never fall back to the old workflow (writing straight into LIVE, pushing to `main`).
 | Planned safeguard | Until it exists |
 |---|---|
-| DEV Python environment (`.venv` in DEV, pinned versions) | No local test runs and no package installs. Tests run only in GitHub Actions. |
+| DEV Python environment: **built** (`.venv` in DEV, `constraints.txt` pins, `dev/`, see `docs/DEV_ENV.md`) | Package installs only into DEV `.venv`, only via `dev/setup_venv.ps1` (isolation verified first). Never install into the shared Python. |
+| Full local test runs (need the `LIVE_INSTANCE` guards below, independently reviewed) | **No local test runs** (`dev/run_tests.ps1` refuses; `-SelfCheck` only checks the setup). Tests run only in GitHub Actions. |
 | `LIVE_INSTANCE` marker + guards in `backup_data.py`, `sync_openindex.py`, `openindex_checkup.py`, `schedule_openindex_checkup.cmd` | Don't run the terminal, backup, OpenIndex sync/checkup (except `--dry-run`) or the scheduler script from DEV. |
 | Deployment safeguards (manifest, staging, hash checks, tested and independently audited) and the `/deploy` command | **No deployments to LIVE.** `/deploy` is not to be created or used. |
 | Updated `/ship` and `/improve` plugin instructions, verified | `/ship` and `/improve` are **suspended**: don't invoke them. Do their steps by hand per "Delivering changes". |
@@ -44,7 +45,7 @@ Until each item below exists and has been reviewed, the operation it protects is
 
 ## Saving tokens (owner's request, Dec 2026)
 - Search before reading: `grep -n` / `sed -n` the part you need. `terminal.py`, `project_clones.py`, `journal.py` and `trade_brain.py` are large; never read them whole.
-- `python tests/run_all.py` prints only failures plus one total line (`-v` lists every file). After a failure, re-run only that test file while fixing. (Locally only in the DEV `.venv`, once it exists.)
+- `python tests/run_all.py` prints only failures plus one total line (`-v` lists every file). After a failure, re-run only that test file while fixing. (Locally only via `dev/run_tests.ps1` in the DEV `.venv`, once local runs are switched on.)
 - Browser tests (`tests/ui/`) only when the page changed.
 - Short chat summaries by default. Write a doc/scorecard only when the owner asks for one.
 - No subagents unless the owner asks.
@@ -58,7 +59,7 @@ Until each item below exists and has been reviewed, the operation it protects is
 
 ## Delivering changes (do all of this every time)
 1. In DEV: `git fetch`, then start a branch from the latest `origin/main` (`claude/<topic>`). Never commit to `main`.
-2. Make the change. Tests must pass (GitHub Actions now; also the DEV `.venv` once it exists). If the page changed, also run the browser tests in `tests/ui/` (see their README).
+2. Make the change. Tests must pass (GitHub Actions now; also locally via `dev/run_tests.ps1` once local runs are switched on). If the page changed, also run the browser tests in `tests/ui/` (see their README).
 3. Commit with a plain-language message, push the **branch**, and open a pull request that lists: what changed, the files a deployment would touch (added / changed / deleted / renamed), whether `terminal.py` needs a restart, and whether anything touches Project or data formats.
 4. CI must be green. ChatGPT (and Codex if asked) reviews. **Stop there:** the owner decides on the merge.
 5. Nothing reaches LIVE until deployments are allowed and the owner approves that specific one (`docs/DEPLOY.md`).

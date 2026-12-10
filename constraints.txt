@@ -1,0 +1,41 @@
+# Exact package versions for DEV and GitHub Actions (development only: never deployed, see docs/DEPLOY.md).
+# They are the versions the live terminal runs today (Python 3.13 on Windows), so tests check what live runs.
+#
+#   python -m pip install -r requirements.txt -c constraints.txt --only-binary=:all:
+#
+# requirements.txt says WHAT is needed; this file says WHICH VERSION. A pin only applies when something
+# actually needs that package, so one file serves Windows and Linux: e.g. tzdata, pycares and coincurve
+# are pulled in by pandas/ccxt where the platform needs them, and are simply skipped where it doesn't.
+# A package Linux needs that isn't listed here is installed unpinned; CI prints the full list so it is visible.
+# Change pins only in a "bump constraints" pull request with green CI and the owner's approval.
+aiodns==4.0.4
+aiohappyeyeballs==2.7.1
+aiohttp==3.14.1
+aiosignal==1.4.0
+attrs==26.1.0
+ccxt==4.5.64
+certifi==2026.6.17
+cffi==2.1.0
+charset-normalizer==3.4.9
+coincurve==21.0.0
+cryptography==49.0.0
+frozenlist==1.8.0
+idna==3.18
+multidict==6.7.1
+narwhals==2.30.0
+numpy==2.5.1
+packaging==26.4
+pandas==3.0.3
+plotly==7.2.0
+propcache==0.5.2
+pyarrow==26.0.1
+pycares==5.0.1
+pycparser==3.0
+python-dateutil==2.9.0.post0
+requests==2.34.2
+setuptools==83.0.0
+six==1.17.0
+typing_extensions==4.16.0
+tzdata==2026.2
+urllib3==2.7.0
+yarl==1.24.2
