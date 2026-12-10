@@ -209,7 +209,7 @@ check("over-broad rule caught", any(r.startswith(".gitignore would hide") and q 
 
 # 11. Binary or unsupported encoded content disguised as an allowed text file is rejected, whatever .gitattributes
 #     says, and secret-shaped text hidden in it can't slip through as "binary, skipped"
-DISGUISED = {"docs/NUL.md": b"note\0" + FAKE_TOKEN.encode() + b"\n", "docs/UTF16.md": ("token " + FAKE_TOKEN).encode("utf-16"),
+DISGUISED = {"docs/NULBYTE.md": b"note\0" + FAKE_TOKEN.encode() + b"\n", "docs/UTF16.md": ("token " + FAKE_TOKEN).encode("utf-16"),
              "docs/LATIN1.md": "caf\u00e9\n".encode("latin-1"), "tests/test_ctrl.py": b"x = 1\x1b[31m\n",
              "docs/BOM.md": b"\xef\xbb\xbfhello\n", "dev/c1.py": "y = '\u0085'\n".encode("utf-8"),
              "terminal.py": b"\x89PNG\r\n\x1a\n\0\0\0"}
@@ -226,13 +226,14 @@ check("prohibited binary files reported by name only, never read",
       and "binary" not in rules(p, "data/x.md"), p)
 
 # 12. Nested local settings and other prohibited folders are caught at any depth and in any case
+#     (case variants sit under different parent folders so they don't collide on Windows' case-insensitive disk)
 NESTED = {"tests/.vscode/helper.py": "local tool settings", "docs/.idea/notes.md": "local tool settings",
-          "dev/.claude/settings.local.json": "local tool settings", "tests/.VSCode/x.py": "local tool settings",
+          "dev/.claude/settings.local.json": "local tool settings", "docs/.VSCode/x.py": "local tool settings",
           "docs/.Claude/Settings.Local.json": "local tool settings", ".IDEA/x.md": "local tool settings",
           "tests/__pycache__/x.py": "local environment", "dev/.venv/x.py": "local environment",
           "tests/venv/x.py": "local environment", "tests/.Pytest_Cache/x.py": "local environment",
           "docs/.tmp/x.md": "local environment", "tests/ui/.cache/x.py": "local environment",
-          "DEV/.OpenIndex/x.md": "key or credential", "tests/DATA/x.py": "data, learning memory"}
+          "tests/.OpenIndex/x.md": "key or credential", "tests/DATA/x.py": "data, learning memory"}
 LEGIT = {"docs/vscode-setup.md": "x\n", "docs/idea-notes.md": "x\n", "tests/test_venv_guard.py": "x = 1\n",
          "dev/claude_settings_notes.py": "x = 1\n", "docs/cache.md": "x\n", "tests/test_data_check.py": "x = 1\n"}
 p = h.check(repo({**{n: "synthetic placeholder\n" for n in NESTED}, **LEGIT}))
