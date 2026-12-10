@@ -374,11 +374,14 @@ check("commit mode: missing guard caught", "missing" in rules(p, "dev/check_env.
 h.FUNCTIONAL_PATH_GUARDS = {}
 
 # 16. Oversized policy files (.gitignore, .gitattributes, the checker) fail by size and are never loaded by the
-#     .gitignore evaluation or the policy comparison, in staged and in commit-range mode
+#     .gitignore evaluation or the policy comparison, in staged and in commit-range mode. An oversized .gitattributes
+#     also stops git check-attr (which would load it) for that snapshot.
 PAD = b"#" + b"x" * 99 + b"\n"
 BIG = {".gitignore": POLICY[".gitignore"] + PAD * 10_001, ".gitattributes": POLICY[".gitattributes"] + PAD * 10_001,
        "dev/check_repo_hygiene.py": b"x = 1\n" + PAD * 10_001}
-real_read = h.read_blobs
+real_read, real_git = h.read_blobs, h.git
+calls = []
+h_git_recording = lambda r, *a, **k: (calls.append(a), real_git(r, *a, **k))[1]
 for f, body in BIG.items():
     big_sha = subprocess.run(["git", "hash-object", "--stdin"], input=body, capture_output=True,
                              check=True).stdout.decode().strip()
@@ -393,12 +396,20 @@ for f, body in BIG.items():
         try:
             if mode == "staged":
                 ents = h.entries(d, None)
+                snapshot = "--cached"
+                calls.clear()
+                h.git = h_git_recording
                 p = h.check(d)
             else:
                 git(d, "commit", "-qm", "oversized policy file")
                 ents = h.entries(d, "HEAD")
+                snapshot = "--source=" + git(d, "rev-parse", "HEAD").strip()
+                calls.clear()
+                h.git = h_git_recording
                 p, revs = h.check_commits(d, f"{base}..HEAD")
                 p = [(r, q.split(":", 1)[1] if ":" in q else q, x) for r, q, x in p]
+            h.git = real_git
+            attr_calls = [a for a in calls if a and a[0] == "check-attr" and snapshot in a]
             read_by_gitignore, read_by_policy = list(read), []
             read.clear()
             gi = h.check_gitignore(d, ents)
@@ -407,8 +418,13 @@ for f, body in BIG.items():
             pol = h.check_policy(d, ents, "test")
             read_by_policy = list(read)
         finally:
-            h.read_blobs = real_read
+            h.read_blobs, h.git = real_read, real_git
         tag = f"{mode}, oversized {f}"
+        if f == ".gitattributes":
+            check(f"{tag}: git check-attr never run for this snapshot", attr_calls == [], attr_calls)
+            check(f"{tag}: attribute rules reported as skipped", "attribute rules skipped" in rules(p, f), rules(p, f))
+        else:
+            check(f"{tag}: attributes still evaluated", len(attr_calls) == 1, attr_calls)
         check(f"{tag}: size failure", "file over 1 MB" in rules(p, f), rules(p, f))
         check(f"{tag}: policy comparison fails", "policy file over 1 MB: not compared" in rules(p, f), rules(p, f))
         check(f"{tag}: comparison never loads it", big_sha not in read_by_policy
@@ -420,6 +436,37 @@ for f, body in BIG.items():
         else:
             check(f"{tag}: .gitignore still evaluated normally",
                   not any(r.startswith(".gitignore ") or "not evaluated" in r for r, _, _ in p), p)
+
+# 17. A valid .gitattributes is still evaluated by git check-attr in both modes: an intact one passes, and one with
+#     the *.py rule removed flags the Python file
+for broken in (False, True):
+    for mode in ("staged", "commit range"):
+        attributes = POLICY[".gitattributes"].replace(b"\n*.py            text eol=lf\n", b"\n") if broken \
+            else POLICY[".gitattributes"]
+        d = repo({})
+        git(d, "commit", "-qm", "base")
+        base = git(d, "rev-parse", "HEAD").strip()
+        write(d, {".gitattributes": attributes, "dev/tool.py": "x = 1\n"})
+        git(d, "add", "-f", ".gitattributes", "dev/tool.py")
+        calls.clear()
+        h.git = h_git_recording
+        try:
+            if mode == "staged":
+                snapshot, p = "--cached", h.check(d)
+            else:
+                git(d, "commit", "-qm", "valid attributes")
+                snapshot = "--source=" + git(d, "rev-parse", "HEAD").strip()
+                p, revs = h.check_commits(d, f"{base}..HEAD")
+                p = [(r, q.split(":", 1)[1] if ":" in q else q, x) for r, q, x in p]
+        finally:
+            h.git = real_git
+        tag = f"{mode}, valid .gitattributes{' without the *.py rule' if broken else ''}"
+        check(f"{tag}: git check-attr runs for this snapshot",
+              len([a for a in calls if a and a[0] == "check-attr" and snapshot in a]) == 1, calls)
+        if broken:
+            check(f"{tag}: Python file flagged", "not marked as text" in rules(p, "dev/tool.py"), p)
+        else:
+            check(f"{tag}: passes", p == [], p)
 
 for d in temp_dirs:
     shutil.rmtree(d, onexc=lambda f, path, e: (os.chmod(path, stat.S_IWRITE), f(path)))

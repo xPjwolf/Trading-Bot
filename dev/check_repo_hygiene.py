@@ -295,15 +295,24 @@ def check_source(repo, rev=None, ents=None):
         if int(size.get(approved[p], 0)) > MAX_BYTES:
             add("file over 1 MB", p, f"{size[approved[p]]} bytes")
 
-    src = ["--cached"] if rev is None else [f"--source={rev}"]                 # 3. explicit text + LF rule
-    vals = zsplit(git(repo, "check-attr", "-z", *src, "text", "eol", "--", *paths))
-    attrs = {}
-    for i in range(0, len(vals) - 2, 3):
-        attrs.setdefault(vals[i], {})[vals[i + 1]] = vals[i + 2]
-    for p in paths:
-        a = attrs.get(p, {})
-        if a.get("text") != "set" or a.get("eol") != "lf":
-            add("not marked as text with LF in .gitattributes", p)
+    # 3. explicit text + LF rule. git check-attr loads every .gitattributes blob of this snapshot itself, so it is
+    #    skipped (and the check fails) when any of them is over the size limit.
+    attr_files = {path: sha for mode, sha, path, _ in ents
+                  if mode != "160000" and PurePosixPath(path).name.lower() == ".gitattributes"}
+    attr_sizes = blob_sizes(repo, attr_files.values())
+    big_attr = {path: attr_sizes[sha] for path, sha in attr_files.items() if attr_sizes[sha] > MAX_BYTES}
+    for path, n in sorted(big_attr.items()):
+        add("attribute rules skipped: .gitattributes over 1 MB", path, f"{n} bytes")
+    if not big_attr:
+        src = ["--cached"] if rev is None else [f"--source={rev}"]
+        vals = zsplit(git(repo, "check-attr", "-z", *src, "text", "eol", "--", *paths))
+        attrs = {}
+        for i in range(0, len(vals) - 2, 3):
+            attrs.setdefault(vals[i], {})[vals[i + 1]] = vals[i + 2]
+        for p in paths:
+            a = attrs.get(p, {})
+            if a.get("text") != "set" or a.get("eol") != "lf":
+                add("not marked as text with LF in .gitattributes", p)
 
     readable = [p for p in paths if int(size.get(approved[p], 0)) <= MAX_BYTES]   # 4. contents (approved only)
     blobs = read_blobs(repo, [approved[p] for p in readable])
