@@ -156,17 +156,46 @@ check("futures: a rejected key is its own kind of error (not Windows' 'file in u
 rows = oi.rows_from("oi", dict(symbol="A", history=[{"t": 1}, {"t": 2, "c": "5"}, {"t": 3, "c": None}, {"t": 4, "c": "nan"}]))
 check("futures: a malformed bar is skipped, the rest kept", rows == [(2000, "A", 5.0)], rows)
 
+# An unreadable saved futures file: set aside with its original bytes, then downloaded again. Everything happens
+# inside this test's temporary folder (open_interest.HERE points there for the block), so the file is never moved
+# across drives (GitHub's Windows machines keep temp on C: and the code on D:) and nothing is written into the code
+# folder's own data/. All patched module state is put back in `finally`, even if a step fails.
+fut_home = tmp / "fut_home"
+real_here, real_call = oi.HERE, oi.call
+saved_tables = {name: dict(getattr(oi, name)) for name in ("_cache", "_stamp", "_settled")}
+ok, gone, kept, refetched = None, None, [], None
+t_bar = (int(time.time()) // 300 - 2) * 300                         # a finished 5-minute bar (seconds)
+try:
+    oi.HERE = fut_home
+    bad = oi.path_for("oi", "5min", "ETH")
+    bad.parent.mkdir(parents=True, exist_ok=True); bad.write_bytes(b"PAR1 cut")
+    oi._cache.pop(("ETH", "oi", "5min"), None)
+    try:
+        df = oi.load("oi", "5min", "ETH"); ok = df.empty
+    except Exception as e:
+        ok = repr(e)
+    gone = not bad.exists()
+    kept = sorted((fut_home / "data" / "damaged").rglob("5min.*.parquet"))
+    # the next update downloads the lookback again (fake Coinalyze: one bar) and saves a readable file
+    oi.call = lambda path, key, n_calls=1, **params: [{"symbol": "ETHPERP", "history": [{"t": t_bar, "c": "123.5"}]}]
+    try:
+        n_new = oi.fetch("a-key", ["ETHPERP"], "oi", "5min", "ETH")
+        again = pd.read_parquet(bad)
+        refetched = (n_new, again["t"].tolist(), again["symbol"].tolist(), again["oi"].tolist())
+    except Exception as e:
+        refetched = repr(e)
+finally:
+    oi.HERE, oi.call = real_here, real_call
+    for name, saved in saved_tables.items():
+        getattr(oi, name).clear(); getattr(oi, name).update(saved)
+check("futures: an unreadable saved file is set aside (no crash every refresh), its original bytes kept in data/damaged",
+      ok is True and gone and len(kept) == 1 and kept[0].read_bytes() == b"PAR1 cut"
+      and kept[0].parent == fut_home / "data" / "damaged" / "futures" / "ETH" / "open_interest", (ok, gone, kept))
+check("futures: ...and is then downloaded again into a readable file",
+      refetched == (1, [t_bar * 1000], ["ETHPERP"], [123.5]), refetched)
+
 real_path = oi.path_for
 oi.path_for = lambda feed, interval, coin="BTC": tmp / "fut" / coin / feed / f"{interval}.parquet"
-bad = oi.path_for("oi", "5min", "ETH"); bad.parent.mkdir(parents=True, exist_ok=True); bad.write_bytes(b"PAR1 cut")
-oi._cache.pop(("ETH", "oi", "5min"), None)
-try:
-    df = oi.load("oi", "5min", "ETH"); ok = df.empty
-except Exception as e:
-    ok = repr(e)
-check("futures: an unreadable saved file is set aside and downloaded again (no crash every refresh)",
-      ok is True and not bad.exists(), ok)
-oi._cache.pop(("ETH", "oi", "5min"), None)
 
 # the worker: a save refused by Windows, and one download that keeps failing
 done, saves = [], {"n": 0}

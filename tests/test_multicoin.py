@@ -74,8 +74,11 @@ t = C.tiers("SOL")
 check("coins: wall sizes learned from the book, five strictly increasing values", len(t) == 5 and all(t[k] < t[k + 1] for k in range(4)), t)
 
 # ---------- futures data: storage + rate budget ----------
-check("futures: BTC files stay where they always were", str(OI.path_for("volume", "5min", "BTC")).endswith("data/futures_volume/5min.parquet"))
-check("futures: other coins get their own folder", "data/futures/SOL/futures_volume" in str(OI.path_for("volume", "5min", "SOL")))
+# exact paths, compared as paths (not text), so they hold on Windows and Linux alike
+check("futures: BTC files stay where they always were", OI.path_for("volume", "5min", "BTC") == OI.HERE / "data" / "futures_volume" / "5min.parquet",
+      OI.path_for("volume", "5min", "BTC"))
+check("futures: other coins get their own folder", OI.path_for("volume", "5min", "SOL") == OI.HERE / "data" / "futures" / "SOL" / "futures_volume" / "5min.parquet",
+      OI.path_for("volume", "5min", "SOL"))
 check("futures: new coins skip 1-minute data and 5-minute funding", "1min" not in OI.coin_intervals("ETH", "oi") and "5min" not in OI.coin_intervals("ETH", "funding")
       and "1min" in OI.coin_intervals("BTC", "oi"))
 sym = {'BTC': 8, 'ETH': 4, 'SOL': 4, 'ZEC': 4}
