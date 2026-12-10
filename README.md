@@ -103,10 +103,18 @@ are counted, every coin's prices are handled the same way, and the downloader su
 A green check next to a commit means everything passed; a red X means that update broke something - don't run it.
 The tests use generated practice candles, so they don't need your data or your key.
 
-## Updating the code (GitHub Desktop)
+## Updating the code
 
-1. Replace the changed `.py` files in this folder.
-2. In GitHub Desktop, the **Changes** tab lists exactly what changed. Check that `coinalyze_key.txt` and `data/` are **not** in the list.
-3. Type a short summary, like "fix SOL chart", then click **Commit to main**, then **Push origin**.
+There are two copies of the code on the PC, and they are never mixed:
 
-To go back to an older version: **History** tab → right-click a commit → **Revert changes in commit**.
+- **Live** (`Downloads\cmd`): runs your terminal and holds your data. Nobody edits code here.
+- **Development** (`Documents\GitHub\Trading-Bot`): where every change is made and tested.
+
+How a change gets made:
+
+1. It is made on its own branch in the development copy and sent to GitHub as a **pull request** (a change waiting for your OK).
+2. GitHub runs the tests (green check / red X), and another AI reviews it.
+3. You decide whether to merge it. Nothing is ever pushed straight to `main`.
+4. Your live terminal only changes when you approve a deployment of that exact version. See [docs/DEPLOY.md](docs/DEPLOY.md). Deployments are paused until their safety checks are built and audited.
+
+To undo a merged change: on GitHub, open the pull request and click **Revert** (that makes a new pull request for you to approve). Undoing a deployment uses the backup each deployment makes (docs/DEPLOY.md). Your trading data and learning memory are never restored automatically: that always needs your separate OK.
