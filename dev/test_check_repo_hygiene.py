@@ -373,6 +373,54 @@ p = h.check_source(d, c)
 check("commit mode: missing guard caught", "missing" in rules(p, "dev/check_env.py"), p)
 h.FUNCTIONAL_PATH_GUARDS = {}
 
+# 16. Oversized policy files (.gitignore, .gitattributes, the checker) fail by size and are never loaded by the
+#     .gitignore evaluation or the policy comparison, in staged and in commit-range mode
+PAD = b"#" + b"x" * 99 + b"\n"
+BIG = {".gitignore": POLICY[".gitignore"] + PAD * 10_001, ".gitattributes": POLICY[".gitattributes"] + PAD * 10_001,
+       "dev/check_repo_hygiene.py": b"x = 1\n" + PAD * 10_001}
+real_read = h.read_blobs
+for f, body in BIG.items():
+    big_sha = subprocess.run(["git", "hash-object", "--stdin"], input=body, capture_output=True,
+                             check=True).stdout.decode().strip()
+    for mode in ("staged", "commit range"):
+        d = repo({})
+        git(d, "commit", "-qm", "base")
+        base = git(d, "rev-parse", "HEAD").strip()
+        write(d, {f: body})                          # working copy identical, so only the size can fail
+        git(d, "add", "-f", f)
+        read = []
+        h.read_blobs = lambda r, shas: (read.extend(shas), real_read(r, shas))[1]
+        try:
+            if mode == "staged":
+                ents = h.entries(d, None)
+                p = h.check(d)
+            else:
+                git(d, "commit", "-qm", "oversized policy file")
+                ents = h.entries(d, "HEAD")
+                p, revs = h.check_commits(d, f"{base}..HEAD")
+                p = [(r, q.split(":", 1)[1] if ":" in q else q, x) for r, q, x in p]
+            read_by_gitignore, read_by_policy = list(read), []
+            read.clear()
+            gi = h.check_gitignore(d, ents)
+            read_by_gitignore = read_by_gitignore + list(read)
+            read.clear()
+            pol = h.check_policy(d, ents, "test")
+            read_by_policy = list(read)
+        finally:
+            h.read_blobs = real_read
+        tag = f"{mode}, oversized {f}"
+        check(f"{tag}: size failure", "file over 1 MB" in rules(p, f), rules(p, f))
+        check(f"{tag}: policy comparison fails", "policy file over 1 MB: not compared" in rules(p, f), rules(p, f))
+        check(f"{tag}: comparison never loads it", big_sha not in read_by_policy
+              and ("not compared" in rules(pol, f)), (read_by_policy, pol))
+        check(f"{tag}: check never loads it", big_sha not in read_by_gitignore, len(read_by_gitignore))
+        if f == ".gitignore":
+            check(f"{tag}: .gitignore evaluation fails", "not evaluated" in rules(p, f), rules(p, f))
+            check(f"{tag}: evaluation alone fails without loading it", "not evaluated" in rules(gi, f), gi)
+        else:
+            check(f"{tag}: .gitignore still evaluated normally",
+                  not any(r.startswith(".gitignore ") or "not evaluated" in r for r, _, _ in p), p)
+
 for d in temp_dirs:
     shutil.rmtree(d, onexc=lambda f, path, e: (os.chmod(path, stat.S_IWRITE), f(path)))
 print(f"{sum(results)}/{len(results)} passed")

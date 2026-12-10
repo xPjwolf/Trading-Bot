@@ -210,6 +210,33 @@ def read_blobs(repo, shas):
     return blobs
 
 
+def blob_sizes(repo, shas):
+    """Object sizes by id (metadata only, contents are not loaded). A missing object stops the check."""
+    wanted = sorted(set(shas))
+    if not wanted:
+        return {}
+    out = git(repo, "cat-file", "--batch-check=%(objectname) %(objectsize)", data=("\n".join(wanted) + "\n").encode())
+    sizes = {}
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) != 2 or not parts[1].isdigit():
+            raise SystemExit("repo hygiene: missing or unexpected object while checking sizes; check stopped")
+        sizes[parts[0]] = int(parts[1])
+    if set(sizes) != set(wanted):
+        raise SystemExit("repo hygiene: missing object while checking sizes; check stopped")
+    return sizes
+
+
+def policy_blobs(repo, ents):
+    """The policy files being published: ({path: sha} small enough to read, {path: size} over MAX_BYTES).
+    The size gate runs before any read, so an oversized policy file's contents are never loaded."""
+    regular = regular_blobs(ents)
+    present = {f: regular[f] for f in POLICY_FILES if f in regular}
+    sizes = blob_sizes(repo, present.values())
+    big = {f: sizes[sha] for f, sha in present.items() if sizes[sha] > MAX_BYTES}
+    return {f: sha for f, sha in present.items() if f not in big}, big
+
+
 def as_text(data):
     """(text, None) for plain UTF-8 text, or (None, reason) for binary or unsupported encoded content."""
     if data.startswith(b"\xef\xbb\xbf"):
@@ -320,8 +347,10 @@ def check_gitignore(repo, ents, matrix=True):
     """Judge the .gitignore being published (from the index or commit, never the working copy) in a throwaway Git
     folder with no system, global or personal Git settings: tracked files it would ignore, and (matrix=True) the
     synthetic must / must-not ignore lists. Names only."""
-    regular = regular_blobs(ents)
-    ignore = read_blobs(repo, [regular[".gitignore"]]).get(regular[".gitignore"]) if ".gitignore" in regular else b""
+    small, big = policy_blobs(repo, ents)
+    if ".gitignore" in big:                          # fail closed without loading it
+        return [("policy file over 1 MB: .gitignore not evaluated", ".gitignore", f"{big['.gitignore']} bytes")]
+    ignore = read_blobs(repo, [small[".gitignore"]])[small[".gitignore"]] if ".gitignore" in small else b""
     tracked = sorted({path for _, _, path, _ in ents if not windows_unsafe(path)})   # those already fail by name
     tmp = tempfile.mkdtemp(prefix="hygiene-ignore-")
     try:
@@ -347,11 +376,14 @@ def check_gitignore(repo, ents, matrix=True):
 
 def check_policy(repo, ents, what):
     """The policy files in the working folder must be byte-identical to the ones being published (fail closed)."""
-    regular = regular_blobs(ents)
-    blobs = read_blobs(repo, [regular[f] for f in POLICY_FILES if f in regular])
+    small, big = policy_blobs(repo, ents)
+    blobs = read_blobs(repo, list(small.values()))   # size-checked policy files only
     problems = []
     for f in POLICY_FILES:
-        stored = blobs[regular[f]] if f in regular else None
+        if f in big:                                 # fail closed without loading it
+            problems.append(("policy file over 1 MB: not compared", f, f"{big[f]} bytes"))
+            continue
+        stored = blobs[small[f]] if f in small else None
         local = Path(repo, f)
         work = local.read_bytes() if local.is_file() and not local.is_symlink() else None
         if stored != work:
