@@ -20,19 +20,28 @@ def check(n, c, i=""):
 PROBE = r'''
 import importlib, json, os, pathlib, sys, sysconfig, threading
 out, mode = sys.argv[1], sys.argv[2]
-STDLIB = os.path.normcase(os.path.realpath(sysconfig.get_paths()["stdlib"]))
+P = sysconfig.get_paths()
+STDLIB = os.path.normcase(os.path.realpath(P["stdlib"]))
+LIBS = {os.path.normcase(os.path.realpath(P[k])) for k in ("purelib", "platlib")}
+ME = os.path.normcase(os.path.realpath(__file__))
 def origin():
-    """Where the event came from: the innermost frame outside the standard library (and outside this probe)."""
+    """Where the event came from: the innermost frame that is an installed package or project code (the standard
+    library, frozen import machinery and this probe are skipped). site-packages sits inside the stdlib folder on
+    some installs, so it is checked first."""
     f = sys._getframe(2)
     while f is not None:
         fn = f.f_code.co_filename
-        real = os.path.normcase(os.path.realpath(fn)) if not fn.startswith("<") else fn
-        if not fn.startswith("<") and not real.startswith(STDLIB + os.sep) and real != os.path.normcase(os.path.realpath(__file__)):
-            return real.replace(os.sep, "/")
+        if not fn.startswith("<"):
+            real = os.path.normcase(os.path.realpath(fn))
+            if any(real.startswith(d + os.sep) for d in LIBS):
+                return real.replace(os.sep, "/")
+            if not real.startswith(STDLIB + os.sep) and real != ME:
+                return real.replace(os.sep, "/")
         f = f.f_back
     return "?"
 code = os.path.dirname(os.path.abspath(__file__))
 EVENTS = []
+INFO = ("socket.gethostname",)      # a local name lookup, no socket and no traffic: reported, not counted
 WATCH = ("subprocess.", "os.system", "os.exec", "os.spawn", "os.posix_spawn", "os.fork", "socket.", "os.mkdir",
          "os.rename", "os.remove", "os.rmdir", "os.symlink", "os.link", "os.truncate", "shutil.", "_winapi.CreateProcess")
 W = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
@@ -41,6 +50,8 @@ def rec(ev, args):
         a = tuple(args) + (None, None, None)
         if (isinstance(a[1], str) and any(c in a[1] for c in "wax+")) or (isinstance(a[2], int) and a[2] & W):
             EVENTS.append(["open-write", str(a[0]), origin()])
+    elif ev in INFO:
+        EVENTS.append(["info:" + ev, "", origin()])
     elif ev.startswith(WATCH):
         EVENTS.append([ev, repr(args[1:] if ev.startswith("socket.") else args)[:200], origin()])
 sys.addaudithook(rec)
@@ -108,15 +119,16 @@ def known_library_probe(e):
 library = []
 for m in mods:
     x = res.get(m) or {}
-    evs = [e for e in x.get("events") or [] if not known_library_probe(e)]
-    library += [e for e in x.get("events") or [] if known_library_probe(e)]
+    evs = [e for e in x.get("events") or [] if not known_library_probe(e) and not e[0].startswith("info:")]
+    library += [e for e in x.get("events") or [] if known_library_probe(e) or e[0].startswith("info:")]
     check(f"import {m}: no error, no new thread, socket, program start or write",
           x and not x["error"] and not evs and not x["threads"], {"error": x.get("error"), "events": evs,
                                                                   "threads": x.get("threads")})
     bad = {k: v for k, v in (x.get("paths") or {}).items() if not ISO._inside(os.path.realpath(v), code_real)}
     check(f"import {m}: loaded from the code copy and its path constants stay in the code folder",
           x and x.get("file") and ISO._inside(os.path.realpath(x["file"]), code_real) and not bad, bad)
-print(f"INFO library IPv6 probe seen at import (allowed, loopback port 0, by urllib3): {len(library)} event(s)")
+for e in library:
+    print(f"INFO allowed at import (not counted): {e[0]} {e[1]} from {e[2].rsplit('/', 3)[-3:]}")
 for mod, blocked in (("fetch_candles", "ccxt"), ("record_orderbook", "ccxt"), ("backtest", "pandas")):
     o = WORK / f"missing_{mod}.json"
     r = subprocess.run(ISO.python_child_argv(probe, o, "missing", mod, blocked), capture_output=True, text=True,
