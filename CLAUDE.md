@@ -8,8 +8,8 @@
 - Philosophy: "lean, mean learning machines". Use existing tools, spend nothing without the owner's OK, prefer reliability and reproducibility.
 
 ## Where work happens (two folders, never mixed)
-- **LIVE (production):** `C:\Users\pwolf\Downloads\cmd`. Runs `terminal.py` and the scheduled OpenIndex checkup, and holds `data/` (accounts, journal, learning memory) and the key file. **No engineering here:** no edits, tests, installs or git. Reading for diagnosis is fine. It changes only through an owner-approved deployment (`docs/DEPLOY.md`).
-- **DEV:** `C:\Users\pwolf\Documents\GitHub\Trading-Bot` (Git checkout) and cloud clones. All edits and commits happen here. DEV has no real `data/`, no keys, and never gets copies of live data or learning memory.
+- **LIVE (production):** `%USERPROFILE%\Downloads\cmd`. Runs `terminal.py` and the scheduled OpenIndex checkup, and holds `data/` (accounts, journal, learning memory) and the key file. **No engineering here:** no edits, tests, installs or git. Reading for diagnosis is fine. It changes only through an owner-approved deployment (`docs/DEPLOY.md`).
+- **DEV:** `%USERPROFILE%\Documents\GitHub\Trading-Bot` (Git checkout) and cloud clones. All edits and commits happen here. DEV has no real `data/`, no keys, and never gets copies of live data or learning memory.
 - A session started in the LIVE folder may answer questions and run read-only checks there, but must ask for access to DEV before any engineering.
 
 ## Transition: safeguards planned but NOT built yet
@@ -60,9 +60,20 @@ Until each item below exists and has been reviewed, the operation it protects is
 ## Delivering changes (do all of this every time)
 1. In DEV: `git fetch`, then start a branch from the latest `origin/main` (`claude/<topic>`). Never commit to `main`.
 2. Make the change. Tests must pass (GitHub Actions now; also locally via `dev/run_tests.ps1` once local runs are switched on). If the page changed, also run the browser tests in `tests/ui/` (see their README).
-3. Commit with a plain-language message, push the **branch**, and open a pull request that lists: what changed, the files a deployment would touch (added / changed / deleted / renamed), whether `terminal.py` needs a restart, and whether anything touches Project or data formats.
+3. Commit with a plain-language message, pass **Before publishing** (below), push the **branch**, and open a pull request that lists: what changed, the files a deployment would touch (added / changed / deleted / renamed), whether `terminal.py` needs a restart, and whether anything touches Project or data formats.
 4. CI must be green. ChatGPT (and Codex if asked) reviews. **Stop there:** the owner decides on the merge.
 5. Nothing reaches LIVE until deployments are allowed and the owner approves that specific one (`docs/DEPLOY.md`).
+
+## Before publishing (mandatory before every push)
+Applies to **every** push, including follow-up fixes made by a cloud session or to fix CI. Never skip or shortcut it to get CI green.
+1. Review the exact outgoing file names (`git diff --name-status origin/<branch or main>..HEAD`), every outgoing commit and its metadata (`git log --format=fuller --stat origin/<branch or main>..HEAD`: author, committer, message). Only files the task needs; no personal data in messages or names.
+2. In an isolated clone that holds only repository material (a fresh `git clone`; never LIVE, never a folder with `data/` or keys), with no unstaged changes, run the approved checker on the staged files and on **every outgoing commit**: `python dev/check_repo_hygiene.py` and `python dev/check_repo_hygiene.py --commits origin/main..HEAD`. It judges the exact staged/committed `.gitignore` and fails if `.gitignore`, `.gitattributes` or the checker in the folder differ from what is being published. This is the publication check, not a test run.
+3. Verify the exact material being published: when a patch is handed over, its SHA-256 and each commit's expected tree (`git rev-parse HEAD^{tree}`) must match before pushing.
+4. Any failure **blocks publication**: fix the cause and re-check. Never weaken the checker or `.gitignore` to make it pass.
+5. GitHub CI repeats the check on Linux and Windows. It is a second safeguard, not the confidentiality boundary.
+6. No local Git hooks and no local test runs yet.
+- Ignored, local-only and tracked files are different things (`docs/DEPLOY.md` section 3): an ignore rule hides untracked files from Git; it never exempts a tracked file from review or from deployment drift checks.
+- Known limits of the checker (backlog): see `docs/DEV_ENV.md`.
 
 ## Open ideas (only when the owner asks)
 - **Avellaneda-Stoikov market maker:** reviewed, but needs data we don't collect (trade prints / L2 deltas, queue position).

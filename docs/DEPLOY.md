@@ -1,6 +1,6 @@
 # Deploying to the live terminal
 
-This page says how a reviewed change reaches the live folder (`C:\Users\pwolf\Downloads\cmd`) and how to undo it.
+This page says how a reviewed change reaches the live folder (`%USERPROFILE%\Downloads\cmd`) and how to undo it.
 
 > **Status: deployments are NOT allowed yet.** The safeguards below are planned but not built, tested or independently audited. Until they are, nobody deploys, and nobody falls back to the old way of copying files straight into the live folder. The `/deploy` command will only be created once these safeguards pass an independent audit.
 
@@ -48,11 +48,15 @@ Every file in live, and every file in the tag, falls into exactly one class:
 | **Deployable source, modified** | an allowed-path file whose hash differs from the tag | **Yes** |
 | **Unexpected deployable file** (in live, allowed path, not in the tag, not on the local-only list) | a stray `helper.py`, a "file (2).py" duplicate | **Yes** |
 | **Expected local-only material** | `data/`, `backups/`, key files, `LIVE_INSTANCE`, `DEPLOYED_VERSION`, owner notes and documents on the local-only list | No (listed for information, never touched) |
-| **Ignored runtime artifacts** | anything matched by `.gitignore`: `chart.html`, `backtest_report.html`, `backtest_trades.csv`, `*.zip`, `__pycache__/`, logs | No (never touched) |
+| **Ignored runtime artifacts** | untracked files matched by `.gitignore` (never a file that is in the tag): `chart.html`, `backtest_report.html`, `backtest_trades.csv`, `*.zip`, `__pycache__/`, logs | No (never touched) |
 | **Intentionally absent from live** | `.github/` (including `.github/workflows/tests.yml`), `.gitignore`, `.gitattributes`, development-only files | No: these are never deployed, so their absence is expected |
 | **Deployable file in the tag but missing from live** | an allowed-path file that was deleted by hand | **Yes** |
 
-- The **local-only list** lives in the deployment tool (and is shown to the owner with every manifest). Adding a file to it needs the owner's OK. Anything matching a `.gitignore` pattern counts as an ignored runtime artifact automatically, except Windows duplicates such as "file (2).py", which are always reported as unexpected so they get cleaned up.
+- The **local-only list** lives in the deployment tool (and is shown to the owner with every manifest). Adding a file to it needs the owner's OK. An untracked file matching a `.gitignore` pattern counts as an ignored runtime artifact automatically, except Windows duplicates such as "file (2).py", which are always reported as unexpected so they get cleaned up.
+- **Three different things, never mixed:**
+  - **Tracked source:** every file in the tag. It is always deployable source and always drift-checked, even if a `.gitignore` pattern happens to match its name. An ignore rule never exempts tracked source from verification.
+  - **Approved local-only files:** named one by one on the local-only list with the owner's OK (for example the owner's notes such as `CODEX_ONBOARDING.md`, `OPENINDEX_*.md`, `trading-bot-bundle.txt`, plus `data/`, `backups/`, key files, `LIVE_INSTANCE`, `DEPLOYED_VERSION`). Never deployed, moved or deleted.
+  - **Ignored files:** untracked files `.gitignore` keeps out of Git. Being ignored only keeps them off GitHub; it does not put them on the local-only list.
 - Only the three "Yes" classes are **drift**. Possible causes: an old direct edit, a duplicate download, a manual fix.
 - On drift: **stop.** Copy the drifted files into the deployment backup folder (below), show the owner the list and the differences, and wait. The owner decides whether to keep the live version (it then has to go through a pull request first) or to let the deployment replace it.
 - Drift is never fixed silently.
@@ -88,6 +92,8 @@ Every file in live, and every file in the tag, falls into exactly one class:
 3. Copy the files from `backups\code-<previous tag>-<date>\` back (temp-then-rename). Remove files that this deployment **added** (only those the journal records as created by it, and only if their hash still matches the deployed tag), after listing them for the owner. The same "never remove anything else" rule as in section 5 applies. Files this deployment **deleted** come back from the same backup folder.
 4. Verify the hashes against the previous tag, then set `DEPLOYED_VERSION` back to it.
 5. Restart the terminal, re-enable the task and check its next run.
+
+**Undoing a merged pull request in Git** (separate from rolling back live files): it always takes its own reviewed pull request and the owner's approval. Our merge method is squash and merge, so the change is one ordinary commit: undo it with `git revert <squash commit>` (no `-m 1`). Only a true merge commit needs `git revert -m 1 <merge commit>`. Never rewrite history or force-push.
 
 A code rollback **never** restores trading data or learning memory. If data looks wrong after a deployment, stop and ask the owner for a separate approval that names what to restore (from OneDrive `Trading-Bot backups\history\<day>`, kept 7 days) with the terminal stopped.
 

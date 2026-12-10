@@ -26,6 +26,8 @@ jobs:
       PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0     # full history, so a pull request's commits can each be checked below
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
@@ -33,6 +35,13 @@ jobs:
           cache-dependency-path: |
             requirements.txt
             constraints.txt
+      - name: Check repository hygiene (no keys, data, logs, bundles or personal paths; explicit LF text)
+        run: |
+          python dev/check_repo_hygiene.py
+          python dev/test_check_repo_hygiene.py
+      - name: Check every commit of this pull request (a file added and removed again is still caught)
+        if: github.event_name == 'pull_request'
+        run: python dev/check_repo_hygiene.py --commits "origin/${{ github.base_ref }}..HEAD"
       - name: Install (pinned versions, wheels only)
         run: |
           python -m pip install -r requirements.txt -c constraints.txt --only-binary=:all:
