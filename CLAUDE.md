@@ -65,12 +65,15 @@ Until each item below exists and has been reviewed, the operation it protects is
 5. Nothing reaches LIVE until deployments are allowed and the owner approves that specific one (`docs/DEPLOY.md`).
 
 ## Before publishing (mandatory before every push)
-1. Review the exact staged file names (`git diff --cached --name-status`) and every outgoing commit (`git log --stat origin/main..HEAD`): only files the task needs.
-2. In an isolated clone that holds only repository material (a fresh `git clone`; never LIVE, never a folder with `data/` or keys), run the approved checker on the staged files and on **every outgoing commit**, not just the final tree: `python dev/check_repo_hygiene.py` and `python dev/check_repo_hygiene.py --commits origin/main..HEAD`. This is the publication check, not a test run.
-3. Any failure **blocks publication**: fix the cause and re-check. Never weaken the checker or `.gitignore` to make it pass.
-4. GitHub CI repeats the check on Linux and Windows. It is a second safeguard, not the confidentiality boundary.
-5. No local Git hooks and no local test runs yet.
+Applies to **every** push, including follow-up fixes made by a cloud session or to fix CI. Never skip or shortcut it to get CI green.
+1. Review the exact outgoing file names (`git diff --name-status origin/<branch or main>..HEAD`), every outgoing commit and its metadata (`git log --format=fuller --stat origin/<branch or main>..HEAD`: author, committer, message). Only files the task needs; no personal data in messages or names.
+2. In an isolated clone that holds only repository material (a fresh `git clone`; never LIVE, never a folder with `data/` or keys), with no unstaged changes, run the approved checker on the staged files and on **every outgoing commit**: `python dev/check_repo_hygiene.py` and `python dev/check_repo_hygiene.py --commits origin/main..HEAD`. It judges the exact staged/committed `.gitignore` and fails if `.gitignore`, `.gitattributes` or the checker in the folder differ from what is being published. This is the publication check, not a test run.
+3. Verify the exact material being published: when a patch is handed over, its SHA-256 and each commit's expected tree (`git rev-parse HEAD^{tree}`) must match before pushing.
+4. Any failure **blocks publication**: fix the cause and re-check. Never weaken the checker or `.gitignore` to make it pass.
+5. GitHub CI repeats the check on Linux and Windows. It is a second safeguard, not the confidentiality boundary.
+6. No local Git hooks and no local test runs yet.
 - Ignored, local-only and tracked files are different things (`docs/DEPLOY.md` section 3): an ignore rule hides untracked files from Git; it never exempts a tracked file from review or from deployment drift checks.
+- Known limits of the checker (backlog): see `docs/DEV_ENV.md`.
 
 ## Open ideas (only when the owner asks)
 - **Avellaneda-Stoikov market maker:** reviewed, but needs data we don't collect (trade prints / L2 deltas, queue position).

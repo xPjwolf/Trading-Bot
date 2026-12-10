@@ -10,6 +10,13 @@ How the Git checkout (`%USERPROFILE%\Documents\GitHub\Trading-Bot`) gets its own
 - **`dev/`** holds the tools: `setup_venv.ps1` (create or update `.venv`), `check_env.py` (folder, isolation and package checks), `test_check_env.py` (CI checks of those safeguards), `run_tests.ps1` (test wrapper, switched off for now), `inventory-windows-py313.txt` (the resolved package list on Windows, no personal paths), and `check_repo_hygiene.py` + `test_check_repo_hygiene.py` (the mandatory pre-publication check, also run in CI, that keeps keys, data, logs, bundles, personal paths and CRLF out of the public repo; see CLAUDE.md "Before publishing").
 - `dev/`, `constraints.txt`, `.venv/` and `.tmp/` are outside the deployment's allowed paths (`docs/DEPLOY.md`), so they never reach live.
 
+## Repository hygiene check: known limitations (backlog)
+`dev/check_repo_hygiene.py` does not yet check these; each needs its own reviewed change:
+- **F1** hidden Unicode in text (bidirectional overrides, zero-width characters).
+- **F2** commit messages, author/committer names and emails, tag messages (reviewed by hand before every push, CLAUDE.md "Before publishing").
+- **F3** personal identifiers other than home-folder paths: email addresses, other drives, UNC paths.
+- **F4** secrets other than the five recognised token shapes (generic high-entropy strings, unknown key formats such as a Coinalyze key). Name rules and never reading key files remain the main protection.
+
 ## Set up or update
 
 ```powershell

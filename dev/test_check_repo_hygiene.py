@@ -68,6 +68,7 @@ def fp(line):
 
 
 REAL_GUARDS = dict(h.FUNCTIONAL_PATH_GUARDS)
+h.FUNCTIONAL_PATH_GUARDS = {}        # synthetic repos have no LIVE-folder guard files unless a test adds them
 
 
 def run_main(d, *extra):
@@ -161,6 +162,7 @@ check("real guards: exactly the three dev files, SHA-256 fingerprints only",
 p = h.check(repo(GUARDS))
 check("synthetic user name does not match the real fingerprints",
       all("personal absolute path" in rules(p, g) for g in GUARDS), p)
+h.FUNCTIONAL_PATH_GUARDS = {}
 r = run_main(d)
 check("exit code 1 on problems", r.returncode == 1, r.returncode)
 check("output never shows the user name", FAKE_USER not in r.stdout + r.stderr)
@@ -241,6 +243,134 @@ for name, rule in NESTED.items():
     check(f"nested caught: {name}", rule in rules(p, name), rules(p, name))
 for name in LEGIT:
     check(f"legitimate file allowed: {name}", rules(p, name) == "", rules(p, name))
+
+# 13. Windows-incompatible names: reserved device names in any component (with or without an extension), trailing
+#     dots and case-only collisions. Windows can't create these files, so they are built as Git tree objects.
+def tree_commit(d, files):
+    """A commit whose tree holds exactly these files, built with git mktree (no files on disk)."""
+    root = {}
+    for path, body in files.items():
+        node = root
+        *dirs, name = path.split("/")
+        for part in dirs:
+            node = node.setdefault(part, {})
+        node[name] = body
+
+    def build(node):
+        lines = []
+        for name, val in node.items():
+            if isinstance(val, dict):
+                lines.append(f"040000 tree {build(val)}\t{name}")
+            else:
+                data = val if isinstance(val, bytes) else val.encode("utf-8")
+                sha = subprocess.run(["git", "-C", str(d), "hash-object", "-w", "--stdin"], input=data,
+                                     capture_output=True, check=True).stdout.decode().strip()
+                lines.append(f"100644 blob {sha}\t{name}")
+        return subprocess.run(["git", "-C", str(d), "mktree"], input="\n".join(lines) + "\n", capture_output=True,
+                              text=True, check=True).stdout.strip()
+    return git(d, "commit-tree", build(root), "-m", "fixture").strip()
+
+
+POLICY = {".gitignore": (ROOT / ".gitignore").read_bytes(), ".gitattributes": (ROOT / ".gitattributes").read_bytes()}
+WINBAD = {"docs/CON.md": "Windows-reserved", "docs/nul.txt.md": "Windows-reserved", "tests/Aux.py": "Windows-reserved",
+          "COM1.py": "Windows-reserved", "tests/lpt9/x.py": "Windows-reserved", "docs/prn/notes.md": "Windows-reserved",
+          "docs/notes.md.": "ends with a dot", "tests/odd./x.py": "ends with a dot",
+          "README.md": "letter case", "readme.md": "letter case", "docs/Guide.md": "letter case",
+          "docs/guide.md": "letter case", "tests/ui/a.py": "letter case", "tests/UI/b.py": "letter case"}
+WINOK = {"docs/console.md": "x\n", "docs/nullable.md": "x\n", "tests/test_com.py": "x = 1\n",
+         "dev/auxiliary.py": "x = 1\n", "constraints.txt": "x\n", "docs/CONTRIBUTING.md": "x\n"}
+d = repo({})
+c = tree_commit(d, {**POLICY, **{n: "synthetic placeholder\n" for n in WINBAD}, **WINOK})
+p = h.check_source(d, c)
+for name, rule in WINBAD.items():
+    check(f"Windows-unsafe name caught: {name}", rule in rules(p, name), rules(p, name))
+for name in WINOK:
+    check(f"look-alike name allowed: {name}", rules(p, name) == "", rules(p, name))
+p, revs = h.check_commits(d, c)
+check("commit mode reports Windows-unsafe names", any(q.endswith(":docs/CON.md") for _, q, _ in p), p)
+
+# 14. The .gitignore that is judged is the staged / committed one, and policy files must match what is published
+d = repo({})
+(d / ".gitignore").write_bytes(POLICY[".gitignore"] + b"\n# local edit, not staged\n")
+p = h.check(d)
+check("unstaged .gitignore edit fails closed", "differs from the staged" in rules(p, ".gitignore"), rules(p, ".gitignore"))
+check("staged .gitignore still judged (matrix passes)", not any(r.startswith(".gitignore ") for r, _, _ in p), p)
+d = repo({}, gitignore=POLICY[".gitignore"].replace(b"\n*.log\n", b"\n"))
+(d / ".gitignore").write_bytes(POLICY[".gitignore"])          # working copy looks fine, staged copy is weakened
+p = h.check(d)
+check("weakened staged .gitignore caught despite a good working copy",
+      any(r.startswith(".gitignore no longer") and q == "openindex_checkup.log" for r, q, _ in p), p)
+check("...and the mismatch is reported", "differs from the staged" in rules(p, ".gitignore"), rules(p, ".gitignore"))
+d = repo({})
+(d / ".gitattributes").unlink()
+p = h.check(d)
+check("missing working .gitattributes fails closed", "differs from the staged" in rules(p, ".gitattributes"), p)
+d = repo({"dev/check_repo_hygiene.py": "x = 1\n"})
+(d / "dev" / "check_repo_hygiene.py").write_bytes(b"x = 2\n")
+p = h.check(d)
+check("edited checker fails closed", "differs from the staged" in rules(p, "dev/check_repo_hygiene.py"), p)
+d = repo({})
+git(d, "commit", "-qm", "base")
+base = git(d, "rev-parse", "HEAD").strip()
+write(d, {"docs/x.md": "x\n"})
+git(d, "add", "docs/x.md")
+git(d, "commit", "-qm", "next")
+(d / ".gitignore").write_bytes(b"# a different working copy\n")
+p, revs = h.check_commits(d, f"{base}..HEAD")
+check("commit mode: working policy must match the last commit",
+      any("differs from the last commit" in r and q == ".gitignore" for r, q, _ in p), p)
+check("commit mode: each commit judged with its own committed .gitignore",
+      not any(r.startswith(".gitignore no longer") for r, _, _ in p), p)
+weak = POLICY[".gitignore"].replace(b"\n*.log\n", b"\n")
+d = repo({}, gitignore=weak)
+git(d, "commit", "-qm", "older, weaker rules")
+base = git(d, "rev-parse", "HEAD").strip()
+git(d, "commit", "-qm", "parent", "--allow-empty")
+(d / ".gitignore").write_bytes(POLICY[".gitignore"])
+git(d, "add", ".gitignore")
+git(d, "commit", "-qm", "rules restored")
+p, revs = h.check_commits(d, f"{base}..HEAD")
+check("an intermediate commit's older .gitignore is not judged by the must-ignore list", p == [], p)
+(d / ".gitignore").write_bytes(weak)
+git(d, "add", ".gitignore")
+git(d, "commit", "-qm", "rules weakened at the tip")
+p, revs = h.check_commits(d, f"{base}..HEAD")
+check("the last commit's .gitignore is judged by the must-ignore list",
+      any(r.startswith(".gitignore no longer") and q.endswith(":openindex_checkup.log") for r, q, _ in p), p)
+d = repo({"notes.log": "synthetic placeholder\n"})
+global_cfg = d / "global.gitconfig"
+global_cfg.write_text("[core]\n\texcludesFile = " + str(d / "global.ignore").replace("\\", "/") + "\n")
+(d / "global.ignore").write_text("*.md\n")
+os.environ["GIT_CONFIG_GLOBAL"] = str(global_cfg)
+try:
+    p = h.check(d)
+finally:
+    del os.environ["GIT_CONFIG_GLOBAL"]
+check("personal/global Git ignore settings are not used", not any(r.startswith(".gitignore would hide") for r, _, _ in p)
+      and "log file" in rules(p, "notes.log"), p)
+
+# 15. Guard integrity: each approved guard line exactly once in its own file
+G = {"dev/check_env.py": f'LIVE_DIR = Path(r"{GUARD_PATH}")', "dev/run_tests.ps1": f"$LiveDir = '{GUARD_PATH}'"}
+h.FUNCTIONAL_PATH_GUARDS = {f: fp(line) for f, line in G.items()}
+p = h.check(repo({f: f"# header\n{line}\n" for f, line in G.items()}))
+check("both guards exactly once: no problems", p == [], p)
+CASES = {"line missing": ("dev/check_env.py", "# header\nx = 1\n", "missing"),
+         "line replaced": ("dev/check_env.py", "LIVE_DIR = None\n", "missing"),
+         "line modified": ("dev/check_env.py", G["dev/check_env.py"].replace("cmd", "cmd2") + "\n", "missing"),
+         "line duplicated": ("dev/check_env.py", (G["dev/check_env.py"] + "\n") * 2, "more than once")}
+for what, (f, body, rule) in CASES.items():
+    p = h.check(repo({"dev/run_tests.ps1": G["dev/run_tests.ps1"] + "\n", f: body}))
+    check(f"guard {what} caught", rule in rules(p, f), rules(p, f))
+p = h.check(repo({"dev/run_tests.ps1": G["dev/run_tests.ps1"] + "\n"}))
+check("guard file missing caught", "missing" in rules(p, "dev/check_env.py"), rules(p, "dev/check_env.py"))
+p = h.check(repo({"dev/run_tests.ps1": G["dev/run_tests.ps1"] + "\n", "dev/check_env.py": G["dev/run_tests.ps1"] + "\n"}))
+check("guard line in the wrong file caught", "missing" in rules(p, "dev/check_env.py")
+      and "personal absolute path" in rules(p, "dev/check_env.py"), rules(p, "dev/check_env.py"))
+d = repo({"dev/run_tests.ps1": G["dev/run_tests.ps1"] + "\n"})
+c = tree_commit(d, {**POLICY, "dev/run_tests.ps1": G["dev/run_tests.ps1"] + "\n"})
+p = h.check_source(d, c)
+check("commit mode: missing guard caught", "missing" in rules(p, "dev/check_env.py"), p)
+h.FUNCTIONAL_PATH_GUARDS = {}
 
 for d in temp_dirs:
     shutil.rmtree(d, onexc=lambda f, path, e: (os.chmod(path, stat.S_IWRITE), f(path)))
