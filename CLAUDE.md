@@ -3,7 +3,7 @@
 ## Who / what
 - The owner runs a **paper-trading crypto terminal** (BTC, ETH, SOL, ZEC; charts, order books, futures data, 8 paper bots, journal) on a Windows PC at `C:\Users\pwolf\Downloads\cmd`. Paper money only: no exchange keys or real orders.
 - The owner isn't a programmer, and often reads on a phone. Use plain language, lead with the outcome, keep replies short, use bullets. Give **finished, tested files**, not snippets.
-- GitHub: `xPjwolf/trading-bot` (private) holds the code. The owner's folder holds code plus `data/`.
+- GitHub: `xPjwolf/Trading-Bot` holds the code. It is intentionally **public** so other AIs can review it; raw trading data, learning memory and credentials stay local. The owner's folder holds code plus `data/`.
 - **How each file works, the key behaviours to preserve and the test details are in `docs/ARCHITECTURE.md`.** Before changing a file, grep that file for its row (e.g. `grep -n "record_orderbook" docs/ARCHITECTURE.md`); don't read it all unless the change is broad. Keep it up to date when behaviour changes.
 
 ## Hard rules
