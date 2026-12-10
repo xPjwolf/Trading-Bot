@@ -10,17 +10,31 @@ shared outside service (the OneDrive backup, OpenIndex, Windows Task Scheduler) 
 development copy, a cloud clone, CI or a stray copy of the folder is refused.
 
 LIVE only when ALL of these hold (checked again on every call, never cached):
-  - Windows; TRADING_BOT_NOT_LIVE is not set (that variable can only switch LIVE off, nothing can switch it on);
-  - no Git checkout in this folder or any parent, and no marker in a parent folder;
-  - this folder, every parent, the started script's folders and data/ + backups/ (if present) are plain folders:
-    no symlink, junction or other reparse point, nothing that resolves somewhere else, on a fixed local NTFS drive
-    (not a network, mapped or subst drive), not inside OneDrive;
+  - Windows; TRADING_BOT_NOT_LIVE is not present at all (any value, even empty, switches LIVE off; nothing can
+    switch it on);
+  - no Git checkout in this folder or any parent, and no marker in any parent folder (even next to a valid one here);
+  - the checked folder (this module's folder unless told otherwise), every parent, and data/ + backups/ (if
+    present) are plain folders: no symlink, junction or other reparse point, nothing that resolves somewhere else,
+    on a fixed local NTFS drive (not a network, mapped or subst drive), not inside OneDrive; data/ and backups/ must
+    also really sit inside the checked folder (by file-system identity, not by comparing path text);
+  - the started script and this module (the "invoked paths"): only checked for links, i.e. neither the file nor any
+    folder above it may be a symlink, junction or reparse point. Drive, NTFS and OneDrive checks are NOT applied to
+    them; those apply to the checked folder and the write destinations;
   - LIVE_INSTANCE here is a plain file (no link, no extra hard link, 1-4096 bytes) holding exactly the expected JSON
     (no duplicate keys, right types, supported schema), and its three fingerprints match THIS folder's path, THIS
-    folder's file-system identity (a copied or restored folder gets a new one) and THIS machine.
+    folder's file-system identity (a copied or restored folder gets a new one) and THIS machine. The opened file
+    itself is checked again (type, link count, reparse flag, identity) and must be the same file that was inspected.
 Anything else is not LIVE: DEV (a Git checkout without a marker), CONFLICT (marker and Git together) or UNKNOWN.
-Any error while checking means UNKNOWN. Messages never contain paths, machine identifiers or marker contents: the
-marker only stores SHA-256 fingerprints, never the path or the machine identifier themselves.
+Fail closed: a file or folder that can't be inspected (permission denied, any other system error) never counts as
+"absent"; it makes the answer UNKNOWN. Any error while checking means UNKNOWN. Messages never contain paths,
+machine identifiers or marker contents: the marker only stores SHA-256 fingerprints, never the path or the machine
+identifier themselves.
+
+Limits (by design, documented rather than hidden): every answer is a snapshot. Between the last check and the
+caller's own write a same-user program can still swap a file or folder (time-of-check/time-of-use); the guard
+narrows that window and refuses whatever it can see, but it is not an operating-system security boundary. On
+Windows O_NOFOLLOW does not exist, so links on the marker itself are caught by comparing the inspected and the
+opened file (identity, type, reparse flag) instead.
 
 Every operating-system lookup goes through SystemProbe, so tests replace it with synthetic values and never touch
 the real machine identifier or a real marker. Standard library only; nothing here sends anything anywhere.
@@ -39,14 +53,14 @@ from pathlib import Path
 
 MARKER = "LIVE_INSTANCE"
 SCHEMA = "trading-bot-live-marker/1"
-FORCE_OFF = "TRADING_BOT_NOT_LIVE"           # set to anything: never LIVE (tests, dev tools). Can't grant LIVE.
+FORCE_OFF = "TRADING_BOT_NOT_LIVE"           # present at all (any value, even empty): never LIVE. Can't grant LIVE.
 FIELDS = ("schema", "created_utc", "folder_sha256", "folder_id_sha256", "machine_sha256")
 FINGERPRINTS = ("folder_sha256", "folder_id_sha256", "machine_sha256")
 MAX_MARKER_BYTES = 4096
 EXIT_NOT_LIVE = 3
 LIVE, DEV, UNKNOWN, CONFLICT = "LIVE", "DEV", "UNKNOWN", "CONFLICT"
 CHECKED_CHILDREN = ("data", "backups")       # live write destinations inside the folder
-CI_VARS = ("CI", "GITHUB_ACTIONS")           # marker creation refuses on build machines
+CI_VARS = ("CI", "GITHUB_ACTIONS")           # marker creation refuses on build machines (variable present)
 _REPARSE_POINT = 0x400                       # FILE_ATTRIBUTE_REPARSE_POINT
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _UTC = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
@@ -79,6 +93,34 @@ class Identity:
 
 
 # ---------------------------------------------------------------- operating-system lookups (replaced in tests)
+class InspectionError(OSError):
+    """A file or folder could not be inspected. Never treated as "absent" (fail closed). Carries no path."""
+
+
+_K32 = None
+
+
+def _kernel32():
+    """kernel32 with explicit argument and result types (a private handle, so other code's ctypes setup is
+    untouched). Windows only."""
+    global _K32
+    if _K32 is None:
+        import ctypes
+        from ctypes import wintypes as w
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.GetLongPathNameW.argtypes = (w.LPCWSTR, w.LPWSTR, w.DWORD)
+        k.GetLongPathNameW.restype = w.DWORD
+        k.GetDriveTypeW.argtypes = (w.LPCWSTR,)
+        k.GetDriveTypeW.restype = w.UINT
+        k.QueryDosDeviceW.argtypes = (w.LPCWSTR, w.LPWSTR, w.DWORD)
+        k.QueryDosDeviceW.restype = w.DWORD
+        k.GetVolumeInformationW.argtypes = (w.LPCWSTR, w.LPWSTR, w.DWORD, w.LPDWORD, w.LPDWORD, w.LPDWORD,
+                                            w.LPWSTR, w.DWORD)
+        k.GetVolumeInformationW.restype = w.BOOL
+        _K32 = k
+    return _K32
+
+
 class SystemProbe:
     """The real operating system. Tests subclass this and override what they need."""
 
@@ -86,8 +128,30 @@ class SystemProbe:
         self.platform = sys.platform
         self.env = os.environ
 
-    def lexists(self, p):
-        return os.path.lexists(str(p))
+    # --- low-level lookups (tests inject faults here)
+    def lstat(self, p):
+        return os.lstat(str(p))
+
+    def stat(self, p):
+        return os.stat(str(p))
+
+    def open_read(self, p):
+        return os.open(str(p), os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0))
+
+    def fstat(self, fd):
+        return os.fstat(fd)
+
+    # --- decisions built on them
+    def present(self, p):
+        """True if something (file, folder or link) is at p, False only if it is confirmed absent. Permission
+        errors and any other failure raise InspectionError: an unreadable place never counts as absent."""
+        try:
+            self.lstat(p)
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError as e:
+            raise InspectionError(f"could not inspect a file or folder ({type(e).__name__})") from None
 
     def realpath(self, p):
         return os.path.realpath(str(p))
@@ -99,13 +163,13 @@ class SystemProbe:
             return p
         import ctypes
         buf = ctypes.create_unicode_buffer(32768)
-        n = ctypes.windll.kernel32.GetLongPathNameW(p, buf, len(buf))
+        n = _kernel32().GetLongPathNameW(p, buf, len(buf))
         return buf.value if 0 < n < len(buf) else p
 
     def is_redirected(self, p):
         """True for a symlink, junction or any other reparse point. Unreadable = True (fail closed)."""
         try:
-            st = os.lstat(str(p))
+            st = self.lstat(p)
         except FileNotFoundError:
             return False
         except OSError:
@@ -114,13 +178,28 @@ class SystemProbe:
             return True
         try:
             return bool(Path(p).is_junction())
-        except (OSError, AttributeError):
+        except AttributeError:
             return False
+        except OSError:
+            return True
+
+    def file_id(self, p):
+        """(volume, file index) of what p points to. Raises InspectionError if it can't be worked out."""
+        try:
+            st = self.stat(p)
+        except OSError as e:
+            raise InspectionError(f"could not identify a folder ({type(e).__name__})") from None
+        if not st.st_ino:
+            raise InspectionError("this file system gives no file identity")
+        return (st.st_dev, st.st_ino)
 
     def folder_id(self, p):
         """The folder's file-system identity (volume + file index). A copy of the folder gets a new one."""
-        st = os.stat(str(p))
-        return f"{st.st_dev}:{st.st_ino}" if st.st_ino else None
+        try:
+            dev, ino = self.file_id(p)
+        except InspectionError:
+            return None
+        return f"{dev}:{ino}"
 
     def machine_id(self):
         """This Windows installation's MachineGuid (not a credential). Only ever used hashed."""
@@ -141,7 +220,7 @@ class SystemProbe:
         if sys.platform != "win32" or len(drive) != 2 or drive[1] != ":":
             return {"type": "none", "subst": False, "known": False, "fs": ""}
         import ctypes
-        k32 = ctypes.windll.kernel32
+        k32 = _kernel32()
         kind = {2: "removable", 3: "fixed", 4: "remote", 5: "cdrom", 6: "ramdisk"}.get(
             k32.GetDriveTypeW(drive + "\\"), "unknown")
         target = ctypes.create_unicode_buffer(4096)
@@ -185,6 +264,20 @@ def _inside(child, parent):
     return c == p or c.startswith(p + os.sep) or (os.altsep is not None and c.startswith(p + os.altsep))
 
 
+def _within_by_identity(real, real_root, probe):
+    """True if the real folder `real` is `real_root` or below it, judged by file-system identity: walks up from
+    `real` comparing each folder's (volume, file index) with the root's. Raises InspectionError if that can't be
+    established (unreadable folder, no file identity)."""
+    want = probe.file_id(real_root)
+    q = Path(real)
+    while True:
+        if probe.file_id(q) == want:
+            return True
+        if q.parent == q:
+            return False
+        q = q.parent
+
+
 def _fingerprint(label, value):
     return hashlib.sha256(f"tbm1|{label}|{value}".encode("utf-8")).hexdigest()
 
@@ -213,11 +306,18 @@ def _drive_problems(path, probe, require_ntfs):
 def destination_problems(path, root=None, probe=None, require_ntfs=False):
     """Why `path` is not a safe place to write, as plain phrases (no paths). Checks the path and every existing
     folder above it for links/junctions/reparse points, that it resolves where it says, the drive (Windows), that
-    it is not inside OneDrive and, with `root`, that it really stays inside root. Empty list = no problem found."""
+    it is not inside OneDrive and, with `root`, that it really stays inside root. A path that doesn't exist yet is
+    judged through its nearest existing folder. "Inside root" is decided by file-system identity (walking up from
+    the real folder until one IS the root folder), never by path text alone, so a case-different or look-alike
+    folder name can't pass; if that walk can't be completed the answer is "refuse". A folder that can't be
+    inspected is never treated as absent. Empty list = no problem found."""
     probe = probe or SystemProbe()
     p = _abs(path)
     chain = [p, *p.parents]
-    existing = [q for q in chain if probe.lexists(q)]
+    try:
+        existing = [q for q in chain if probe.present(q)]
+    except InspectionError:
+        return ["a folder on the way could not be inspected (permission or system error)"]
     if not existing:
         return ["no part of the path exists"]
     probs = []
@@ -241,8 +341,15 @@ def destination_problems(path, root=None, probe=None, require_ntfs=False):
         if _inside(p, os.path.abspath(od)) or _inside(real, os.path.abspath(od)) or _inside(real, probe.realpath(od)):
             probs.append("inside OneDrive")
             break
-    if root is not None and not _inside(real, probe.realpath(_abs(root))):
-        probs.append("outside the folder it must stay in")
+    if root is not None:
+        real_root = probe.realpath(_abs(root))
+        try:
+            inside = _within_by_identity(real_near, real_root, probe)
+        except InspectionError:
+            probs.append("could not establish that it stays inside its folder")
+        else:
+            if not inside or not _inside(real, real_root):
+                probs.append("outside the folder it must stay in")
     return _dedupe(probs)
 
 
@@ -258,14 +365,24 @@ def _location_problems(here, probe):
     if probe.platform != "win32":
         probs.append("not Windows (the live terminal only runs on Windows)")
     probs += destination_problems(here, probe=probe, require_ntfs=True)
-    for inv in probe.invoked_paths():
+    for inv in probe.invoked_paths():          # links only: see the module notes for what applies where
         q = _abs(inv)
-        if any(probe.is_redirected(x) for x in [q, *q.parents] if probe.lexists(x)):
+        try:
+            redirected = any(probe.is_redirected(x) for x in [q, *q.parents] if probe.present(x))
+        except InspectionError:
+            probs.append("where the program was started from could not be inspected")
+            break
+        if redirected:
             probs.append("the program was started through a junction, symlink or other redirect")
             break
     for child in CHECKED_CHILDREN:
         c = here / child
-        if probe.lexists(c):
+        try:
+            there = probe.present(c)
+        except InspectionError:
+            probs.append(f"{child}/ folder: could not be inspected")
+            continue
+        if there:
             probs += [f"{child}/ folder: {x}" for x in destination_problems(c, root=here, probe=probe,
                                                                            require_ntfs=True)]
     return _dedupe(probs)
@@ -321,11 +438,22 @@ def parse_marker(raw):
     return obj, None
 
 
-def read_marker(path):
-    """(raw bytes, None) if the marker is a plain, singly linked, small file read in one consistent go."""
-    path = str(path)
+def _same_file(a, b):
+    return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+
+def _plain_single(st):
+    return (stat.S_ISREG(st.st_mode) and not getattr(st, "st_file_attributes", 0) & _REPARSE_POINT
+            and st.st_nlink == 1)
+
+
+def read_marker(path, probe=None):
+    """(raw bytes, None) if the marker is a plain, singly linked, small file read in one consistent go. The path is
+    inspected first, then the OPENED file is checked again (type, link count, reparse flag, identity) and must be
+    the very file that was inspected; after reading, the path must still point to it."""
+    probe = probe or SystemProbe()
     try:
-        st = os.lstat(path)
+        st = probe.lstat(path)
     except OSError:
         return None, "the marker can't be read"
     if not stat.S_ISREG(st.st_mode) or getattr(st, "st_file_attributes", 0) & _REPARSE_POINT:
@@ -335,11 +463,15 @@ def read_marker(path):
     if not 1 <= st.st_size <= MAX_MARKER_BYTES:
         return None, "the marker has the wrong size"
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0))
+        fd = probe.open_read(path)
     except OSError:
         return None, "the marker can't be read"
     try:
-        fst = os.fstat(fd)
+        fst = probe.fstat(fd)
+        if not _same_file(fst, st) or fst.st_size != st.st_size:
+            return None, "the marker changed between inspection and opening"
+        if not _plain_single(fst):
+            return None, "the opened marker is not a plain, singly linked file"
         chunks, size = [], 0
         while size <= MAX_MARKER_BYTES:
             b = os.read(fd, MAX_MARKER_BYTES + 1 - size)
@@ -352,30 +484,46 @@ def read_marker(path):
     finally:
         os.close(fd)
     raw = b"".join(chunks)
-    if fst.st_ino != st.st_ino or fst.st_size != st.st_size or len(raw) != st.st_size:
+    if len(raw) != st.st_size:
+        return None, "the marker changed while it was being read"
+    try:
+        after = probe.lstat(path)
+    except OSError:
+        return None, "the marker changed while it was being read"
+    if not _same_file(after, st):
         return None, "the marker changed while it was being read"
     return raw, None
 
 
+def _forced_off(probe):
+    """TRADING_BOT_NOT_LIVE switches LIVE off whenever it is present, whatever its value (even empty)."""
+    return FORCE_OFF in probe.env
+
+
 def _identity(here, probe):
     chain = [here, *here.parents]
-    git = any(probe.lexists(p / ".git") for p in chain)
-    marker_here = probe.lexists(here / MARKER)
-    marker_above = any(probe.lexists(p / MARKER) for p in here.parents)
+    try:
+        git = any(probe.present(p / ".git") for p in chain)
+        marker_here = probe.present(here / MARKER)
+        marker_above = any(probe.present(p / MARKER) for p in here.parents)
+    except InspectionError:
+        return Identity(UNKNOWN, ("part of this folder or a parent could not be inspected (permission or system "
+                                  "error), so Git and markers can't be ruled out",))
     if git and (marker_here or marker_above):
         return Identity(CONFLICT, ("a LIVE_INSTANCE marker and a Git checkout in the same place",))
     if git:
         return Identity(DEV, ("a Git checkout without a LIVE_INSTANCE marker",))
-    if marker_above and not marker_here:
-        return Identity(UNKNOWN, ("a LIVE_INSTANCE marker in a parent folder, not in this one",))
+    if marker_above:
+        return Identity(UNKNOWN, ("a LIVE_INSTANCE marker in a parent folder (a live folder is never inside "
+                                  "another marked folder)",))
     if not marker_here:
         return Identity(UNKNOWN, ("no LIVE_INSTANCE marker and no Git checkout",))
-    if str(probe.env.get(FORCE_OFF, "")).strip():
+    if _forced_off(probe):
         return Identity(UNKNOWN, (f"switched off by {FORCE_OFF}",))
     probs = _location_problems(here, probe)
     if probs:
         return Identity(UNKNOWN, tuple(probs))
-    raw, why = read_marker(here / MARKER)
+    raw, why = read_marker(here / MARKER, probe)
     if why:
         return Identity(UNKNOWN, (why,))
     fields, why = parse_marker(raw)
@@ -435,34 +583,64 @@ def creation_problems(here, probe):
     probs = []
     if probe.platform != "win32":
         probs.append("not Windows")
-    if str(probe.env.get(FORCE_OFF, "")).strip():
+    if _forced_off(probe):
         probs.append(f"{FORCE_OFF} is set")
-    if any(str(probe.env.get(v, "")).strip() for v in CI_VARS):
+    if any(v in probe.env for v in CI_VARS):
         probs.append("running on a build machine (CI)")
-    if any(probe.lexists(p / ".git") for p in [here, *here.parents]):
-        probs.append("a Git checkout: markers never go in development copies")
-    if any(probe.lexists(p / MARKER) for p in [here, *here.parents]):
-        probs.append("a marker already exists here or in a parent folder")
+    chain = [here, *here.parents]
+    try:
+        if any(probe.present(p / ".git") for p in chain):
+            probs.append("a Git checkout: markers never go in development copies")
+        if any(probe.present(p / MARKER) for p in chain):
+            probs.append("a marker already exists here or in a parent folder")
+    except InspectionError:
+        probs.append("part of this folder or a parent could not be inspected")
     if probs:
         return probs
     return [p for p in _location_problems(here, probe) if not p.startswith("not Windows")]
+
+
+def _folder_snapshot(here, probe):
+    """What the folder is right now: its own entry (catches a swap for a link), where it really leads and the
+    identity of that folder (catches a replaced or recreated folder). Raises if any of it can't be read."""
+    own = probe.lstat(here)
+    real = probe.realpath(here)
+    return ((own.st_dev, own.st_ino, stat.S_IFMT(own.st_mode)), os.path.normcase(real), probe.file_id(real),
+            probe.is_redirected(here))
 
 
 def create_marker(here=None, probe=None, confirm=None, say=print, now_utc=None):
     """Create LIVE_INSTANCE in `here` exactly once. Exclusive: the content goes into a fresh temporary file first
     (O_EXCL), is flushed to disk, then hard-linked to the marker name, which fails if a marker already exists (so
     two attempts at once can't both win, and a half-written marker never appears), then the temporary name is
-    removed. Returns 0 if the new marker validates as LIVE, otherwise 1."""
+    removed. All checks run before asking, and ALL of them run again after the owner confirms and before any file
+    is created; the folder must also still be the very same folder (not replaced, moved or swapped for a link).
+    Returns 0 if the new marker validates as LIVE, otherwise 1."""
     probe = probe or SystemProbe()
     here = _abs(here if here is not None else _here())
-    probs = creation_problems(here, probe)
+    try:
+        probs = creation_problems(here, probe)
+        before = None if probs else _folder_snapshot(here, probe)
+    except Exception as e:                                # fail closed
+        probs = [f"could not check this folder ({type(e).__name__})"]
     if probs:
         say("Refused: " + "; ".join(probs) + ".")
         return 1
     if not (confirm or _interactive_confirm)():
         say("Not created.")
         return 1
-    want = expected_fingerprints(here, probe)
+    # Everything again, after the (possibly long) wait for the owner and before any file is created: the folder
+    # must still be the same folder, still not Git, still unmarked, still on a safe drive, not switched off.
+    try:
+        probs = creation_problems(here, probe)
+        if not probs and _folder_snapshot(here, probe) != before:
+            probs = ["the folder was replaced, moved or redirected while waiting for confirmation"]
+        want = None if probs else expected_fingerprints(here, probe)
+    except Exception as e:                                # fail closed
+        probs, want = [f"could not check this folder again ({type(e).__name__})"], None
+    if probs:
+        say("Refused after confirmation: " + "; ".join(probs) + ". Nothing was created.")
+        return 1
     if want is None:
         say("Refused: this folder's or this machine's identity could not be read.")
         return 1

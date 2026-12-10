@@ -2,8 +2,10 @@
 with a fake machine identifier, fake drives and fake OneDrive folders (the Fake probe below). It never reads the real
 machine identifier, a real marker, credentials or trading data, and it never creates a marker outside its own temp
 folder. Cases the operating system can't set up here (for example a symlink without permission) are printed as
-SKIP lines, never counted as passes."""
-import ast, io, json, os, shutil, subprocess, sys, tempfile, threading
+SKIP lines, never counted as passes. On Windows the junction checks always use real `mklink /J` junctions and the
+real redirect probe, and a few read-only checks call the real Win32 drive/path functions on the temp folder (never
+the machine identifier); the last line counts both, plus the skips, so CI shows them."""
+import ast, io, json, os, shutil, subprocess, sys, tempfile, threading, types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -11,8 +13,12 @@ sys.path.insert(0, str(ROOT))
 import live_guard as lg  # noqa: E402
 
 R = []
+COUNT = {"skipped": 0, "junction": 0, "win32": 0}       # real (not mocked) Windows coverage, shown on the last line
 def check(n, c, i=''): R.append(bool(c)); print(('PASS ' if c else 'FAIL ') + n, i)
-def skip(n, why): print(f"SKIP {n} ({why})")
+def skip(n, why): COUNT["skipped"] += 1; print(f"SKIP {n} ({why})")
+def real_check(kind_, n, c, i=''):
+    check(f"[real {kind_}] {n}", c, i)
+    COUNT[kind_] += bool(c)
 def quiet(*a, **k): pass
 
 MACHINE = "00000000-1111-2222-3333-synthetic000"
@@ -21,11 +27,21 @@ NOW = "2026-12-10T00:00:00Z"
 
 class Fake(lg.SystemProbe):
     """Real file system for links/stat in the temp folder; everything machine-specific is synthetic."""
-    def __init__(self, machine=MACHINE, platform="win32", env=None, drive=None, onedrive=(), invoked=()):
+    def __init__(self, machine=MACHINE, platform="win32", env=None, drive=None, onedrive=(), invoked=(),
+                 faults=(), stat_faults=()):
         super().__init__()
         self.platform, self.env, self._machine = platform, dict(env or {}), machine
         self._drive = dict(drive or {"type": "fixed", "subst": False, "known": True, "fs": "NTFS"})
         self._onedrive, self._invoked, self.machine_calls = list(onedrive), list(invoked), 0
+        self.faults, self.stat_faults = {str(f) for f in faults}, {str(f) for f in stat_faults}
+    def lstat(self, p):                                  # injected fault: this entry can't be inspected
+        if str(p) in self.faults:
+            raise PermissionError(13, "synthetic: access denied")
+        return super().lstat(p)
+    def stat(self, p):
+        if str(p) in self.stat_faults:
+            raise PermissionError(13, "synthetic: access denied")
+        return super().stat(p)
     def machine_id(self):
         self.machine_calls += 1
         if isinstance(self._machine, Exception):
@@ -341,6 +357,252 @@ check("an empty temp folder is UNKNOWN with the real probe", lg.identity(folder(
 if sys.platform != "win32":
     check("off Windows the real probe has no machine identity", lg.SystemProbe().machine_id() is None)
 
+# ---------------------------------------------------------------- C1. the opt-out and markers in parent folders
+d = live_folder("c1/optout")
+for n, v in {"empty": "", "whitespace only": "  \t ", "'0'": "0", "'false'": "false"}.items():
+    check(f"{lg.FORCE_OFF} present but {n} switches a valid LIVE off",
+          kind(d, Fake(env={lg.FORCE_OFF: v})) == lg.UNKNOWN and lg.FORCE_OFF in why(d, Fake(env={lg.FORCE_OFF: v})))
+check("...and without the variable the same folder is LIVE", kind(d) == lg.LIVE)
+for n, v in {"empty": "", "whitespace only": "   "}.items():
+    e = folder(f"c1/create_{len(R)}")
+    rc = lg.create_marker(e, probe=Fake(env={lg.FORCE_OFF: v}), confirm=lambda: True, say=quiet, now_utc=NOW)
+    check(f"creation refused when {lg.FORCE_OFF} is present but {n}", rc == 1 and not any(e.iterdir()))
+e = folder("c1/ci_empty")
+check("creation refused when CI is present but empty",
+      lg.create_marker(e, probe=Fake(env={"CI": ""}), confirm=lambda: True, say=quiet, now_utc=NOW) == 1
+      and not any(e.iterdir()))
+d = live_folder("c1/nested/inner")
+check("valid local marker, nothing above -> LIVE", kind(d) == lg.LIVE)
+(d.parent / lg.MARKER).write_text("{}")
+check("valid local marker + a marker in the parent -> UNKNOWN", kind(d) == lg.UNKNOWN and "parent" in why(d), why(d))
+(d.parent / lg.MARKER).unlink()
+shutil.copy2(d / lg.MARKER, d.parent.parent / lg.MARKER)       # a well-formed marker two levels up
+check("valid local marker + a well-formed marker two levels up -> UNKNOWN", kind(d) == lg.UNKNOWN and "parent" in why(d))
+(d.parent.parent / lg.MARKER).unlink()
+check("ancestor marker removed -> LIVE again", kind(d) == lg.LIVE)
+
+# ---------------------------------------------------------------- C2. fail closed when something can't be inspected
+d = live_folder("c2/work")
+check("control: the folder is LIVE without injected faults", kind(d) == lg.LIVE)
+for n, f in {"the folder's own .git entry": d / ".git", "a parent's .git entry": d.parent / ".git",
+             "the drive root's .git entry": Path(d.anchor) / ".git", "a parent's marker entry": d.parent / lg.MARKER,
+             "the local marker entry": d / lg.MARKER}.items():
+    p_ = Fake(faults=[f])
+    check(f"{n} can't be inspected -> UNKNOWN, never 'absent'", kind(d, p_) == lg.UNKNOWN and "inspected" in why(d, p_),
+          why(d, p_))
+p_ = Fake(faults=[d / "data"])
+check("data/ can't be inspected -> UNKNOWN", kind(d, p_) == lg.UNKNOWN and "data/" in why(d, p_), why(d, p_))
+inv = folder("c2/started_from") / "terminal.py"
+p_ = Fake(invoked=[str(inv)], faults=[inv.parent])
+check("the started script's folder can't be inspected -> UNKNOWN", kind(d, p_) == lg.UNKNOWN, why(d, p_))
+dev_like = folder("c2/dev"); (dev_like / ".git").mkdir()
+check("an unreadable .git is not mistaken for 'no Git' (UNKNOWN, not LIVE or DEV)",
+      kind(dev_like, Fake(faults=[dev_like / ".git"])) == lg.UNKNOWN)
+for n, cls in {"PermissionError": PermissionError(13, "x"), "NotADirectoryError": NotADirectoryError(20, "x"),
+               "an unexpected OSError": OSError(5, "x")}.items():
+    class Raising(Fake):
+        def lstat(self, p, _e=cls): raise _e
+    try:
+        Raising().present(d)
+        ok = False
+    except lg.InspectionError as e:
+        ok = str(d) not in str(e)
+    check(f"present(): {n} raises InspectionError (no path in the message)", ok)
+class Gone(Fake):
+    def lstat(self, p): raise FileNotFoundError(2, "x")
+check("present(): only a confirmed 'not found' counts as absent", Gone().present(d) is False)
+root = folder("c2/dest"); (root / "data").mkdir()
+probs = lg.destination_problems(root / "data" / "new.json", root, Fake(faults=[root / "data"]))
+check("destination: an unreadable folder on the way is refused", any("could not be inspected" in x for x in probs), probs)
+probs = lg.destination_problems(root / "data" / "new.json", root, Fake(faults=[root / "data" / "new.json"]))
+check("destination: an unreadable target entry is refused (not treated as 'new')",
+      any("could not be inspected" in x for x in probs), probs)
+probs = lg.destination_problems(root / "data" / "x" / "y.json", root, Fake(faults=[root.parent]))
+check("destination: an unreadable ancestor above the root is refused", probs != [], probs)
+e = folder("c2/create")
+rc = lg.create_marker(e, probe=Fake(faults=[e / ".git"]), confirm=lambda: True, say=quiet, now_utc=NOW)
+check("creation refused when .git can't be inspected (no marker, no temp file)", rc == 1 and not any(e.iterdir()))
+e = folder("c2/create_above/child")
+rc = lg.create_marker(e, probe=Fake(faults=[e.parent / lg.MARKER]), confirm=lambda: True, say=quiet, now_utc=NOW)
+check("creation refused when a parent's marker entry can't be inspected", rc == 1 and not any(e.iterdir()))
+
+# ---------------------------------------------------------------- C3. "inside its folder" by file-system identity
+root = folder("c3/root"); (root / "data").mkdir(); (root / "data" / "a").mkdir()
+sib = folder("c3/root_sibling")
+check("nested existing folder inside the root -> fine", lg.destination_problems(root / "data" / "a", root, Fake()) == [])
+check("nested not-yet-existing path (judged through its existing folders) -> fine",
+      lg.destination_problems(root / "data" / "a" / "b" / "c" / "f.json", root, Fake()) == [])
+check("the root itself -> fine", lg.destination_problems(root, root, Fake()) == [])
+check("a sibling whose name starts with the root's name -> refused",
+      "outside the folder it must stay in" in lg.destination_problems(sib / "f.json", root, Fake()))
+check("the root's parent -> refused", "outside the folder it must stay in" in lg.destination_problems(root.parent, root, Fake()))
+check("a root that doesn't exist -> refused (ancestry can't be established)",
+      lg.destination_problems(root / "data", root / "missing_root", Fake()) != [])
+
+class CaseSensitiveIds(Fake):
+    """Synthetic identity provider: folders whose names differ only by case are different folders (as on a
+    case-sensitive directory), and path text is taken as given."""
+    def realpath(self, p): return os.path.abspath(str(p))
+    def file_id(self, p): return ("synthetic", str(p))
+lower = folder("c3/case/caseroot")
+upper = BASE / "c3" / "case" / "CASEROOT"
+upper.mkdir(exist_ok=True)                          # same folder on Windows, a second one on Linux
+probs = lg.destination_problems(upper / "f.json", lower, CaseSensitiveIds())
+check("a case-distinct root is a different folder -> refused, whatever the path text says",
+      "outside the folder it must stay in" in probs, probs)
+check("the exact root under the same identity provider -> fine",
+      lg.destination_problems(lower / "f.json", lower, CaseSensitiveIds()) == [])
+class OtherRootId(Fake):
+    """The folder at the root's path reports a different identity each time (as if it were swapped)."""
+    n = 0
+    def file_id(self, p):
+        if os.path.normcase(str(p)) != os.path.normcase(str(root)):
+            return super().file_id(p)
+        OtherRootId.n += 1
+        return ("swapped", OtherRootId.n)
+check("path text says inside but the identities differ -> refused (identity decides)",
+      "outside the folder it must stay in" in lg.destination_problems(root / "data", root, OtherRootId()))
+probs = lg.destination_problems(root / "data" / "f.json", root, Fake(stat_faults=[root / "data"]))
+check("an ancestor whose identity can't be read -> refused", any("could not establish" in x for x in probs), probs)
+probs = lg.destination_problems(root / "data" / "f.json", root, Fake(stat_faults=[root]))
+check("a root whose identity can't be read -> refused", any("could not establish" in x for x in probs), probs)
+class NoIdentity(Fake):
+    def stat(self, p): return types.SimpleNamespace(st_dev=0, st_ino=0, st_mode=0o040755)
+check("a file system without file identities -> refused",
+      any("could not establish" in x for x in lg.destination_problems(root / "data", root, NoIdentity())))
+
+# ---------------------------------------------------------------- C4. everything checked again after confirmation
+def c4(name, change, probe=None):
+    """Create a marker, but `change` the world while the owner is confirming. Must refuse, leaving no marker and no
+    temporary file anywhere in the test area of this case."""
+    area = folder(f"c4/{name}")
+    d = area / "work"; d.mkdir()
+    pr = probe or Fake()
+    def confirm():
+        change(d, pr)
+        return True
+    out = []
+    rc = lg.create_marker(d, probe=pr, confirm=confirm, say=out.append, now_utc=NOW)
+    places = [x for x in (d, area / "old") if x.is_dir()]   # the folder, and the original if it was moved away
+    left = sorted(x.name for pl in places for x in pl.iterdir() if x.name == lg.MARKER or x.name.endswith(".tmp"))
+    return rc, left, out
+def replace_folder(d, pr): os.rename(d, d.with_name("old")); d.mkdir()
+def git_here(d, pr): (d / ".git").mkdir()
+def git_above(d, pr): (d.parent / ".git").mkdir()
+def marker_above(d, pr): (d.parent / lg.MARKER).write_text("{}")
+def opt_out(d, pr): pr.env[lg.FORCE_OFF] = ""
+def into_onedrive(d, pr): pr._onedrive.append(str(d.parent))
+def onto_network(d, pr): pr._drive["type"] = "remote"
+def unreadable(d, pr): pr.faults.add(str(d / ".git"))
+for n, ch in {"the folder was replaced by a new one": replace_folder, "it became a Git checkout": git_here,
+              "a parent became a Git checkout": git_above, "a marker appeared in a parent": marker_above,
+              f"{lg.FORCE_OFF} was set (empty)": opt_out, "it is now inside OneDrive": into_onedrive,
+              "it is now on a network drive": onto_network, "it can no longer be inspected": unreadable}.items():
+    rc, left, out = c4(f"{len(R)}", ch)
+    check(f"changed during confirmation ({n}) -> refused, no marker, no temp file", rc == 1 and not left
+          and out and "after confirmation" in out[-1], (rc, left, out[-1:] if out else out))
+    SEEN.extend(out)
+def to_link(d, pr):
+    os.rename(d, d.with_name("old"))
+    COUNT["_how"] = make_link(d, d.with_name("old"))
+rc, left, out = c4("relinked", to_link)
+if COUNT.pop("_how", None):
+    check("swapped for a link to the original folder during confirmation -> refused, nothing created",
+          rc == 1 and not left, (rc, left, out[-1:]))
+else:
+    skip("swapped for a link during confirmation", "neither a symlink nor a junction can be created here")
+rc, left, out = c4("unchanged", lambda d, pr: None)
+check("control: nothing changed during confirmation -> created", rc == 0 and left == [lg.MARKER], (rc, left, out))
+
+# ---------------------------------------------------------------- C7. the opened marker is checked again
+def stat_like(st, **kw):
+    f = {k: getattr(st, k) for k in ("st_mode", "st_ino", "st_dev", "st_nlink", "st_size")}
+    f["st_file_attributes"] = getattr(st, "st_file_attributes", 0)
+    f.update(kw)
+    return types.SimpleNamespace(**f)
+d = live_folder("c7")
+check("control: LIVE", kind(d) == lg.LIVE)
+for n, kw in {"is a different file": dict(st_ino="other"), "is on another volume": dict(st_dev="other"),
+              "has an extra hard link": dict(st_nlink=2), "is a reparse point": dict(st_file_attributes=0x400),
+              "is not a regular file": dict(st_mode=0o040755), "has another size": dict(st_size=1)}.items():
+    class Opened(Fake):
+        def fstat(self, fd, _kw=kw): return stat_like(super().fstat(fd), **_kw)
+    check(f"the opened marker {n} -> UNKNOWN", kind(d, Opened()) == lg.UNKNOWN, why(d, Opened()))
+good7 = (d / lg.MARKER).read_bytes()
+class SwapBeforeOpen(Fake):
+    def open_read(self, p):                          # another file put in place between inspection and opening
+        tmp = Path(str(p) + ".swap")
+        tmp.write_bytes(Path(p).read_bytes())
+        os.replace(tmp, p)
+        return super().open_read(p)
+i7 = ident(d, SwapBeforeOpen())
+check("marker replaced between inspection and opening -> UNKNOWN",
+      i7.kind == lg.UNKNOWN and "between inspection and opening" in "; ".join(i7.reasons), i7.reasons)
+(d / lg.MARKER).write_bytes(good7)
+if sys.platform != "win32":                         # Windows refuses to replace a file that is open
+    class SwapAfterOpen(Fake):
+        def open_read(self, p):
+            fd = super().open_read(p)
+            tmp = Path(str(p) + ".swap")
+            tmp.write_bytes(Path(p).read_bytes())
+            os.replace(tmp, p)
+            return fd
+    check("marker replaced after opening, while being read -> UNKNOWN", kind(d, SwapAfterOpen()) == lg.UNKNOWN)
+else:
+    skip("marker replaced after opening", "Windows doesn't allow replacing an open file")
+(d / lg.MARKER).write_bytes(good7)
+check("the marker written back checks out again", kind(d) == lg.LIVE, why(d))
+
+# ---------------------------------------------------------------- C5 + C6. real Windows junctions and Win32 calls
+class RealNoMachine(lg.SystemProbe):
+    """The real operating system, except the machine identifier, which must never be read in tests."""
+    def machine_id(self): raise AssertionError("the real machine identifier must not be read")
+def mklink_j(link, target):
+    r = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True)
+    return r.returncode == 0 and os.path.isdir(link)
+if sys.platform == "win32":
+    jt = live_folder("c5/target")
+    ok = mklink_j(BASE / "c5" / "via_junction", jt)
+    real_check("junction", "mklink /J creates a junction to a live folder", ok)
+    if ok:
+        real = RealNoMachine()
+        real_check("junction", "the real redirect probe sees the junction", real.is_redirected(BASE / "c5" / "via_junction"))
+        real_check("junction", "the real redirect probe sees no redirect on the plain folder", not real.is_redirected(jt))
+        real_check("junction", "the live folder reached through the junction -> UNKNOWN",
+                   kind(BASE / "c5" / "via_junction") == lg.UNKNOWN, why(BASE / "c5" / "via_junction"))
+        real_check("junction", "the real folder itself is still LIVE", kind(jt) == lg.LIVE, why(jt))
+    dj = live_folder("c5/data_junction")
+    outside_j = folder("c5/data_outside")
+    ok = mklink_j(dj / "data", outside_j)
+    real_check("junction", "mklink /J creates data/ as a junction", ok)
+    if ok:
+        real_check("junction", "data/ as a junction -> UNKNOWN", kind(dj) == lg.UNKNOWN and "data/" in why(dj), why(dj))
+    rj = folder("c5/dest_root")
+    ok = mklink_j(rj / "linked", folder("c5/dest_elsewhere"))
+    real_check("junction", "mklink /J creates a junction inside a destination root", ok)
+    if ok:
+        probs = lg.destination_problems(rj / "linked" / "deeper" / "f.json", rj, RealNoMachine())
+        real_check("junction", "a destination below a junction (real probes) -> refused",
+                   any("junction" in x for x in probs), probs)
+    # C6: the real Win32 calls, read-only, on the synthetic temp folder (never the machine identifier)
+    real = RealNoMachine()
+    k = lg._kernel32()
+    real_check("win32", "kernel32 prototypes are declared (argtypes/restype)",
+               all(getattr(k, f).argtypes and getattr(k, f).restype is not None
+                   for f in ("GetLongPathNameW", "GetDriveTypeW", "QueryDosDeviceW", "GetVolumeInformationW")))
+    info = real.drive_info(str(BASE))
+    real_check("win32", "real drive probe: the temp folder's drive is a known, fixed, non-subst drive",
+               info["type"] == "fixed" and info["known"] and not info["subst"], info)
+    real_check("win32", "real drive probe: the file system name is read", bool(info["fs"]), info)
+    real_check("win32", "real long-path probe returns the same folder",
+               os.path.normcase(real.longpath(str(BASE))) == os.path.normcase(str(BASE)))
+    real_check("win32", "real folder identity is available", real.folder_id(BASE) is not None)
+    real_check("win32", "real destination check of a plain temp folder finds no problem",
+               lg.destination_problems(BASE / "c6" / "new.json", BASE, real) == [],
+               lg.destination_problems(BASE / "c6" / "new.json", BASE, real))
+else:
+    skip("Windows junction checks (mklink /J) and real Win32 calls", "not Windows; Linux symlink checks above still run")
+
 # ---------------------------------------------------------------- 9. no leaks, standard library only
 leaks = [r for r in SEEN if str(BASE) in r or os.path.normcase(str(BASE)) in r or MACHINE in r
          or any(g[k] in r for k in lg.FINGERPRINTS)]
@@ -354,5 +616,6 @@ check("live_guard.py has no network or subprocess code",
       not mods & {"socket", "urllib", "http", "subprocess", "ssl", "requests"}, sorted(mods))
 
 shutil.rmtree(BASE, ignore_errors=True)
-print(f"\n{sum(R)}/{len(R)} passed")
+print(f"\n{sum(R)}/{len(R)} passed | real junction {COUNT['junction']}, real win32 {COUNT['win32']}, "
+      f"skipped {COUNT['skipped']}")
 raise SystemExit(0 if all(R) else 1)
