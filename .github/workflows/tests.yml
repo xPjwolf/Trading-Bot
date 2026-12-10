@@ -1,5 +1,8 @@
 # Runs every test whenever code is pushed to GitHub (and on demand from the Actions tab).
 # A red X on a commit means an update broke something the bots rely on - don't run that version.
+# Two throwaway cloud machines, Linux and Windows, both on Python 3.13 (what the live terminal runs) with the
+# exact package versions from constraints.txt. Each machine reports on its own: a Windows-only failure shows as
+# a red Windows job and is never hidden.
 name: tests
 
 on:
@@ -9,15 +12,35 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    name: tests (${{ matrix.os }}, Python 3.13)
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash          # same shell on both machines; stops at the first failing command
+    env:
+      PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.13"
           cache: pip
-      - name: Install
-        run: python -m pip install -r requirements.txt
+          cache-dependency-path: |
+            requirements.txt
+            constraints.txt
+      - name: Install (pinned versions, wheels only)
+        run: |
+          python -m pip install -r requirements.txt -c constraints.txt --only-binary=:all:
+      - name: Check packages (pip check + pins; prints the resolved list for this platform)
+        run: |
+          python -m pip check
+          python dev/check_env.py --ci
+      - name: Check the DEV environment safeguards (synthetic package lists and throwaway folders)
+        run: python dev/test_check_env.py
       - name: Run tests (uses generated practice candles - no real data or keys needed)
-        run: python tests/run_all.py
+        run: python tests/run_all.py -v

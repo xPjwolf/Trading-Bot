@@ -44,3 +44,9 @@ desktop.ini
 
 # --- browser-test chart library cache ---
 tests/ui/.cache/
+
+# --- development environment (docs/DEV_ENV.md): test temp folders and tool caches ---
+.tmp/
+.pytest_cache/
+*.egg-info/
+pip-log.txt
