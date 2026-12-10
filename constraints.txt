@@ -4,9 +4,10 @@
 #   python -m pip install -r requirements.txt -c constraints.txt --only-binary=:all:
 #
 # requirements.txt says WHAT is needed; this file says WHICH VERSION. A pin only applies when something
-# actually needs that package, so one file serves Windows and Linux: e.g. tzdata, pycares and coincurve
-# are pulled in by pandas/ccxt where the platform needs them, and are simply skipped where it doesn't.
-# A package Linux needs that isn't listed here is installed unpinned; CI prints the full list so it is visible.
+# actually needs that package, so one file serves Windows and Linux: e.g. pandas pulls in tzdata only on
+# Windows, so on Linux that pin is simply skipped.
+# dev/check_env.py enforces this per platform: every package needed here must be installed and pinned, nothing
+# else may be installed, and a pin not needed here must carry a platform marker (like tzdata below).
 # Change pins only in a "bump constraints" pull request with green CI and the owner's approval.
 aiodns==4.0.4
 aiohappyeyeballs==2.7.1
@@ -36,6 +37,6 @@ requests==2.34.2
 setuptools==83.0.0
 six==1.17.0
 typing_extensions==4.16.0
-tzdata==2026.2
+tzdata==2026.2 ; sys_platform == "win32"     # pandas needs it only on Windows
 urllib3==2.7.0
 yarl==1.24.2
