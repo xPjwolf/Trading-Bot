@@ -64,6 +64,11 @@ check("no look-ahead: outcomes finishing after now are not used",
 check("brain counts its switches and keeps", bA.stats["flips"] == 1 and bB.stats["kept"] == 1)
 
 # ---------- end to end in the terminal ----------
+import tempfile                                            # noqa: E402
+from pathlib import Path                                   # noqa: E402
+T.HERE = Path(tempfile.mkdtemp())                          # paper accounts in a temp folder, never the repository's data/
+
+
 class FakeRules:
     class Context(V.Context):
         def evaluate(self, i):

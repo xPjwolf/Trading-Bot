@@ -18,8 +18,19 @@ def check(n, c, i=""):
 
 
 PROBE = r'''
-import importlib, json, os, pathlib, sys, threading
+import importlib, json, os, pathlib, sys, sysconfig, threading
 out, mode = sys.argv[1], sys.argv[2]
+STDLIB = os.path.normcase(os.path.realpath(sysconfig.get_paths()["stdlib"]))
+def origin():
+    """Where the event came from: the innermost frame outside the standard library (and outside this probe)."""
+    f = sys._getframe(2)
+    while f is not None:
+        fn = f.f_code.co_filename
+        real = os.path.normcase(os.path.realpath(fn)) if not fn.startswith("<") else fn
+        if not fn.startswith("<") and not real.startswith(STDLIB + os.sep) and real != os.path.normcase(os.path.realpath(__file__)):
+            return real.replace(os.sep, "/")
+        f = f.f_back
+    return "?"
 code = os.path.dirname(os.path.abspath(__file__))
 EVENTS = []
 WATCH = ("subprocess.", "os.system", "os.exec", "os.spawn", "os.posix_spawn", "os.fork", "socket.", "os.mkdir",
@@ -29,9 +40,9 @@ def rec(ev, args):
     if ev == "open":
         a = tuple(args) + (None, None, None)
         if (isinstance(a[1], str) and any(c in a[1] for c in "wax+")) or (isinstance(a[2], int) and a[2] & W):
-            EVENTS.append(["open-write", str(a[0])])
+            EVENTS.append(["open-write", str(a[0]), origin()])
     elif ev.startswith(WATCH):
-        EVENTS.append([ev, repr(args)[:200]])
+        EVENTS.append([ev, repr(args[1:] if ev.startswith("socket.") else args)[:200], origin()])
 sys.addaudithook(rec)
 res = {}
 if mode == "all":
@@ -85,13 +96,27 @@ res = json.loads(out.read_text(encoding="utf-8")) if out.exists() else {}
 check("the import probe ran as a guarded child and reported every module", r.returncode == 0 and set(res) == set(mods),
       (r.returncode, r.stderr[-400:]))
 code_real = os.path.realpath(CODE)
+
+
+def known_library_probe(e):
+    """The one import-time socket allowed, because it isn't project code and goes nowhere: urllib3 (pulled in via
+    ccxt/requests) checks IPv6 support by creating a socket and binding it to ::1 port 0, then closing it."""
+    return e[2].endswith("/urllib3/util/connection.py") and (
+        (e[0] == "socket.__new__") or (e[0] == "socket.bind" and e[1] in ("(('::1', 0),)", "(('::1', 0, 0, 0),)")))
+
+
+library = []
 for m in mods:
     x = res.get(m) or {}
+    evs = [e for e in x.get("events") or [] if not known_library_probe(e)]
+    library += [e for e in x.get("events") or [] if known_library_probe(e)]
     check(f"import {m}: no error, no new thread, socket, program start or write",
-          x and not x["error"] and not x["events"] and not x["threads"], {k: x.get(k) for k in ("error", "events", "threads")})
+          x and not x["error"] and not evs and not x["threads"], {"error": x.get("error"), "events": evs,
+                                                                  "threads": x.get("threads")})
     bad = {k: v for k, v in (x.get("paths") or {}).items() if not ISO._inside(os.path.realpath(v), code_real)}
     check(f"import {m}: loaded from the code copy and its path constants stay in the code folder",
           x and x.get("file") and ISO._inside(os.path.realpath(x["file"]), code_real) and not bad, bad)
+print(f"INFO library IPv6 probe seen at import (allowed, loopback port 0, by urllib3): {len(library)} event(s)")
 for mod, blocked in (("fetch_candles", "ccxt"), ("record_orderbook", "ccxt"), ("backtest", "pandas")):
     o = WORK / f"missing_{mod}.json"
     r = subprocess.run(ISO.python_child_argv(probe, o, "missing", mod, blocked), capture_output=True, text=True,

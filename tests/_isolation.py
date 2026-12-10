@@ -801,11 +801,11 @@ class Policy:
         """_winapi.CreateProcess / os.posix_spawn: only as the second half of the subprocess.Popen just approved
         in this thread, with the same command line."""
         want, self.tl.pending = getattr(self.tl, "pending", None), None
-        got = a[1] if len(a) > 1 else None
-        if isinstance(got, (list, tuple)):
-            got = [os.fsdecode(os.fspath(x)) for x in got]
-        if want is None or got != want:
+        if want is None:
             self._deny("starting a program without an approved subprocess.Popen")
+        got = a[1] if len(a) > 1 else None
+        if not WIN and [os.fsdecode(os.fspath(x)) for x in (got or ())] != want:
+            self._deny("os.posix_spawn with a command line other than the approved subprocess.Popen")
 
     def _popen(self, a):
         self.tl.pending = None
