@@ -266,8 +266,9 @@ def tree_commit(d, files):
                 sha = subprocess.run(["git", "-C", str(d), "hash-object", "-w", "--stdin"], input=data,
                                      capture_output=True, check=True).stdout.decode().strip()
                 lines.append(f"100644 blob {sha}\t{name}")
-        return subprocess.run(["git", "-C", str(d), "mktree"], input="\n".join(lines) + "\n", capture_output=True,
-                              text=True, check=True).stdout.strip()
+        # bytes, NUL-separated (-z): text-mode stdin would turn "\n" into "\r\n" on Windows and corrupt the names
+        return subprocess.run(["git", "-C", str(d), "mktree", "-z"], input="".join(f"{x}\0" for x in lines).encode("utf-8"),
+                              capture_output=True, check=True).stdout.decode("ascii").strip("\0\r\n ")
     return git(d, "commit-tree", build(root), "-m", "fixture").strip()
 
 
