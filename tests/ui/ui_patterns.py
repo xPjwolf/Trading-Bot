@@ -1,6 +1,7 @@
 """The dashboard with real-looking data: Patterns (real trades and skipped setups in separate reports), the Skipped
 setups tab, open trades at their live value, and the grouped tabs. Needs no fake world: the page is served from journal.py and fed a planted report.
     python tests/ui/ui_patterns.py"""
+import _ui_blocked  # noqa: F401,E402,I001  (UI tests switched off until PR B3; must stay the first statement)
 import json, sys
 from pathlib import Path
 from playwright.sync_api import sync_playwright

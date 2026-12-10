@@ -1,6 +1,7 @@
 """Backup section of the Data health panel: the automatic first backup mirrors data/ into the (fake) OneDrive folder
 with no key file inside, the panel shows it, and "back up now" brings it up to date again (copying only what changed).
 Run against the fake world (python tests/ui/run_fake.py) - it points OneDrive at <sandbox>/fake_onedrive."""
+import _ui_blocked  # noqa: F401,E402,I001  (UI tests switched off until PR B3; must stay the first statement)
 import sys, os, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from pathlib import Path

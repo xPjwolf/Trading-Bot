@@ -51,5 +51,7 @@ jobs:
           python dev/check_env.py --ci
       - name: Check the DEV environment safeguards (synthetic package lists and throwaway folders)
         run: python dev/test_check_env.py
+      - name: Check that direct test entry points refuse (startup-failure checks)
+        run: python tests/check_entrypoints.py
       - name: Run tests (uses generated practice candles - no real data or keys needed)
         run: python tests/run_all.py -v

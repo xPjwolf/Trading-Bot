@@ -13,9 +13,18 @@ b = T.PaperBot("bp", "Phone test", S, S.CONFIG, ("VWAP",), "phone_account.json",
 T.BOTS.clear(); T.BOTS["bp"] = b
 was_on = b.enabled
 
-srv = T.start_phone_server(18765)
+# The port choice is checked without probing any port: free_port is replaced by a recorder that answers 0, so the
+# operating system assigns a free port (the test guard refuses connections to ports this process doesn't hold).
+asked, real_free_port = [], T.free_port
+T.free_port = lambda start=8765: asked.append(start) or 0
+try:
+    srv = T.start_phone_server(18765)
+finally:
+    T.free_port = real_free_port
 port = srv.server_address[1]
-check("phone server listens on this PC only (127.0.0.1), next to the terminal's port", srv.server_address[0] == "127.0.0.1" and port > 18765, srv.server_address)
+check("phone server asks for the first free port after the terminal's own", asked == [max(phone.PORT, 18765 + 1)], asked)
+check("phone server listens on this PC only (127.0.0.1), on a port outside the terminal's range",
+      srv.server_address[0] == "127.0.0.1" and port > 0 and port not in range(8765, 8800), srv.server_address)
 base = f"http://127.0.0.1:{port}"
 
 def get(path, method="GET", body=None):

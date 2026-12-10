@@ -1,6 +1,10 @@
 """Shared test setup: import the terminal's modules from the repo root, and give the tests their own
 practice candles (generated, seeded - the same every run), so tests never depend on your saved data
-and run the same on GitHub as on your computer."""
+and run the same on GitHub as on your computer.
+
+First statement: the test guard (tests/_isolation.py). A test file run directly, or started any other way than
+through tests/run_all.py in GitHub Actions, stops here (exit 2) before any project code is imported."""
+import _isolation; _isolation.ensure_active()  # noqa: E702,I001  (must stay the first statement)
 import sys, tempfile
 from pathlib import Path
 import numpy as np

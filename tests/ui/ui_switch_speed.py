@@ -1,6 +1,7 @@
 """Switching speed: charts you've seen come back instantly from memory and only the new candles are fetched;
 futures panels are asked for together with the candles; the browser reuses its connections.
 Run with the fake world:  python tests/ui/run_fake.py &   then   python tests/ui/ui_switch_speed.py"""
+import _ui_blocked  # noqa: F401,E402,I001  (UI tests switched off until PR B3; must stay the first statement)
 import json, time, urllib.request
 from playwright.sync_api import sync_playwright
 from ui_common import routes, URL, OUT

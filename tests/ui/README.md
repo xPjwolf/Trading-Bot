@@ -1,5 +1,9 @@
 # Browser tests (run by hand - not on GitHub)
 
+**Switched off until PR B3 (Phase 7).** Every file here imports `_ui_blocked.py` as its first statement, so running
+any of them stops at once (exit 2) with "Browser/UI tests are switched off until PR B3". The notes below describe how
+they worked and will apply again once B3 switches them back on inside the test guard.
+
 These drive the real terminal page in a headless browser against a **fake world**: fake exchanges and a fake
 Coinalyze, so no internet, keys or real data are needed. `run_fake.py` copies the code into a throwaway folder
 (default `/tmp/trading_fake_world`), so your real `data/` folder is never touched.

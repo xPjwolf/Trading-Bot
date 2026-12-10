@@ -1,6 +1,7 @@
 """The brain on the dashboard: Bot detail says whether each bot's brain is learning or on (Project: no brain), and a
 trade's review shows the brain's odds of target / stop at entry. Needs no fake world.
     python tests/ui/ui_brain.py"""
+import _ui_blocked  # noqa: F401,E402,I001  (UI tests switched off until PR B3; must stay the first statement)
 import json, sys
 from pathlib import Path
 from playwright.sync_api import sync_playwright

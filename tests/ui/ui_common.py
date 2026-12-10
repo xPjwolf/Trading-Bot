@@ -1,4 +1,5 @@
 """Shared bits for the browser tests: serve the chart libraries locally (no internet needed once cached)."""
+import _ui_blocked  # noqa: F401,E402,I001  (UI tests switched off until PR B3; must stay the first statement)
 import os, subprocess, tarfile
 from pathlib import Path
 import plotly

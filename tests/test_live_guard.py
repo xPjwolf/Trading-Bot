@@ -5,6 +5,7 @@ folder. Cases the operating system can't set up here (for example a symlink with
 SKIP lines, never counted as passes. On Windows the junction checks always use real `mklink /J` junctions and the
 real redirect probe, and a few read-only checks call the real Win32 drive/path functions on the temp folder (never
 the machine identifier); the last line counts both, plus the skips, so CI shows them."""
+import _isolation; _isolation.ensure_active()  # noqa: E702,I001  (test guard: must stay the first statement)
 import ast, io, json, os, shutil, subprocess, sys, tempfile, threading, types
 from pathlib import Path
 
@@ -726,6 +727,125 @@ if sys.platform == "win32":
                    kind(d, p_) == lg.UNKNOWN and "redirect" in why(d, p_), why(d, p_))
 
 # ---------------------------------------------------------------- 9. no leaks, standard library only
+# ---------------------------------------------------------------- OneDrive from the Windows registry (fake registry)
+class FakeReg:
+    """A synthetic winreg: HKCU\\Software\\Microsoft\\OneDrive\\Accounts with the given account subkeys. Records every
+    call so the tests can check it only ever opens keys read-only and only asks for "UserFolder"."""
+    HKEY_CURRENT_USER, KEY_READ, REG_SZ, REG_EXPAND_SZ, REG_DWORD, REG_BINARY = "HKCU", 0x20019, 1, 2, 4, 3
+
+    class Key:
+        def __init__(self, name): self.name = name
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+
+    def __init__(self, accounts=None, open_error=None, list_error=None, sub_error=(), query_error=(), env=None):
+        self.accounts, self.open_error, self.list_error = accounts, open_error, list_error
+        self.sub_error, self.query_error, self.env, self.calls = set(sub_error), set(query_error), dict(env or {}), []
+
+    def OpenKey(self, key, sub, reserved=0, access=0):
+        self.calls.append(("open", sub, access))
+        if key == self.HKEY_CURRENT_USER:
+            if self.open_error:
+                raise self.open_error
+            if self.accounts is None or sub != lg.ONEDRIVE_ACCOUNTS:
+                raise FileNotFoundError(2, "synthetic: no such key")
+            return self.Key("accounts")
+        if sub in self.sub_error:
+            raise PermissionError(5, "synthetic: access denied")
+        return self.Key(sub)
+
+    def QueryInfoKey(self, k):
+        self.calls.append(("info", k.name))
+        if self.list_error:
+            raise self.list_error
+        return (len(self.accounts), 0, 0)
+
+    def EnumKey(self, k, i):
+        self.calls.append(("enum", i))
+        return list(self.accounts)[i]
+
+    def QueryValueEx(self, k, name):
+        self.calls.append(("query", k.name, name))
+        if k.name in self.query_error:
+            raise PermissionError(5, "synthetic: access denied")
+        values = self.accounts[k.name]
+        if name not in values:
+            raise FileNotFoundError(2, "synthetic: no such value")
+        return values[name]
+
+    def ExpandEnvironmentStrings(self, s):
+        for k, v in self.env.items():
+            s = s.replace(f"%{k}%", v)
+        return s
+
+
+def od_read(reg, platform="win32"):
+    try:
+        return ("ok", lg.registry_onedrive_folders(reg, platform=platform))
+    except lg.InspectionError as e:
+        return ("error", str(e))
+
+
+od1, od2 = folder("od/personal"), folder("od/business")
+SZ, EXP = FakeReg.REG_SZ, FakeReg.REG_EXPAND_SZ
+reg = FakeReg({"Personal": {"UserFolder": (str(od1), SZ)}})
+check("OneDrive registry: off Windows the registry is not touched -> []", od_read(reg, "linux") == ("ok", []) and not reg.calls)
+check("OneDrive registry: no Accounts key -> [] (OneDrive not set up)", od_read(FakeReg(None)) == ("ok", []))
+for n, kw in {"access denied": dict(open_error=PermissionError(5, "x")), "another error": dict(open_error=OSError(1, "x"))}.items():
+    check(f"OneDrive registry: Accounts key can't be opened ({n}) -> error", od_read(FakeReg({}, **kw))[0] == "error")
+check("OneDrive registry: Accounts key can't be listed -> error", od_read(FakeReg({"A": {}}, list_error=OSError(1, "x")))[0] == "error")
+reg = FakeReg({"Personal": {"UserFolder": (str(od1), SZ)}, "Business1": {"UserFolder": (str(od2), SZ)}})
+check("OneDrive registry: every account's UserFolder is found", od_read(reg) == ("ok", [str(od1), str(od2)]), od_read(reg))
+check("OneDrive registry: keys are opened read-only and only UserFolder is read",
+      all(c[2] == FakeReg.KEY_READ for c in reg.calls if c[0] == "open") and {c[2] for c in reg.calls if c[0] == "query"} == {"UserFolder"})
+reg = FakeReg({"Old": {"Other": ("x", SZ)}, "Personal": {"UserFolder": (str(od1), SZ)}})
+check("OneDrive registry: an account without UserFolder adds no folder (not an error)", od_read(reg) == ("ok", [str(od1)]))
+for n, v in {"empty": "", "whitespace": "  \t "}.items():
+    check(f"OneDrive registry: a {n} UserFolder is treated like no value", od_read(FakeReg({"A": {"UserFolder": (v, SZ)}})) == ("ok", []))
+for n, v in {"REG_DWORD": (1, FakeReg.REG_DWORD), "REG_BINARY": (b"C:\\x", FakeReg.REG_BINARY)}.items():
+    check(f"OneDrive registry: UserFolder of the wrong type ({n}) -> error", od_read(FakeReg({"A": {"UserFolder": v}}))[0] == "error")
+check("OneDrive registry: a relative UserFolder -> error", od_read(FakeReg({"A": {"UserFolder": ("OneDrive", SZ)}}))[0] == "error")
+check("OneDrive registry: an unexpanded %VAR% -> error", od_read(FakeReg({"A": {"UserFolder": ("%NOPE%" + os.sep + "OneDrive", EXP)}}))[0] == "error")
+reg = FakeReg({"A": {"UserFolder": ("%ODBASE%" + os.sep + "personal", EXP)}}, env={"ODBASE": str(od1.parent)})
+check("OneDrive registry: REG_EXPAND_SZ is expanded", od_read(reg) == ("ok", [str(od1)]), od_read(reg))
+check("OneDrive registry: an account subkey can't be opened -> error",
+      od_read(FakeReg({"A": {"UserFolder": (str(od1), SZ)}}, sub_error=["A"]))[0] == "error")
+check("OneDrive registry: reading UserFolder fails (not 'not found') -> error",
+      od_read(FakeReg({"A": {"UserFolder": (str(od1), SZ)}}, query_error=["A"]))[0] == "error")
+
+
+class RegProbe(Fake):
+    """The real onedrive_dirs() (environment + home + registry) over a fake registry."""
+    def __init__(self, reg, **kw):
+        super().__init__(**kw)
+        self._reg = reg
+    def registry_onedrive_folders(self): return lg.registry_onedrive_folders(self._reg, platform="win32")
+    def onedrive_dirs(self): return lg.SystemProbe.onedrive_dirs(self)
+
+
+only_reg = FakeReg({"Personal": {"UserFolder": (str(od1), SZ)}})
+check("OneDrive: found from the registry with no OneDrive environment variables", str(od1) in RegProbe(only_reg, env={}).onedrive_dirs())
+dirs = RegProbe(only_reg, env={"OneDrive": str(od2)}).onedrive_dirs()
+check("OneDrive: found from the registry when the environment variable points elsewhere", str(od1) in dirs and str(od2) in dirs, dirs)
+dirs = RegProbe(only_reg, env={"OneDrive": str(od1), "OneDriveConsumer": str(od1)}).onedrive_dirs()
+check("OneDrive: the same folder from several sources is kept once", [os.path.normcase(x) for x in dirs].count(os.path.normcase(str(od1))) == 1, dirs)
+probs = lg.destination_problems(od1 / "backup.zip", probe=RegProbe(only_reg, env={}))
+check("OneDrive: a destination inside a registry-only OneDrive folder is refused", "inside OneDrive" in probs, probs)
+(od1 / "runner_temp").mkdir()
+probs = _isolation.root_problems(str(od1 / "runner_temp"), str(od1), lg, probe=RegProbe(only_reg, env={}))
+check("OneDrive: a synthetic test root inside a registry-only OneDrive folder is refused", "inside OneDrive" in probs, probs)
+bad_reg = FakeReg({}, open_error=PermissionError(5, "x"))
+probs = lg.destination_problems(BASE / "c3", probe=RegProbe(bad_reg, env={}))
+check("OneDrive: registry unreadable -> destinations refused", any("OneDrive" in x for x in probs), probs)
+d = live_folder("od_live")
+check("OneDrive: registry unreadable -> identity UNKNOWN (control: readable empty registry -> LIVE)",
+      kind(d, RegProbe(bad_reg)) == lg.UNKNOWN and kind(d, RegProbe(FakeReg(None))) == lg.LIVE, why(d, RegProbe(bad_reg)))
+if sys.platform == "win32":
+    real = od_read(None)
+    real_check("win32", "OneDrive registry: the real read on this machine completes without an error", real[0] == "ok", real)
+else:
+    check("OneDrive registry: the real read off Windows returns [] without touching a registry", od_read(None, platform=None) == ("ok", []))
+
 leaks = [r for r in SEEN if str(BASE) in r or os.path.normcase(str(BASE)) in r or MACHINE in r
          or any(g[k] in r for k in lg.FINGERPRINTS)]
 check(f"no message contains a path, machine identifier or fingerprint ({len(SEEN)} checked)", not leaks, leaks[:3])

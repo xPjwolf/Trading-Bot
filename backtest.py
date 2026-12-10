@@ -22,7 +22,6 @@ strategy.py), and if a candle touches both the stop and the target it is counted
 """
 
 import json
-import subprocess
 import sys
 import traceback
 import webbrowser
@@ -32,10 +31,9 @@ from pathlib import Path
 try:
     import numpy as np
     import pandas as pd
-except ImportError:
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "pandas", "pyarrow", "numpy"])
-    import numpy as np
-    import pandas as pd
+except ImportError as e:
+    raise ImportError("A library this script needs is not installed ({}). Install the pinned versions with: "
+                      "python -m pip install -r requirements.txt -c constraints.txt".format(e.name or e)) from None
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
