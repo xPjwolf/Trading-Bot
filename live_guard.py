@@ -18,8 +18,10 @@ LIVE only when ALL of these hold (checked again on every call, never cached):
     on a fixed local NTFS drive (not a network, mapped or subst drive), not inside OneDrive; data/ and backups/ must
     also really sit inside the checked folder (by file-system identity, not by comparing path text);
   - the started script and this module (the "invoked paths"): only checked for links, i.e. neither the file nor any
-    folder above it may be a symlink, junction or reparse point. Drive, NTFS and OneDrive checks are NOT applied to
-    them; those apply to the checked folder and the write destinations;
+    folder above it may be a symlink, junction or reparse point, and a started script file must exist. The script
+    is worked out once at import from sys.argv[0] (interactive, -c, -m and stdin starts have no script file); a
+    script that can't be worked out, found or inspected is never skipped, it makes the answer UNKNOWN. Drive, NTFS
+    and OneDrive checks are NOT applied to invoked paths; those apply to the checked folder and the destinations;
   - LIVE_INSTANCE here is a plain file (no link, no extra hard link, 1-4096 bytes) holding exactly the expected JSON
     (no duplicate keys, right types, supported schema), and its three fingerprints match THIS folder's path, THIS
     folder's file-system identity (a copied or restored folder gets a new one) and THIS machine. The opened file
@@ -121,12 +123,37 @@ def _kernel32():
     return _K32
 
 
+NOT_A_FILE = ("", "-c", "-m", "-")        # sys.argv[0] for interactive/stdin, python -c, python -m (early), stdin
+
+
+def discover_script(argv, getcwd=os.getcwd):
+    """How this Python process was started, worked out once from sys.argv[0]:
+    ("none", why) when no script file is involved (interactive, -c, -m before the module is found, stdin),
+    ("file", absolute path) for a script file (relative paths resolved against the folder current at that time),
+    ("error", why) when that can't be worked out. A script path is NEVER dropped because it looks missing or can't
+    be inspected: whether it exists, and whether it or a folder above it is a link, is checked later, fail closed."""
+    try:
+        argv0 = argv[0] if argv else ""
+        if not isinstance(argv0, str):
+            return ("error", "the started program's name is not text")
+        if argv0 in NOT_A_FILE:
+            return ("none", "no script file (interactive, -c, -m or stdin)")
+        return ("file", os.path.join(getcwd(), argv0) if not os.path.isabs(argv0) else os.path.abspath(argv0))
+    except Exception as e:                                # fail closed
+        return ("error", f"the started program could not be worked out ({type(e).__name__})")
+
+
+_STARTED = discover_script(sys.argv)                      # once, at import, before the program can change folder
+
+
 class SystemProbe:
     """The real operating system. Tests subclass this and override what they need."""
 
     def __init__(self):
         self.platform = sys.platform
         self.env = os.environ
+        self.started = _STARTED                           # from discover_script(), at import time
+        self.module_file = os.path.abspath(__file__)
 
     # --- low-level lookups (tests inject faults here)
     def lstat(self, p):
@@ -239,10 +266,18 @@ class SystemProbe:
         return [p for p in out if p]
 
     def invoked_paths(self):
-        """Where this code was started from: this module and the started script (as given, links not followed)."""
-        out = [os.path.abspath(__file__)]
-        if sys.argv and sys.argv[0] and os.path.exists(sys.argv[0]):
-            out.append(os.path.abspath(sys.argv[0]))
+        """Where this code was started from: this module and, if the process was started from a script file, that
+        script (absolute, links not followed). Nothing is filtered out here: a script path that turns out to be
+        missing or unreadable makes the location check fail. Raises InspectionError if the start can't be worked
+        out."""
+        kind, value = self.started
+        if kind == "error":
+            raise InspectionError(value)
+        out = [self.module_file]
+        if kind == "file":
+            out.append(value)
+        elif kind != "none":
+            raise InspectionError("unexpected start information")
         return out
 
 
@@ -365,9 +400,17 @@ def _location_problems(here, probe):
     if probe.platform != "win32":
         probs.append("not Windows (the live terminal only runs on Windows)")
     probs += destination_problems(here, probe=probe, require_ntfs=True)
-    for inv in probe.invoked_paths():          # links only: see the module notes for what applies where
+    try:
+        invoked = list(probe.invoked_paths())
+    except Exception:                          # fail closed: never drop the started script silently
+        invoked = None
+        probs.append("where the program was started from could not be worked out")
+    for inv in invoked or ():                  # links only: see the module notes for what applies where
         q = _abs(inv)
         try:
+            if not probe.present(q):
+                probs.append("the started program's file could not be found")
+                break
             redirected = any(probe.is_redirected(x) for x in [q, *q.parents] if probe.present(x))
         except InspectionError:
             probs.append("where the program was started from could not be inspected")
@@ -389,8 +432,11 @@ def _location_problems(here, probe):
 
 
 def expected_fingerprints(here, probe):
-    """The three fingerprints a valid marker in `here` must hold, or None if one can't be worked out."""
-    real = os.path.normcase(probe.realpath(_abs(here)))
+    """The three fingerprints a valid marker in `here` must hold, or None if one can't be worked out. Used both when
+    the marker is created and when it is checked, so both follow the same rules. The folder's identity is looked
+    up on the real path exactly as the file system spells it (never case-folded: on a case-sensitive folder a
+    case-folded path can name a DIFFERENT folder), and the path fingerprint uses that same exact spelling."""
+    real = probe.realpath(_abs(here))
     fid = probe.folder_id(real)
     mid = probe.machine_id()
     if not fid or not mid:

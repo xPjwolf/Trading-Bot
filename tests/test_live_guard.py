@@ -13,7 +13,7 @@ sys.path.insert(0, str(ROOT))
 import live_guard as lg  # noqa: E402
 
 R = []
-COUNT = {"skipped": 0, "junction": 0, "win32": 0}       # real (not mocked) Windows coverage, shown on the last line
+COUNT = {"skipped": 0, "junction": 0, "win32": 0, "casefs": 0}       # real (not mocked) Windows coverage, shown on the last line
 def check(n, c, i=''): R.append(bool(c)); print(('PASS ' if c else 'FAIL ') + n, i)
 def skip(n, why): COUNT["skipped"] += 1; print(f"SKIP {n} ({why})")
 def real_check(kind_, n, c, i=''):
@@ -260,6 +260,7 @@ d = folder("marker_dir"); (d / lg.MARKER).mkdir()
 check("marker that is a folder -> UNKNOWN", kind(d) == lg.UNKNOWN)
 
 target = live_folder("via_link_target")
+(target / "terminal.py").write_text("# synthetic\n")
 how = make_link(BASE / "via_link", target)
 if how:
     check(f"the live folder reached through a {how} -> UNKNOWN", kind(BASE / "via_link") == lg.UNKNOWN,
@@ -393,6 +394,7 @@ for n, f in {"the folder's own .git entry": d / ".git", "a parent's .git entry":
 p_ = Fake(faults=[d / "data"])
 check("data/ can't be inspected -> UNKNOWN", kind(d, p_) == lg.UNKNOWN and "data/" in why(d, p_), why(d, p_))
 inv = folder("c2/started_from") / "terminal.py"
+inv.write_text("# synthetic\n")
 p_ = Fake(invoked=[str(inv)], faults=[inv.parent])
 check("the started script's folder can't be inspected -> UNKNOWN", kind(d, p_) == lg.UNKNOWN, why(d, p_))
 dev_like = folder("c2/dev"); (dev_like / ".git").mkdir()
@@ -603,6 +605,126 @@ if sys.platform == "win32":
 else:
     skip("Windows junction checks (mklink /J) and real Win32 calls", "not Windows; Linux symlink checks above still run")
 
+# ---------------------------------------------------------------- R2-1. marker fingerprints keep the path's exact case
+class CaseExact(Fake):
+    """Synthetic case-sensitive file system: path text taken exactly as given, and folders whose names differ only by
+    case are different folders. Records every path whose identity is looked up."""
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.looked_up = []
+    def realpath(self, p): return os.path.abspath(str(p))
+    def file_id(self, p):
+        self.looked_up.append(str(p))
+        return ("synthetic", str(p))
+pr = CaseExact()
+upper_d = folder("r21/syn/MarkedFolder")
+rc = lg.create_marker(upper_d, probe=pr, confirm=lambda: True, say=quiet, now_utc=NOW)
+check("R2-1: marker created in a mixed-case folder (synthetic case-sensitive identities)", rc == 0)
+check("R2-1: the original marked folder stays LIVE", kind(upper_d, CaseExact()) == lg.LIVE, why(upper_d, CaseExact()))
+check("R2-1: folder identity is looked up on the exact-case path, never a case-folded one",
+      pr.looked_up and all(x == str(upper_d) for x in pr.looked_up), pr.looked_up[:2])
+lower_d = BASE / "r21" / "syn" / "markedfolder"
+if not lower_d.exists():                       # Linux: a real second folder; Windows: the same folder, other spelling
+    lower_d.mkdir()
+    shutil.copy2(upper_d / lg.MARKER, lower_d / lg.MARKER)
+check("R2-1: a case-different folder with the copied (or same) marker -> UNKNOWN, never LIVE",
+      kind(lower_d, CaseExact()) == lg.UNKNOWN, why(lower_d, CaseExact()))
+check("R2-1: ...because both the folder and its identity differ",
+      "another folder" in why(lower_d, CaseExact()) and "another copy" in why(lower_d, CaseExact()))
+check("R2-1: creation and validation use the same fingerprint rules",
+      lg.expected_fingerprints(upper_d, CaseExact()) == {k: v for k, v in json.loads(
+          (upper_d / lg.MARKER).read_bytes()).items() if k in lg.FINGERPRINTS})
+d_if = live_folder("r21/idfail")
+p_ = Fake(stat_faults=[d_if])
+check("R2-1: the folder's identity can't be looked up -> UNKNOWN", kind(d_if) == lg.LIVE and kind(d_if, p_) == lg.UNKNOWN
+      and "identity could not be read" in why(d_if, p_), why(d_if, p_))
+# real file system: two folders that differ only by case (always possible on Linux; on Windows only in a folder
+# whose case sensitivity can be switched on, which needs no change outside the temp folder)
+cs = folder("r21/real")
+case_ok = sys.platform != "win32"
+if sys.platform == "win32":
+    r = subprocess.run(["fsutil.exe", "file", "setCaseSensitiveInfo", str(cs), "enable"], capture_output=True)
+    case_ok = r.returncode == 0
+if case_ok:
+    try:
+        (cs / "Mark").mkdir()
+        (cs / "mark").mkdir()
+        case_ok = (cs / "Mark").stat().st_ino != (cs / "mark").stat().st_ino
+    except OSError:
+        case_ok = False
+if case_ok:
+    rc = lg.create_marker(cs / "Mark", probe=Fake(), confirm=lambda: True, say=quiet, now_utc=NOW)
+    shutil.copy2(cs / "Mark" / lg.MARKER, cs / "mark" / lg.MARKER)
+    check("R2-1 [real case-sensitive folders]: the marked folder is LIVE", rc == 0 and kind(cs / "Mark") == lg.LIVE,
+          why(cs / "Mark"))
+    check("R2-1 [real case-sensitive folders]: its case-different sibling with a copied marker -> UNKNOWN",
+          kind(cs / "mark") == lg.UNKNOWN, why(cs / "mark"))
+    if sys.platform == "win32":
+        COUNT["casefs"] += 2
+else:
+    skip("R2-1 with real case-sensitive folders", "case sensitivity can't be switched on here")
+
+# ---------------------------------------------------------------- R2-2. working out the started script fails closed
+check("R2-2: interactive start has no script file", lg.discover_script([""])[0] == "none" and lg.discover_script([])[0] == "none")
+check("R2-2: python -c / -m / stdin have no script file",
+      all(lg.discover_script([a, "x"])[0] == "none" for a in ("-c", "-m", "-")))
+here_cwd = str(BASE)
+check("R2-2: a relative script path is made absolute against the folder current at start",
+      lg.discover_script(["terminal.py"], getcwd=lambda: here_cwd) == ("file", os.path.join(here_cwd, "terminal.py")))
+check("R2-2: a missing script path is still reported, never dropped",
+      lg.discover_script([str(BASE / "no_such.py")]) == ("file", str(BASE / "no_such.py")))
+def broken_cwd(): raise PermissionError(13, "synthetic")
+check("R2-2: the current folder can't be read -> 'error', not 'no script'",
+      lg.discover_script(["terminal.py"], getcwd=broken_cwd)[0] == "error")
+check("R2-2: a non-text program name -> 'error'", lg.discover_script([None])[0] == "error")
+check("R2-2: the real probe reports this test script as the started file",
+      lg.SystemProbe().started == ("file", os.path.abspath(sys.argv[0])))
+
+class Started(Fake):
+    """Uses the REAL invoked-path discovery (SystemProbe.invoked_paths) with an injected start."""
+    def __init__(self, started, module_file, **kw):
+        super().__init__(**kw)
+        self.started, self.module_file = started, str(module_file)
+    invoked_paths = lg.SystemProbe.invoked_paths
+d = live_folder("r22/live")
+mod = d / "live_guard.py"; mod.write_text("# synthetic\n")
+script = d / "terminal.py"; script.write_text("# synthetic\n")
+check("R2-2 control: valid marker, real discovery, plain started script -> LIVE",
+      kind(d, Started(("file", str(script)), mod)) == lg.LIVE, why(d, Started(("file", str(script)), mod)))
+check("R2-2 control: no script file (interactive / -c / -m) -> LIVE (the module itself is still checked)",
+      kind(d, Started(("none", "x"), mod)) == lg.LIVE)
+p_ = Started(("error", "synthetic discovery failure"), mod)
+check("R2-2: discovery failed -> UNKNOWN, never LIVE", kind(d, p_) == lg.UNKNOWN and "worked out" in why(d, p_), why(d, p_))
+p_ = Started(("file", str(script)), mod, faults=[script])
+check("R2-2: the started script can't be inspected -> UNKNOWN (not silently dropped)",
+      kind(d, p_) == lg.UNKNOWN and "inspected" in why(d, p_), why(d, p_))
+p_ = Started(("file", str(script)), mod, faults=[script.parent.parent])
+check("R2-2: a folder above the started script can't be inspected -> UNKNOWN", kind(d, p_) == lg.UNKNOWN, why(d, p_))
+p_ = Started(("file", str(d / "missing.py")), mod)
+check("R2-2: the started script is missing -> UNKNOWN", kind(d, p_) == lg.UNKNOWN and "found" in why(d, p_), why(d, p_))
+p_ = Started(("file", str(script)), d / "missing_module.py")
+check("R2-2: this module's own file is missing -> UNKNOWN", kind(d, p_) == lg.UNKNOWN)
+p_ = Started(("odd", "x"), mod)
+check("R2-2: unexpected start information -> UNKNOWN", kind(d, p_) == lg.UNKNOWN)
+class Raises(Fake):
+    def invoked_paths(self): raise PermissionError(13, "synthetic")
+check("R2-2: any error while listing invoked paths -> UNKNOWN", kind(d, Raises()) == lg.UNKNOWN)
+lt = folder("r22/link_target"); (lt / "terminal.py").write_text("# synthetic\n")
+how = make_link(BASE / "r22" / "via", lt)
+if how:
+    p_ = Started(("file", str(BASE / "r22" / "via" / "terminal.py")), mod)
+    check(f"R2-2: started script reached through a {how} (real discovery) -> UNKNOWN",
+          kind(d, p_) == lg.UNKNOWN and "redirect" in why(d, p_), why(d, p_))
+else:
+    skip("R2-2 started script through a link", "neither a symlink nor a junction can be created here")
+if sys.platform == "win32":
+    ok = mklink_j(BASE / "r22" / "via_j", lt)
+    real_check("junction", "mklink /J creates a junction to the started script's folder", ok)
+    if ok:
+        p_ = Started(("file", str(BASE / "r22" / "via_j" / "terminal.py")), mod)
+        real_check("junction", "R2-2: started script reached through the junction (real discovery) -> UNKNOWN",
+                   kind(d, p_) == lg.UNKNOWN and "redirect" in why(d, p_), why(d, p_))
+
 # ---------------------------------------------------------------- 9. no leaks, standard library only
 leaks = [r for r in SEEN if str(BASE) in r or os.path.normcase(str(BASE)) in r or MACHINE in r
          or any(g[k] in r for k in lg.FINGERPRINTS)]
@@ -616,6 +738,6 @@ check("live_guard.py has no network or subprocess code",
       not mods & {"socket", "urllib", "http", "subprocess", "ssl", "requests"}, sorted(mods))
 
 shutil.rmtree(BASE, ignore_errors=True)
-print(f"\n{sum(R)}/{len(R)} passed | real junction {COUNT['junction']}, real win32 {COUNT['win32']}, "
-      f"skipped {COUNT['skipped']}")
+print(f"\n{sum(R)}/{len(R)} passed | real: junction {COUNT['junction']}, win32 {COUNT['win32']}, "
+      f"case-fs {COUNT['casefs']} | skipped {COUNT['skipped']}")
 raise SystemExit(0 if all(R) else 1)
