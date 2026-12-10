@@ -84,7 +84,7 @@ def make_link(link, target):
     except (OSError, NotImplementedError):
         pass
     if sys.platform == "win32" and Path(target).is_dir():
-        r = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True)
+        r = subprocess.run([_isolation.CMD_EXE, "/c", "mklink", "/J", str(link), str(target)], capture_output=True)
         if r.returncode == 0:
             return "junction"
     return None
@@ -561,7 +561,7 @@ class RealNoMachine(lg.SystemProbe):
     """The real operating system, except the machine identifier, which must never be read in tests."""
     def machine_id(self): raise AssertionError("the real machine identifier must not be read")
 def mklink_j(link, target):
-    r = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True)
+    r = subprocess.run([_isolation.CMD_EXE, "/c", "mklink", "/J", str(link), str(target)], capture_output=True)
     return r.returncode == 0 and os.path.isdir(link)
 if sys.platform == "win32":
     jt = live_folder("c5/target")
@@ -644,7 +644,7 @@ check("R2-1: the folder's identity can't be looked up -> UNKNOWN", kind(d_if) ==
 cs = folder("r21/real")
 case_ok = sys.platform != "win32"
 if sys.platform == "win32":
-    r = subprocess.run(["fsutil.exe", "file", "setCaseSensitiveInfo", str(cs), "enable"], capture_output=True)
+    r = subprocess.run([_isolation.FSUTIL_EXE, "file", "setCaseSensitiveInfo", str(cs), "enable"], capture_output=True)
     case_ok = r.returncode == 0
 if case_ok:
     try:

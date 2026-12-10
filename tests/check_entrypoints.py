@@ -80,7 +80,7 @@ def base_env(**kw):
 def make_link(link, target):
     """A real symlink (Linux) or a real mklink /J junction (Windows). A failure is a FAIL, never a skip."""
     if WIN:
-        r = _run(["cmd", "/c", "mklink", "/J", link, target])
+        r = _run([ISO.CMD_EXE, "/c", "mklink", "/J", link, target])
         ok = r.returncode == 0
     else:
         os.symlink(target, link, target_is_directory=True)

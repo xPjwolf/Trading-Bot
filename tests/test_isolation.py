@@ -285,7 +285,7 @@ check("check_guard refuses a malformed token file", reason(good) is not None)
 tf.write_bytes(saved)
 if WIN:
     link_root = roots / "junction_root"
-    r_ = subprocess.run(["cmd", "/c", "mklink", "/J", str(link_root), sub_root], capture_output=True)
+    r_ = subprocess.run([ISO.CMD_EXE, "/c", "mklink", "/J", str(link_root), sub_root], capture_output=True)
     check("[real junction] mklink /J creates a junction to a valid root", r_.returncode == 0, r_.stderr)
     COUNT["junction"] += r_.returncode == 0
 else:
@@ -439,21 +439,21 @@ if WIN:
     tgt = WORK / "mk_target"
     tgt.mkdir()
     lnk = WORK / "mk_link"
-    r_ = subprocess.run(["cmd", "/c", "mklink", "/J", str(lnk), str(tgt)], capture_output=True)
+    r_ = subprocess.run([ISO.CMD_EXE, "/c", "mklink", "/J", str(lnk), str(tgt)], capture_output=True)
     check("[real junction] P4 control: mklink /J inside the root works", r_.returncode == 0 and lnk.exists(), r_.stderr)
     COUNT["junction"] += r_.returncode == 0
     check("mklink over an existing link refused",
-          refused(lambda: subprocess.run(["cmd", "/c", "mklink", "/J", str(lnk), str(tgt)], capture_output=True)))
+          refused(lambda: subprocess.run([ISO.CMD_EXE, "/c", "mklink", "/J", str(lnk), str(tgt)], capture_output=True)))
     check("mklink /J to a target outside the root refused",
-          refused(lambda: subprocess.run(["cmd", "/c", "mklink", "/J", str(WORK / "mk2"), str(REPO)], capture_output=True)))
+          refused(lambda: subprocess.run([ISO.CMD_EXE, "/c", "mklink", "/J", str(WORK / "mk2"), str(REPO)], capture_output=True)))
     check("mklink with the link outside the root refused",
-          refused(lambda: subprocess.run(["cmd", "/c", "mklink", "/J", str(REPO / "mk3"), str(tgt)], capture_output=True)))
+          refused(lambda: subprocess.run([ISO.CMD_EXE, "/c", "mklink", "/J", str(REPO / "mk3"), str(tgt)], capture_output=True)))
     cmd_copy = WORK / "cmd.exe"
     shutil.copy2(os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "cmd.exe"), cmd_copy)
     check("another cmd.exe refused",
           refused(lambda: subprocess.run([str(cmd_copy), "/c", "mklink", "/J", str(WORK / "mk4"), str(tgt)],
                                          capture_output=True)))
-    check("cmd /c with anything but mklink refused", refused(lambda: subprocess.run(["cmd", "/c", "echo", "hi"], capture_output=True)))
+    check("cmd /c with anything but mklink refused", refused(lambda: subprocess.run([ISO.CMD_EXE, "/c", "echo", "hi"], capture_output=True)))
 else:
     skip("mklink /J launch checks", "not Windows")
 
@@ -489,7 +489,7 @@ real_dir = WORK / "real_dir"
 real_dir.mkdir()
 if WIN:
     in_link = WORK / "in_link"
-    r_ = subprocess.run(["cmd", "/c", "mklink", "/J", str(in_link), str(real_dir)], capture_output=True)
+    r_ = subprocess.run([ISO.CMD_EXE, "/c", "mklink", "/J", str(in_link), str(real_dir)], capture_output=True)
     check("[real junction] mklink /J inside the root", r_.returncode == 0, r_.stderr)
     COUNT["junction"] += r_.returncode == 0
 else:
@@ -532,7 +532,7 @@ keep.mkdir()
 (Path(cr) / "a" / "b").mkdir(parents=True)
 (Path(cr) / "a" / "b" / "f.txt").write_text("x")
 if WIN:
-    r_ = subprocess.run(["cmd", "/c", "mklink", "/J", str(Path(cr) / "a" / "jlink"), str(keep)], capture_output=True)
+    r_ = subprocess.run([ISO.CMD_EXE, "/c", "mklink", "/J", str(Path(cr) / "a" / "jlink"), str(keep)], capture_output=True)
     check("[real junction] cleanup setup: a junction inside the root to a folder outside it", r_.returncode == 0, r_.stderr)
     COUNT["junction"] += r_.returncode == 0
 else:
@@ -553,7 +553,164 @@ left = ISO.cleanup_root(cr3, ct3)
 check("cleanup of a replaced folder (same token file, new identity) deletes nothing", left and (Path(cr3) / "f.txt").exists(),
       left)
 
-# ---------------------------------------------------------------- 10. the activated guard still checks out
+# ---------------------------------------------------------------- 10. review fixes (PR 5 re-review)
+# 10a. Windows cmd/fsutil: exact absolute paths, judged the same whatever the child's working folder is
+if WIN:
+    mt = WORK / "mk_cwd_target"
+    mt.mkdir()
+    (WORK / "fs_rel").mkdir()
+    here = os.getcwd()
+    os.chdir(WORK)                                       # this process now works INSIDE the root ...
+    try:                                                 # ... while the child command would work in the repository
+        check("Windows cwd: mklink with a relative link refused when the child's folder differs from ours",
+              refused(lambda: subprocess.run([ISO.CMD_EXE, "/c", "mklink", "/J", "b1_rel_link", str(mt)], cwd=str(REPO),
+                                             capture_output=True)))
+        check("Windows cwd: mklink with a relative target refused (it would resolve in the child's folder)",
+              refused(lambda: subprocess.run([ISO.CMD_EXE, "/c", "mklink", "/J", str(WORK / "rel_t"), "mk_cwd_target"],
+                                             cwd=str(REPO), capture_output=True)))
+        check("Windows cwd: fsutil with a relative folder refused",
+              refused(lambda: subprocess.run([ISO.FSUTIL_EXE, "file", "setCaseSensitiveInfo", "fs_rel", "enable"],
+                                             cwd=str(REPO), capture_output=True)))
+    finally:
+        os.chdir(here)
+    check("Windows cwd: nothing was created in the repository", not (REPO / "b1_rel_link").exists())
+    check("mklink with a '..' path refused (not an exact path)",
+          refused(lambda: subprocess.run([ISO.CMD_EXE, "/c", "mklink", "/J", str(WORK) + "\\x\\..\\dd", str(mt)],
+                                         capture_output=True)))
+    check("mklink with a drive-relative path refused",
+          refused(lambda: subprocess.run([ISO.CMD_EXE, "/c", "mklink", "/J", "\\b1_rooted", str(mt)], capture_output=True)))
+    check("cmd started by a bare name (searched for) refused",
+          refused(lambda: subprocess.run(["cmd", "/c", "mklink", "/J", str(WORK / "bare"), str(mt)], capture_output=True)))
+    check("fsutil started by a bare name refused",
+          refused(lambda: subprocess.run(["fsutil.exe", "file", "setCaseSensitiveInfo", str(WORK / "fs_rel"), "enable"],
+                                         capture_output=True)))
+    r_ = subprocess.run([ISO.CMD_EXE, "/c", "mklink", "/J", str(WORK / "abs_ok"), str(mt)], cwd=str(REPO), capture_output=True)
+    check("[real junction] control: exact absolute paths work even with the child in another folder",
+          r_.returncode == 0 and (WORK / "abs_ok").exists() and not (REPO / "abs_ok").exists(), r_.stderr)
+    COUNT["junction"] += r_.returncode == 0
+else:
+    skip("Windows cmd/fsutil working-folder checks", "not Windows")
+
+
+# 10b. reads through links: the supplied path AND where it leads are both checked (in-process unit test of the same
+# Policy._read the hook uses, over a second synthetic root, so harmless "outside" files can be made)
+def dir_link(link, target):
+    if WIN:
+        r = subprocess.run([ISO.CMD_EXE, "/c", "mklink", "/J", str(link), str(target)], capture_output=True)
+        ok = r.returncode == 0
+        COUNT["junction"] += ok
+    else:
+        os.symlink(target, link, target_is_directory=True)
+        ok = os.path.islink(link)
+    check(f"setup: real {'junction' if WIN else 'symlink'} {Path(link).name}", ok)
+
+
+rd = WORK / "reads"
+(rd / "roots").mkdir(parents=True)
+sr, st = ISO.create_root(str(rd / "roots"), LG)
+P2 = ISO.Policy("child", sr, st, f"{sr}|{st}", ISO.read_root(sr, st))
+livef = rd / "livefolder"
+livef.mkdir()
+(livef / "LIVE_INSTANCE").write_text("synthetic marker, not a real one", encoding="utf-8")
+(livef / "data.txt").write_text("x")
+(livef / "sub").mkdir()
+(livef / "sub" / "deep.txt").write_text("x")
+odir = rd / ".openindex"
+odir.mkdir()
+(odir / "notes.txt").write_text("x")
+harm = Path(sr) / "harmless"
+harm.mkdir()
+(harm / "a.txt").write_text("x")
+plain = rd / "plain"
+plain.mkdir()
+(plain / "p.txt").write_text("x")
+dir_link(Path(sr) / "to_live", livef)
+dir_link(rd / "outside_link", livef / "sub")          # leads INTO the LIVE folder's subfolder (marker one level up)
+dir_link(rd / "outside_od", odir)
+dir_link(Path(sr) / "to_od", odir)
+(rd / "x").mkdir()
+dir_link(rd / "x" / ".openindex", harm)
+dir_link(rd / "to_harmless", harm)
+
+
+def read_refused(path):
+    try:
+        P2._read(os.path.abspath(str(path)))
+        return False
+    except PermissionError:
+        return True
+
+
+check("read: a path inside the root that leads into a LIVE folder is refused", read_refused(Path(sr) / "to_live" / "data.txt"))
+check("read: a path OUTSIDE the root that leads into a LIVE folder's subfolder is refused",
+      read_refused(rd / "outside_link" / "deep.txt"))
+check("read: a harmless-looking path OUTSIDE the root that leads into .openindex is refused",
+      read_refused(rd / "outside_od" / "notes.txt"))
+check("read: a harmless-looking path that leads into .openindex is refused", read_refused(Path(sr) / "to_od" / "notes.txt"))
+check("read: a .openindex path is refused even when it leads to a harmless file in the root",
+      read_refused(rd / "x" / ".openindex" / "a.txt"))
+check("read: the LIVE folder itself (synthetic marker) is refused", read_refused(livef / "data.txt"))
+check("read control: a plain file in the root is allowed", not read_refused(harm / "a.txt"))
+check("read control: a plain file outside the root (no marker, no key name) is allowed", not read_refused(plain / "p.txt"))
+check("read control: a plain path outside the root leading to a plain file in the root is allowed",
+      not read_refused(rd / "to_harmless" / "a.txt"))
+
+# 10c. loopback: the destination's address, family and port must match a listener of THIS process
+a4 = socket.socket()
+a4.bind(("127.0.0.1", 0))
+a4.listen()
+P = a4.getsockname()[1]
+c = socket.socket()
+c.settimeout(5)
+c.connect(("127.0.0.1", P))
+check("loopback control: 127.0.0.1 on our own listener's port is allowed", True)
+c.close()
+c = socket.socket()
+c.settimeout(5)
+c.connect(("localhost", P))
+check("loopback control: 'localhost' (IPv4) on our own listener's port is allowed", True)
+c.close()
+try:
+    v6 = socket.socket(socket.AF_INET6)
+except OSError as e:
+    v6 = None
+    skip("IPv6 same-port checks", f"no IPv6 sockets here ({e})")
+if v6 is not None:
+    check("loopback: ::1 on the same port as our IPv4 listener is refused (different address and family)",
+          refused(lambda: v6.connect(("::1", P))))
+    v6.close()
+    ls6, ls6_sent = sentinel_script(
+        "import socket, time, pathlib\n"
+        "s = socket.socket(socket.AF_INET6)\n"
+        "try:\n"
+        "    s.bind(('::1', int(sys.argv[2]))); s.listen(); pathlib.Path(sys.argv[3]).write_text('ok')\n"
+        "except OSError as e:\n"
+        "    pathlib.Path(sys.argv[3]).write_text('no ' + type(e).__name__)\n"
+        "t = time.time()\n"
+        "while not pathlib.Path(sys.argv[4]).exists() and time.time() - t < 60: time.sleep(0.1)\n")
+    st6, done6 = WORK / "v6_state.txt", WORK / "v6_done.txt"
+    ch = subprocess.Popen(ISO.python_child_argv(ls6, ls6_sent, P, st6, done6), stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True)
+    t0 = time.time()
+    while not st6.exists() and time.time() - t0 < 60 and ch.poll() is None:
+        time.sleep(0.1)
+    state = st6.read_text() if st6.exists() else "missing"
+    if state == "ok":
+        check("loopback: a CHILD listens on ::1 at the same port number as our 127.0.0.1 listener", True)
+        check("loopback: connecting to the child's ::1 listener is refused (address/family don't match ours)",
+              refused(lambda: socket.socket(socket.AF_INET6).connect(("::1", P))))
+        c = socket.socket()
+        c.settimeout(5)
+        c.connect(("127.0.0.1", P))
+        check("loopback control: our own 127.0.0.1 listener on that port is still reachable", True)
+        c.close()
+    else:
+        skip("child ::1 listener on the same port", state)
+    done6.write_text("done")
+    ch.communicate(timeout=60)
+a4.close()
+
+# ---------------------------------------------------------------- 11. the activated guard still checks out
 try:
     POL.verify()
     ok = True

@@ -52,6 +52,9 @@ GIT_FORBIDDEN = ("-c", "-C", "--git-dir", "--work-tree", "--exec-path", "--uploa
 WEEKLY_ARGS = {"--root": True, "--week-end": True, "--quiet": False}
 CMD_META = set('&|<>^"%!()\r\n')
 WIN = sys.platform == "win32"
+_SYSROOT = os.environ.get("SystemRoot") or os.environ.get("SYSTEMROOT") or r"C:\Windows"
+CMD_EXE = os.path.join(_SYSROOT, "System32", "cmd.exe")          # P4 must name exactly this path
+FSUTIL_EXE = os.path.join(_SYSROOT, "System32", "fsutil.exe")    # P5 must name exactly this path
 _WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_TRUNC
 _REPARSE = 0x400
 
@@ -539,9 +542,9 @@ class Policy:
         self.tl = threading.local()
         self.listeners = weakref.WeakSet()
         self.live_dirs = {}
-        sysroot = os.environ.get("SystemRoot") or os.environ.get("SYSTEMROOT") or r"C:\Windows"
-        self.cmd = os.path.normcase(os.path.join(sysroot, "System32", "cmd.exe"))
-        self.fsutil = os.path.normcase(os.path.join(sysroot, "System32", "fsutil.exe"))
+        self.real_dirs = {}
+        self.cmd = os.path.normcase(CMD_EXE)
+        self.fsutil = os.path.normcase(FSUTIL_EXE)
         if WIN:
             _split_cmdline("x")                         # load shell32 now, not inside the hook
         self.handlers = {
@@ -718,12 +721,28 @@ class Policy:
             return self._write(path)
         self._read(os.path.abspath(os.fsdecode(os.fspath(path))))
 
+    def _real_for_read(self, p):
+        """realpath(p), with the real folder of p cached for folders outside the root (tests can't change those)."""
+        d, name = os.path.split(p)
+        if _inside(d, self.root):
+            return os.path.realpath(p)
+        rd = self.real_dirs.get(d)
+        if rd is None:
+            rd = self.real_dirs[d] = os.path.realpath(d)
+        q = os.path.join(rd, name)
+        return os.path.realpath(q) if (os.path.islink(q) or _is_link(q)) else q
+
     def _read(self, p):
-        if _inside(p, self.root):
-            real = os.path.realpath(p)
-            if self._within_root(real):
-                return
-            p = real
+        """Both the path as supplied and where it really leads are checked against the key-name and LIVE-folder
+        rules. A path is exempt only if it is inside the synthetic root AND really stays there."""
+        real = self._real_for_read(p)
+        real_in = _inside(real, self.root) and self._within_root(real)
+        for q in (p, real):
+            if real_in and _inside(q, self.root):
+                continue
+            self._read_rules(q)
+
+    def _read_rules(self, p):
         low = os.path.basename(p).lower()
         parts = [x.lower() for x in p.replace("\\", "/").split("/")]
         if low.endswith(KEY_SUFFIXES) or low.startswith(".env") or low in KEY_NAMES or ".openindex" in parts:
@@ -764,7 +783,7 @@ class Policy:
             self._deny(f"{what} a non-loopback address ({host!r}, family {fam})")
         if not isinstance(port, int) or port in LIVE_PORTS:
             self._deny(f"{what} the terminal's own port range 8765-8799 ({port})")
-        return ("inet", port)
+        return ("inet", (fam, host.lower(), port))
 
     def _bind(self, a):
         sock, address = a[0], a[1]
@@ -788,13 +807,28 @@ class Policy:
         if kind == "unix":
             self._inside_root_real(val, "a local socket")
             return
+        import ipaddress
+        import socket as _s
+        fam, host, port = val
+        if host == "localhost":
+            want = {_s.AF_INET: "127.0.0.1", getattr(_s, "AF_INET6", -1): "::1"}.get(fam)
+        else:
+            want = host
+        try:
+            want_ip = ipaddress.ip_address(want) if want else None
+        except ValueError:
+            want_ip = None
         for s in list(self.listeners):
             try:
-                if s.fileno() != -1 and s.getsockname()[1] == val and self._listening(s):
+                if s.fileno() == -1 or s.family != fam or not self._listening(s):
+                    continue
+                name = s.getsockname()
+                if name[1] == port and want_ip is not None and ipaddress.ip_address(name[0]) == want_ip:
                     return
-            except OSError:
+            except (OSError, ValueError):
                 continue
-        self._deny(f"connecting to port {val}: no listening socket of this process holds it")
+        self._deny(f"connecting to {host} port {port} (family {fam}): no listening socket of this process holds "
+                   f"that address, family and port")
 
     # --- programs
     def _consume_launch(self, a):
@@ -825,12 +859,14 @@ class Policy:
         if os.path.isabs(name):
             return name if os.path.isfile(name) else None
         if os.sep in name or (os.altsep and os.altsep in name):
-            p = os.path.abspath(os.path.join(cwd or os.getcwd(), name))
+            # POSIX resolves a relative program path in the child's folder; Windows in the parent's
+            base = os.getcwd() if WIN else (cwd or os.getcwd())
+            p = os.path.abspath(os.path.join(base, name))
             return p if os.path.isfile(p) else None
         names = [name] if (not WIN or os.path.splitext(name)[1]) else [name + ".exe"]
         if WIN:
             sysroot = os.path.dirname(os.path.dirname(self.cmd))
-            dirs = [os.path.dirname(sys.executable), cwd or os.getcwd(), os.path.join(sysroot, "System32"),
+            dirs = [os.path.dirname(sys.executable), os.getcwd(), os.path.join(sysroot, "System32"),
                     os.path.join(sysroot, "System"), sysroot]
         else:
             dirs = []
@@ -862,10 +898,12 @@ class Policy:
             base = os.path.basename(real)
             if base in ("git", "git.exe"):
                 return self._git(argv, cwd, e)
-            if WIN and real == self.cmd:
-                return self._mklink(argv)
-            if WIN and real == self.fsutil:
-                return self._fsutil(argv)
+            given = os.fsdecode(os.fspath(executable)) if executable else argv[0]
+            if WIN and real in (self.cmd, self.fsutil):
+                if not os.path.isabs(given) or os.path.normcase(given) != real:
+                    self._deny(f"{os.path.basename(real)} must be started by its exact absolute path "
+                               f"({os.path.join(os.path.dirname(real), os.path.basename(real))})")
+                return self._mklink(argv) if real == self.cmd else self._fsutil(argv)
         self._deny(f"starting this program ({os.path.basename(exe)})")
 
     def _guard_env_ok(self, e):
@@ -948,12 +986,22 @@ class Policy:
         if not s or any(c in CMD_META for c in s):
             self._deny("a Windows command argument with special characters")
 
+    def _exact_abs(self, s, what):
+        """A path handed to cmd/fsutil must be judged exactly as the started program will read it: absolute with a
+        drive letter, already normalised (no '.', '..', doubled or trailing separators), no device/UNC prefix.
+        A relative path would be resolved against the child's working folder, which may differ from ours."""
+        self._plain(s)
+        drive = os.path.splitdrive(s)[0]
+        if not (len(drive) == 2 and drive[1] == ":") or not os.path.isabs(s) or os.path.normpath(s) != s \
+                or s.startswith(("\\\\", "//")):
+            self._deny(f"{what} must be an exact absolute path ({s!r})")
+        return s
+
     def _mklink(self, argv):
         if len(argv) != 6 or [x.lower() for x in argv[1:4]] != ["/c", "mklink", "/j"]:
             self._deny("cmd.exe other than 'cmd /c mklink /J <link> <target>'")
-        link, target = os.path.abspath(argv[4]), os.path.abspath(argv[5])
-        self._plain(argv[4])
-        self._plain(argv[5])
+        link = self._exact_abs(argv[4], "the mklink link")
+        target = self._exact_abs(argv[5], "the mklink target")
         if os.path.lexists(link):
             self._deny("mklink over an existing path")
         self._write(link)
@@ -964,8 +1012,7 @@ class Policy:
         if len(argv) != 5 or [x.lower() for x in argv[1:3]] != ["file", "setcasesensitiveinfo"] \
                 or argv[4].lower() != "enable":
             self._deny("fsutil other than 'file setCaseSensitiveInfo <folder> enable'")
-        self._plain(argv[3])
-        d = os.path.abspath(argv[3])
+        d = self._exact_abs(argv[3], "the fsutil folder")
         if not os.path.isdir(d) or _is_link(d):
             self._deny("fsutil on something that is not a plain folder")
         self._write(d)
