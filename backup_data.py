@@ -198,12 +198,12 @@ def _size(folder):
     return total
 
 
-def refused_status(err, prev=None):
-    """The status of a backup the live-folder guard refused. Kept in memory only (never saved: outside the live
-    folder nothing is written). refused=True tells it apart from a backup that ran and failed."""
-    prev = prev or {}
+def refused_status(err):
+    """The status of a backup the live-folder guard refused at the start. Kept in memory only (never saved: outside
+    the live folder nothing is written). refused=True tells it apart from a backup that ran and failed, and from
+    one interrupted part-way (interrupted=True, real counts)."""
     return dict(at=int(time.time() * 1000), ok=False, refused=True, identity=err.identity.kind,
-                last_ok_at=prev.get("last_ok_at"), where=None, folder=None, files=0, copied=0, copied_mb=0.0,
+                last_ok_at=None, where=None, folder=None, files=0, copied=0, copied_mb=0.0,
                 removed=0, skipped=0, mb=None, history_mb=None, cloud=None, cloud_file=None, cloud_error=None,
                 space_note=None, error=str(err))
 
@@ -221,12 +221,8 @@ def make_backup(data=None, out=None, cloud=None, status_file=None, keep_days=KEE
         except live_guard.NotLive as e:
             say(str(e))
             return refused_status(e)
-        try:
-            return _make_backup(data, out, cloud, status_file, keep_days, say, today,
-                                recheck=lambda: live_guard.require_live(GUARD_OP, here, probe))
-        except live_guard.NotLive as e:                         # stopped by the re-check before removals/pruning
-            say(str(e))
-            return refused_status(e, load_status(status_file))
+        return _make_backup(data, out, cloud, status_file, keep_days, say, today,
+                            recheck=lambda: live_guard.require_live(GUARD_OP, here, probe))
 
 
 def _make_backup(data, out, cloud, status_file, keep_days, say, today, recheck):
@@ -286,8 +282,20 @@ def _make_backup(data, out, cloud, status_file, keep_days, say, today, recheck):
             except (PermissionError, OSError) as e:
                 st["skipped"] += 1
                 say(f"  skipped {rel} ({e.__class__.__name__}) - it was busy; next backup gets it")
-        recheck()                                           # still the live folder? (raises NotLive) - checked
-        #                                                     again, fresh, before anything is moved to history/ or pruned
+        try:
+            recheck()                                       # still the live folder? checked again, fresh, before
+        except live_guard.NotLive as e:                     # removed files go to history/ and old history is pruned
+            # Interrupted, not refused: the copy loop has already run (changed files copied, their previous
+            # versions moved to history/). Report that work as it happened, skip removals and pruning, keep the
+            # last good backup time, and leave the saved status file exactly as it was.
+            st.update(ok=False, interrupted=True, identity=e.identity.kind,
+                      copied_mb=round(st["copied_mb"], 1),
+                      error=(f"Interrupted: this copy stopped being the live terminal folder during the backup "
+                             f"({e.identity.kind}: {'; '.join(e.identity.reasons)}). {st['copied']} new/changed "
+                             f"file(s) had already been copied and {st['skipped']} skipped; removing old files and "
+                             f"pruning history were skipped."))
+            say(st["error"])
+            return st                                       # not saved: backup_status.json stays untouched
         for rel in sorted(gone):                            # removed from data/ (e.g. set aside as damaged)
             try:
                 _to_history(mirror / rel, mirror, hist_day)
@@ -316,8 +324,6 @@ def _make_backup(data, out, cloud, status_file, keep_days, say, today, recheck):
             f"{st['mb']:,.0f} MB backed up + {st['history_mb']:,.0f} MB of previous versions")
         if st["space_note"]:
             say("Note: " + st["space_note"])
-    except live_guard.NotLive:
-        raise                                               # make_backup reports it; nothing is saved
     except Exception as e:
         st["error"] = str(e)
         say("Backup failed: " + str(e))
@@ -331,6 +337,8 @@ def describe(st):
         return "no backup yet"
     if st.get("refused"):
         return "backup refused (not the live terminal folder): " + (st.get("error") or "unknown")
+    if st.get("interrupted"):
+        return "backup interrupted: " + (st.get("error") or "unknown")
     if not st.get("ok"):
         return "backup failed: " + (st.get("error") or "unknown")
     where = "OneDrive" if st.get("cloud_file") else f"this PC only - {st.get('cloud_error') or 'no cloud copy'}"
@@ -343,6 +351,9 @@ def main():
     st = make_backup()
     if st.get("refused"):
         raise SystemExit(live_guard.EXIT_NOT_LIVE)        # 3: refused, nothing was looked up or written
+    if st.get("interrupted"):
+        print(describe(st))
+        raise SystemExit(live_guard.EXIT_NOT_LIVE)        # 3: stopped part-way (counts in the message above)
     if st.get("ok") and not st.get("cloud_file"):
         print("Tip: sign in to the OneDrive app and backups will go there automatically.")
 

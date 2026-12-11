@@ -253,24 +253,50 @@ bk.find_onedrive = real_find
 check("synthetic LIVE: OneDrive is looked up and the mirror is written",
       st["ok"] and not st.get("refused") and seen == [1] and (gl / "cloud" / bk.CLOUD_FOLDER / bk.MIRROR / "a.json").exists(), st)
 
-# re-checked before anything is moved to history/ or pruned: stops if the folder stops being live mid-backup
+# re-checked before anything is moved to history/ or pruned: a folder that stops being live mid-backup is reported
+# as INTERRUPTED (the copy loop already ran), with the real counts; removals and pruning are skipped, nothing saved
 gr = tmp / "guard_recheck"; (gr / "data").mkdir(parents=True)
-(gr / "data" / "a.json").write_text("{}"); (gr / "data" / "b.json").write_text("{}")
+(gr / "data" / "a.json").write_text('{"v": 1}'); (gr / "data" / "b.json").write_text("{}")
 gstf = gr / "data" / "backup_status.json"
-mk(gr / "data", gr / "backups", gr / "cloud", gstf, say=quiet, today="2026-12-20")
-(gr / "data" / "b.json").unlink()
+first = mk(gr / "data", gr / "backups", gr / "cloud", gstf, say=quiet, today="2026-12-20")
+gmir, ghist = gr / "cloud" / bk.CLOUD_FOLDER / bk.MIRROR, gr / "cloud" / bk.CLOUD_FOLDER / bk.HISTORY
+old_day = ghist / "2026-12-01"; old_day.mkdir(parents=True); (old_day / "old.json").write_text("{}")  # due for pruning
+(gr / "data" / "a.json").write_text('{"v": 2, "changed": true}')               # one changed file
+os.utime(gr / "data" / "a.json", (time.time() + 20, time.time() + 20))
+(gr / "data" / "b.json").unlink()                                              # one removed file
 status_before = gstf.read_bytes()
 flip = _setup.FakeProbe.make()
 real_mid = flip.machine_id
 def mid_then_off():
-    flip.env[lg.FORCE_OFF] = ""                       # LIVE for the first check, switched off for the re-check
+    flip.env[lg.FORCE_OFF] = ""                       # LIVE for the startup check, switched off for the re-check
     return real_mid()
 flip.machine_id = mid_then_off
-st = bk.make_backup(gr / "data", gr / "backups", gr / "cloud", gstf, say=quiet, today="2026-12-21", here=LIVE, probe=flip)
-gmir, ghist = gr / "cloud" / bk.CLOUD_FOLDER / bk.MIRROR, gr / "cloud" / bk.CLOUD_FOLDER / bk.HISTORY
-check("re-check: switched off mid-backup -> refused before removals, the removed file stays in the mirror",
-      st["refused"] and (gmir / "b.json").exists() and not (ghist / "2026-12-21").exists(), st)
-check("re-check: the status file is left as it was", gstf.read_bytes() == status_before)
+said = []
+st = bk.make_backup(gr / "data", gr / "backups", gr / "cloud", gstf, say=said.append, today="2026-12-21",
+                    here=LIVE, probe=flip)
+check("re-check fails -> reported as interrupted, not as refused at startup",
+      st.get("interrupted") and not st.get("refused") and st["ok"] is False and st["identity"] == lg.UNKNOWN, st)
+check("interrupted: the changed file was copied and counted", st["copied"] == 1 and st["skipped"] == 0
+      and (gmir / "a.json").read_text() == (gr / "data" / "a.json").read_text(), st)
+check("interrupted: its previous version went to history/ as usual", (ghist / "2026-12-21" / "a.json").read_text() == '{"v": 1}')
+check("interrupted: the removed file stays in the mirror (removal skipped)", (gmir / "b.json").exists()
+      and not (ghist / "2026-12-21" / "b.json").exists() and st["removed"] == 0, st)
+check("interrupted: history pruning skipped (8+ day old history still there)", (old_day / "old.json").exists())
+check("interrupted: last good backup time kept", st["last_ok_at"] == first["last_ok_at"] and first["ok"], st)
+check("interrupted: the saved status file is untouched", gstf.read_bytes() == status_before)
+check("interrupted: the message (console and Backup panel) says interrupted, with the counts",
+      st["error"].startswith("Interrupted:") and "1 new/changed file(s) had already been copied and 0 skipped" in st["error"]
+      and said and said[-1] == st["error"], st["error"])
+check("interrupted: console line", bk.describe(st).startswith("backup interrupted: Interrupted:"), bk.describe(st))
+real_mb = bk.make_backup
+bk.make_backup = lambda *a, **k: dict(st)                                       # the CLI shows it and exits 3
+code = None
+try:
+    bk.main()
+except SystemExit as e:
+    code = e.code
+bk.make_backup = real_mb
+check("interrupted: command line exits with code 3", code == lg.EXIT_NOT_LIVE, code)
 
 print(f"\n{sum(R)}/{len(R)} passed")
 raise SystemExit(0 if all(R) else 1)
