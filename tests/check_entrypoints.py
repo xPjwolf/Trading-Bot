@@ -106,7 +106,7 @@ probs = ISO.inventory_problems(REPO)
 for p in probs:
     print("      " + p)
 check(f"inventory: {len(inv)} entries reconciled with the checkout (unclassified, stale, wrong class, run_all G/I)",
-      not probs and len(inv) == 64, f"{len(probs)} problem(s), {len(inv)} entries")
+      not probs and len(inv) == 65, f"{len(probs)} problem(s), {len(inv)} entries")
 
 # ---------------------------------------------------------------- 2. bootstrap failure cases (A1) + control C1
 A1 = os.path.join(W, "a1")
