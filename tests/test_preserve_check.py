@@ -1,7 +1,9 @@
 """dev/preserve_check.py (Phase C1): read-only preservation check of a snapshot COPY of data/. Synthetic only: every
 snapshot here is built in a throwaway folder (fake candles, order books, futures, paper accounts, memory files);
-nothing real is read. Covers a healthy snapshot, missing and damaged files, an interrupted JSONL tail, the refusals
-(live-looking folder, report inside the snapshot, existing report) and that the snapshot is never changed."""
+nothing real is read. Covers a healthy snapshot, missing and damaged files, an interrupted JSONL tail, incomplete
+scans (unlistable or linked folder, empty snapshot), damaged account counts, the path refusals (input or report in a
+live folder with or without its marker, a dev checkout, outside the approved scratch folder, OneDrive, links; a
+refused run creates nothing) and that the snapshot is never changed."""
 import _setup  # noqa: F401
 import hashlib, json, os, shutil, sys, tempfile
 from pathlib import Path
@@ -15,7 +17,11 @@ R = []
 def check(n, c, i=''): R.append(bool(c)); print(('PASS ' if c else 'FAIL ') + n, i)
 quiet = lambda *a: None
 
-BASE = Path(os.path.realpath(tempfile.mkdtemp(prefix="preserve_check_")))
+TOP = Path(os.path.realpath(tempfile.mkdtemp(prefix="preserve_check_")))
+BASE = TOP / "scratch"                                   # the approved scratch folder: snapshots and reports live here
+(BASE / "reports").mkdir(parents=True)
+(BASE / PC.SCRATCH_MARKER).write_text("")
+PROBE = _setup.FakeProbe.make()                          # synthetic drive/OneDrive answers; never the real machine
 T0 = 1_765_000_000_000
 
 
@@ -70,7 +76,7 @@ def healthy(name):
 def run(snap, name):
     out = BASE / "reports" / f"{name}.json"
     said = []
-    rc = PC.main([str(snap), "--out", str(out)], say=said.append)
+    rc = PC.main([str(snap), "--scratch", str(BASE), "--out", str(out)], say=said.append, probe=PROBE)
     rep = json.loads(out.read_text()) if out.exists() else None
     return rc, rep, said
 
@@ -196,24 +202,141 @@ check("a damaged line in the middle is damage, not an interrupted tail",
       "1 unreadable line(s) before the last line" in p and not rec(rep, "paper/project_account_archive.jsonl").get("interrupted_tail"), p)
 
 # ---------------------------------------------------------------- 4. refusals (exit 2, nothing written)
-live = BASE / "looks_live"; shutil.copytree(snap, live / "data")
+def refused(name, snapshot, out, scratch=BASE, probe=PROBE, needle=""):
+    """main() refuses (exit 2), says why, and creates nothing anywhere under TOP."""
+    said, before = [], state(TOP)
+    rc = PC.main([str(snapshot), "--scratch", str(scratch), "--out", str(out)], say=said.append, probe=probe)
+    text = " ".join(said)
+    check(name, rc == 2 and "Refused" in text and needle in text and state(TOP) == before, (rc, said))
+
+# a copy of the live terminal folder OUTSIDE the scratch folder: with its marker, and one without
+live = TOP / "cmd"; shutil.copytree(snap, live / "data"); (live / "terminal.py").write_text("# synthetic\n")
 (live / PC.MARKER).write_text("")
-out = BASE / "reports" / "live.json"
-said = []
-check("a folder under a LIVE_INSTANCE marker is refused", PC.main([str(live / "data"), "--out", str(out)], say=said.append) == 2
-      and not out.exists() and "live terminal folder" in " ".join(said), said)
-said = []
-inside = snap / "report.json"
-before = state(snap)
-check("a report path inside the snapshot is refused", PC.main([str(snap), "--out", str(inside)], say=said.append) == 2
-      and not inside.exists() and state(snap) == before, said)
-check("a missing snapshot folder is refused", PC.main([str(BASE / "nope"), "--out", str(BASE / "reports" / "x.json")],
-                                                     say=quiet) == 2)
-existing = BASE / "reports" / "healthy.json"
-old = existing.read_bytes()
-check("an existing report is never overwritten", PC.main([str(snap), "--out", str(existing)], say=quiet) == 2
-      and existing.read_bytes() == old)
-check("no --out -> refused (bad arguments)", PC.main([str(snap)], say=quiet) == 2)
+bare = TOP / "cmd_no_marker"; shutil.copytree(snap, bare / "data"); (bare / "terminal.py").write_text("# synthetic\n")
+refused("report path in the live folder (valid scratch input) -> refused, no folder or report made there",
+        snap, live / "reports" / "r.json", needle="not inside the scratch folder")
+check("  ... and the live folder holds nothing new", not (live / "reports").exists())
+refused("report path in an existing live folder (folder already there) -> refused",
+        snap, live / "data" / "r.json", needle="LIVE_INSTANCE")
+refused("report path in a live folder WITHOUT a marker -> refused (terminal.py on the way)",
+        snap, bare / "r.json", needle="terminal.py")
+refused("snapshot = the live data/ folder -> refused", live / "data", BASE / "reports" / "l.json", needle="LIVE_INSTANCE")
+refused("snapshot = an unmarked live data/ folder -> refused", bare / "data", BASE / "reports" / "b.json",
+        needle="terminal.py")
+dev = TOP / "devclone"; shutil.copytree(snap, dev / "data"); (dev / ".git").mkdir()
+refused("snapshot inside a development checkout (.git) -> refused", dev / "data", BASE / "reports" / "d.json",
+        needle=".git")
+inner = BASE / "cmdcopy"; shutil.copytree(snap, inner / "data"); (inner / "terminal.py").write_text("# synthetic\n")
+refused("a terminal folder copied INTO scratch -> refused", inner / "data", BASE / "reports" / "i.json",
+        needle="terminal.py")
+outer = TOP / "loose" / "data"; shutil.copytree(snap, outer)
+refused("snapshot outside the scratch folder -> refused", outer, BASE / "reports" / "o.json",
+        needle="snapshot is not inside the scratch folder")
+refused("report outside the scratch folder -> refused", snap, TOP / "o.json", needle="report is not inside")
+refused("report inside the snapshot -> refused", snap, snap / "report.json", needle="inside the snapshot")
+refused("report folder missing -> refused (never creates folders)", snap, BASE / "new_folder" / "r.json",
+        needle="never creates folders")
+refused("an existing report is never overwritten", snap, BASE / "reports" / "healthy.json", needle="already exists")
+unmarked = TOP / "plain"; shutil.copytree(snap, unmarked / "data"); (unmarked / "r").mkdir()
+refused("a scratch folder without PRESERVE_SCRATCH -> refused", unmarked / "data", unmarked / "r" / "x.json",
+        scratch=unmarked, needle=PC.SCRATCH_MARKER)
+refused("a missing snapshot folder -> refused", BASE / "nope", BASE / "reports" / "x.json", needle="doesn't exist")
+cloud = _setup.FakeProbe.make()
+cloud.onedrive_dirs = lambda: [str(TOP)]
+refused("scratch inside OneDrive -> refused", snap, BASE / "reports" / "c.json", probe=cloud, needle="OneDrive")
+check("no --scratch / no --out -> refused (bad arguments)",
+      PC.main([str(snap), "--out", str(BASE / "reports" / "n.json")], say=quiet, probe=PROBE) == 2
+      and PC.main([str(snap), "--scratch", str(BASE)], say=quiet, probe=PROBE) == 2
+      and not (BASE / "reports" / "n.json").exists())
+try:
+    os.symlink(TOP / "cmd", BASE / "via_link", target_is_directory=True)
+    linked_ok = True
+except (OSError, NotImplementedError):
+    linked_ok = False
+if linked_ok:
+    refused("a report path through a link out of scratch -> refused", snap, BASE / "via_link" / "r.json")
+    check("  ... nothing written through the link", not (live / "r.json").exists())
+else:
+    print("SKIP a report path through a link (this system can't make one here)")
+
+# ---------------------------------------------------------------- 5. incomplete scans and damaged accounts
+empty = BASE / "empty" / "data"; empty.mkdir(parents=True)
+rc, rep, _ = run(empty, "empty")
+check("empty snapshot -> not ok, exit 1, says it holds no files", rc == 1 and not rep["ok"]
+      and cross(rep, "holds no files"), rep and rep["cross_file"])
+konly = BASE / "keyonly" / "data"; konly.mkdir(parents=True); (konly / "coinalyze_key.txt").write_text("SYNTHETIC")
+rc, rep, _ = run(konly, "keyonly")
+check("only a key-like file -> still 'holds no files', not ok", rc == 1 and cross(rep, "holds no files"))
+
+bad = BASE / "badacct" / "data"; shutil.copytree(snap, bad)
+a = json.loads((bad / "paper" / "project_account.json").read_text())
+for i, v in enumerate(("3", -1, 2.5, True, None)):
+    a["archived"] = v
+    (bad / "paper" / "project_account.json").write_text(json.dumps(a))
+    try:
+        rc, rep, _ = run(bad, f"badacct_{i}")
+        ok = rc == 1 and not rep["ok"] and "'archived' count is not a whole number" in problems(
+            rep, "paper/project_account.json")
+    except Exception as e:                               # the old code raised TypeError here and wrote no report
+        ok, rep = False, repr(e)
+    check(f"account 'archived' = {v!r} -> a finding and exit 1 (no crash)", ok, rep if not ok else "")
+a.pop("archived")
+(bad / "paper" / "project_account.json").write_text(json.dumps(a))
+rc, rep, _ = run(bad, "badacct_missing")
+check("account with no 'archived' key -> read as 0, like the terminal (3 leftover archive lines)",
+      rc == 1 and cross(rep, "archive holds 3 line(s) past"), rep["cross_file"])
+
+odd = BASE / "oddopen" / "data"; shutil.copytree(snap, odd)
+(odd / "paper" / "project_account_shadows_open.json").write_text(json.dumps([{"coin": "BTC", "setup": ["x"],
+                                                                              "side": "long", "time": 1}]))
+with open(odd / "paper" / "project_account_shadows.jsonl", "a") as f:
+    f.write(json.dumps({"coin": "BTC", "setup": "REVERSAL", "side": "long", "time": 1}) + "\n")
+rc, rep, _ = run(odd, "oddopen")
+check("open entries that can't be compared -> a finding, not silently 0", rc == 1
+      and cross(rep, "couldn't be compared"), rep["cross_file"])
+
+# a folder that can't be listed: simulated on every system (the listing fails), and for real where permissions allow
+unl = BASE / "unlistable" / "data"; shutil.copytree(snap, unl)
+real_scandir = os.scandir
+def failing_scandir(path=".", *a, **k):
+    if os.path.basename(os.fspath(path)) == "orderbook":
+        raise PermissionError(13, "Permission denied (simulated)", os.fspath(path))
+    return real_scandir(path, *a, **k)
+os.scandir = failing_scandir
+try:
+    rc, rep, said = run(unl, "unlistable_sim")
+finally:
+    os.scandir = real_scandir
+check("a folder that can't be listed -> a finding naming it, not ok, exit 1", rc == 1 and not rep["ok"]
+      and any(c["path"] == "orderbook" and "couldn't be listed" in c["problem"] for c in rep["cross_file"])
+      and rep["totals"]["scan_gaps"] == 1, rep["cross_file"])
+check("  ... its files are absent from the inventory (so the gap is the only trace)",
+      not any(f["path"].startswith("orderbook/") for f in rep["files"]))
+if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0:
+    locked = BASE / "locked" / "data"; shutil.copytree(snap, locked)
+    os.chmod(locked / "futures", 0)
+    try:
+        rc, rep, _ = run(locked, "locked")
+    finally:
+        os.chmod(locked / "futures", 0o755)
+    check("a real unreadable folder (no permission) -> a finding, exit 1", rc == 1
+          and any(c["path"] == "futures" and "couldn't be listed" in c["problem"] for c in rep["cross_file"]),
+          rep["cross_file"])
+else:
+    print("SKIP a real unreadable folder (Windows or running as root)")
+try:
+    ld = BASE / "dirlink" / "data"; shutil.copytree(snap, ld)
+    os.symlink(BASE / "healthy" / "data" / "futures", ld / "more_futures", target_is_directory=True)
+    dl_ok = True
+except (OSError, NotImplementedError):
+    dl_ok = False
+if dl_ok:
+    rc, rep, _ = run(ld, "dirlink")
+    check("a linked folder inside the snapshot -> a finding (not followed), exit 1",
+          rc == 1 and any(c["path"] == "more_futures" and "linked folder" in c["problem"] for c in rep["cross_file"])
+          and not any(f["path"].startswith("more_futures/") for f in rep["files"]), rep["cross_file"])
+else:
+    print("SKIP a linked folder (this system can't make one here)")
 
 # a link inside the snapshot is reported, not followed (skipped where the OS can't make one)
 lk = BASE / "linked" / "data"; shutil.copytree(snap, lk)
