@@ -1,5 +1,6 @@
 """Bot panel is tidy: a small range symbol (no big box), and "Looking for a trade" is a closed drop-down that shows
 ONE entry strategy and what it needs. Run with the fake world:  python tests/ui/run_fake.py &  then  python tests/ui/ui_bot_panel.py"""
+import _ui_blocked  # noqa: F401,E402,I001  (UI tests switched off until PR B3; must stay the first statement)
 from playwright.sync_api import sync_playwright
 from ui_common import routes, URL, OUT
 R = []

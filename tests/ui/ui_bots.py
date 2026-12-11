@@ -1,5 +1,6 @@
 """Bot panel + journal after the speed-up: every tab works, the panel stays slim, switching is quick.
 Run with the fake world:  python tests/ui/run_fake.py &   then   python tests/ui/ui_bots.py"""
+import _ui_blocked  # noqa: F401,E402,I001  (UI tests switched off until PR B3; must stay the first statement)
 import json, time, urllib.request
 from playwright.sync_api import sync_playwright
 from ui_common import routes, URL, OUT

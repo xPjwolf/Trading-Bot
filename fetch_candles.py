@@ -14,24 +14,21 @@ No API key needed - candles are public market data.
 
 import argparse
 import json
-import subprocess
 import threading
 import time
 import sys
 import traceback
 from pathlib import Path
 
-# Install the needed libraries automatically if they're missing.
+# The needed libraries must already be installed (nothing is installed automatically at import time).
 try:
     import ccxt
     import pandas as pd
     import pyarrow  # noqa: F401
     import plotly  # noqa: F401
-except ImportError:
-    print("Installing the libraries this script needs (one time only)...")
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "ccxt", "pandas", "pyarrow", "plotly"])
-    import ccxt
-    import pandas as pd
+except ImportError as e:
+    raise ImportError("A library this script needs is not installed ({}). Install the pinned versions with: "
+                      "python -m pip install -r requirements.txt -c constraints.txt".format(e.name or e)) from None
 
 import weakref
 

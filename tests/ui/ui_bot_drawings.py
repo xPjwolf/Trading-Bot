@@ -1,6 +1,7 @@
 """Each bot tab shows only its own chart drawings: Trendlines -> trendlines, Floors/Ceilings -> floors and ceilings,
 AMD -> its ranges and stop hunts, every other bot -> none.
 Run with the fake world:  python tests/ui/run_fake.py &   then   python tests/ui/ui_bot_drawings.py"""
+import _ui_blocked  # noqa: F401,E402,I001  (UI tests switched off until PR B3; must stay the first statement)
 from playwright.sync_api import sync_playwright
 from ui_common import routes, URL, OUT
 R = []

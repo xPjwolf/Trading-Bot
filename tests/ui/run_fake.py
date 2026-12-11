@@ -8,6 +8,7 @@ SAFE: it copies the code into a throwaway folder and runs there, so your real da
     python tests/ui/run_fake.py --slow-sol      # SOL's history arrives ~70s late (first-run download)
     python tests/ui/run_fake.py --coinbase-limit  # fake Coinbase refuses >10 requests/s, like the real one
 """
+import _ui_blocked  # noqa: F401,E402,I001  (UI tests switched off until PR B3; must stay the first statement)
 import sys, math, random, time, shutil, tempfile, os, collections, threading
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]

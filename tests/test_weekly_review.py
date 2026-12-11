@@ -168,7 +168,7 @@ check("the page shows the exit test", "Exits:" in pg2 and "banked" in pg2 and "W
 
 # the terminal's side: a separate low-priority process, and the /weekly page
 import subprocess, sys, terminal as T
-r = subprocess.run([sys.executable, str(_setup.ROOT / "weekly_review.py"), "--root", str(root), "--week-end", "2026-12-14", "--quiet"],
+r = subprocess.run(__import__("_isolation").python_child_argv(_setup.ROOT / "weekly_review.py", "--root", str(root), "--week-end", "2026-12-14", "--quiet"),
                    capture_output=True, text=True, timeout=300)
 check("runs as its own process, exactly as the terminal starts it (no output with --quiet)", r.returncode == 0 and not r.stdout.strip(), r.stderr[-300:])
 T.HERE = root

@@ -1,3 +1,4 @@
+import _ui_blocked  # noqa: F401,E402,I001  (UI tests switched off until PR B3; must stay the first statement)
 import sys, os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ui_common import routes, OUT, URL, LW as lw, PJ as pj

@@ -257,13 +257,27 @@ class SystemProbe:
         return {"type": kind, "subst": bool(n) and target.value.startswith("\\??\\"), "known": bool(n),
                 "fs": fs.value if ok else ""}
 
+    def registry_onedrive_folders(self):
+        """OneDrive folders the Windows registry knows about (see registry_onedrive_folders below). Raises
+        InspectionError when the registry can't be read cleanly."""
+        return registry_onedrive_folders()
+
     def onedrive_dirs(self):
+        """Every OneDrive folder from three sources: the OneDrive* environment variables, ~/OneDrive* folders and
+        (Windows) the registry. The same folder from several sources is kept once. Raises InspectionError if the
+        registry can't be read cleanly (callers refuse)."""
         out = [self.env.get(k) for k in ("OneDrive", "OneDriveConsumer", "OneDriveCommercial")]
         try:
             out += [str(p) for p in Path.home().glob("OneDrive*") if p.is_dir()]
         except (OSError, RuntimeError):
             pass
-        return [p for p in out if p]
+        out += list(self.registry_onedrive_folders())
+        seen, keep = set(), []
+        for p in out:
+            if p and os.path.normcase(os.path.abspath(p)) not in seen:
+                seen.add(os.path.normcase(os.path.abspath(p)))
+                keep.append(p)
+        return keep
 
     def invoked_paths(self):
         """Where this code was started from: this module and, if the process was started from a script file, that
@@ -279,6 +293,60 @@ class SystemProbe:
         elif kind != "none":
             raise InspectionError("unexpected start information")
         return out
+
+
+ONEDRIVE_ACCOUNTS = r"Software\Microsoft\OneDrive\Accounts"
+
+
+def registry_onedrive_folders(reg=None, platform=None):
+    """OneDrive folders from HKEY_CURRENT_USER\\Software\\Microsoft\\OneDrive\\Accounts, read only: each account
+    subkey's "UserFolder" value and nothing else. `reg` is the winreg module (tests pass a fake).
+      not Windows                                   -> [] (the registry is not touched)
+      the Accounts key does not exist               -> [] (OneDrive not set up)
+      Accounts can't be opened or listed            -> InspectionError
+      an account has no UserFolder, or it is empty  -> that account adds no folder (OneDrive can keep keys for
+                                                       accounts that are not signed in)
+      UserFolder of the wrong type (not REG_SZ / REG_EXPAND_SZ), not absolute after expansion, or still holding
+      an unexpanded %VAR%                          -> InspectionError
+      a subkey can't be opened, or reading UserFolder fails other than "not found" -> InspectionError"""
+    if (platform or sys.platform) != "win32":
+        return []
+    if reg is None:
+        import winreg as reg
+    try:
+        accounts = reg.OpenKey(reg.HKEY_CURRENT_USER, ONEDRIVE_ACCOUNTS, 0, reg.KEY_READ)
+    except FileNotFoundError:
+        return []
+    except OSError as e:
+        raise InspectionError(f"the OneDrive registry key could not be opened ({type(e).__name__})") from None
+    out = []
+    with accounts:
+        try:
+            names = [reg.EnumKey(accounts, i) for i in range(reg.QueryInfoKey(accounts)[0])]
+        except OSError as e:
+            raise InspectionError(f"the OneDrive accounts could not be listed ({type(e).__name__})") from None
+        for name in names:
+            try:
+                sub = reg.OpenKey(accounts, name, 0, reg.KEY_READ)
+            except OSError as e:
+                raise InspectionError(f"a OneDrive account could not be opened ({type(e).__name__})") from None
+            with sub:
+                try:
+                    value, kind = reg.QueryValueEx(sub, "UserFolder")
+                except FileNotFoundError:
+                    continue
+                except OSError as e:
+                    raise InspectionError(f"a OneDrive folder could not be read ({type(e).__name__})") from None
+            if kind not in (reg.REG_SZ, reg.REG_EXPAND_SZ) or not isinstance(value, str):
+                raise InspectionError("a OneDrive folder value has the wrong type")
+            if not value.strip():
+                continue
+            if kind == reg.REG_EXPAND_SZ:
+                value = reg.ExpandEnvironmentStrings(value)
+            if "%" in value or not os.path.isabs(value):
+                raise InspectionError("a OneDrive folder value is not an absolute folder")
+            out.append(value)
+    return out
 
 
 # ---------------------------------------------------------------- helpers
@@ -372,7 +440,12 @@ def destination_problems(path, root=None, probe=None, require_ntfs=False):
             probs.append("resolves to another drive")
         else:
             probs += _drive_problems(real, probe, require_ntfs)
-    for od in probe.onedrive_dirs():
+    try:
+        onedrive = probe.onedrive_dirs()
+    except InspectionError:
+        onedrive = []
+        probs.append("the OneDrive folders could not be worked out (registry unreadable)")
+    for od in onedrive:
         if _inside(p, os.path.abspath(od)) or _inside(real, os.path.abspath(od)) or _inside(real, probe.realpath(od)):
             probs.append("inside OneDrive")
             break
