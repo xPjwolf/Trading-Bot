@@ -18,7 +18,7 @@ Until each item below exists and has been reviewed, the operation it protects is
 |---|---|
 | DEV Python environment: **built** (`.venv` in DEV, `constraints.txt` pins, `dev/`, see `docs/DEV_ENV.md`) | Package installs only into DEV `.venv`, only via `dev/setup_venv.ps1` (isolation verified first). Never install into the shared Python. |
 | Full local test runs (need the `LIVE_INSTANCE` guards below, independently reviewed) | **No local test runs** (`dev/run_tests.ps1` refuses; `-SelfCheck` only checks the setup). Tests run only in GitHub Actions. |
-| `LIVE_INSTANCE` marker + guards in `backup_data.py`, `sync_openindex.py`, `openindex_checkup.py`, `schedule_openindex_checkup.cmd` | Don't run the terminal, backup, OpenIndex sync/checkup (except `--dry-run`) or the scheduler script from DEV. |
+| `LIVE_INSTANCE` marker + guards in `backup_data.py` (**built**, PR B2a: refuses outside a verified live folder; not deployed, and LIVE needs its marker before it is), `sync_openindex.py`, `openindex_checkup.py`, `schedule_openindex_checkup.cmd` (planned) | Don't run the terminal, backup, OpenIndex sync/checkup (except `--dry-run`) or the scheduler script from DEV. |
 | Deployment safeguards (manifest, staging, hash checks, tested and independently audited) and the `/deploy` command | **No deployments to LIVE.** `/deploy` is not to be created or used. |
 | Updated `/ship` and `/improve` plugin instructions, verified | `/ship` and `/improve` are **suspended**: don't invoke them. Do their steps by hand per "Delivering changes". |
 | Stronger Project control tests (source-integrity + behavioural baseline) | Treat any diff touching `project.py`, `rsi_timing.py` or their tests as needing the owner's explicit approval. |

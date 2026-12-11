@@ -53,4 +53,42 @@ def _install():
     B.DATA = tmp
 
 
+# ---------------------------------------------------------------- synthetic live folder (for live_guard-gated code)
+class FakeProbe:
+    """Builds live_guard probes that make a throwaway folder count as LIVE: a fake Windows machine identifier, a
+    fake fixed NTFS drive, no OneDrive folders and no invoked-path checks. Never reads the real machine identifier,
+    registry, OneDrive or any real marker. env: the probe's own environment (the real one is never consulted)."""
+
+    MACHINE = "00000000-1111-2222-3333-synthetic000"
+
+    @staticmethod
+    def make(env=None):
+        import live_guard as lg
+
+        class Probe(lg.SystemProbe):
+            def __init__(self):
+                super().__init__()
+                self.platform, self.env = "win32", dict(env or {})
+            def machine_id(self): return FakeProbe.MACHINE
+            def drive_info(self, p): return {"type": "fixed", "subst": False, "known": True, "fs": "NTFS"}
+            def onedrive_dirs(self): return []
+            def registry_onedrive_folders(self): return []
+            def invoked_paths(self): return []
+            def longpath(self, p): return str(p)
+        return Probe()
+
+
+def synthetic_live_folder(prefix="synthetic_live_"):
+    """A new temp folder holding a LIVE_INSTANCE marker made for it with the fake probe, so
+    live_guard.identity(folder, FakeProbe.make()) is LIVE. Raises if the marker can't be made."""
+    import os
+    import live_guard as lg
+    d = Path(os.path.realpath(tempfile.mkdtemp(prefix=prefix)))
+    rc = lg.create_marker(d, probe=FakeProbe.make(), confirm=lambda: True, say=lambda *a: None,
+                          now_utc="2026-12-10T00:00:00Z")
+    if rc != 0 or not lg.identity(d, FakeProbe.make()).live:
+        raise RuntimeError("test setup: could not make a synthetic live folder")
+    return d
+
+
 _install()

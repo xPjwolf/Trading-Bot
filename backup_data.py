@@ -21,6 +21,12 @@ By hand:  python backup_data.py
 OneDrive is found by itself once the OneDrive app is signed in on this PC. Without OneDrive the same mirror goes to
 backups/ in this folder instead, and the panel says so.
 
+Live folder only: a backup runs only when live_guard.py confirms this copy is the live terminal folder (a valid
+LIVE_INSTANCE marker). Anywhere else (a development checkout, a cloud copy, an unmarked folder) it is refused before
+OneDrive is looked for and before anything is written - not even backup_status.json - so a copy can never overwrite
+the real backup. The terminal's Backup panel then shows the refusal in red; "python backup_data.py" prints it and
+exits with code 3.
+
 To restore: copy the folder  OneDrive/Trading-Bot backups/data  back into this folder (with the terminal closed).
 For an older copy of one file, look in  history/<date>/ .
 
@@ -34,6 +40,8 @@ import shutil
 import threading
 import time
 from pathlib import Path
+
+import live_guard
 
 try:
     from safe_io import atomic_replace
@@ -57,6 +65,7 @@ EMPTIED = 0.5                          # data/ suddenly missing over half the ba
 # never put a key or secret in a backup (same patterns .gitignore keeps off GitHub)
 NEVER = ["coinalyze_key.txt", "*_key.txt", "*.key", "*.pem", ".env", ".env.*", "secrets*", "api_keys*"]
 _RUN = threading.Lock()                # one backup at a time inside the terminal ("back up now" vs the daily one)
+GUARD_OP = "the OneDrive backup"       # how a refusal names this operation
 
 
 def is_secret(name):
@@ -189,14 +198,34 @@ def _size(folder):
     return total
 
 
-def make_backup(data=None, out=None, cloud=None, status_file=None, keep_days=KEEP_DAYS, say=print, today=None):
+def refused_status(err):
+    """The status of a backup the live-folder guard refused at the start. Kept in memory only (never saved: outside
+    the live folder nothing is written). refused=True tells it apart from a backup that ran and failed, and from
+    one interrupted part-way (interrupted=True, real counts)."""
+    return dict(at=int(time.time() * 1000), ok=False, refused=True, identity=err.identity.kind,
+                last_ok_at=None, where=None, folder=None, files=0, copied=0, copied_mb=0.0,
+                removed=0, skipped=0, mb=None, history_mb=None, cloud=None, cloud_file=None, cloud_error=None,
+                space_note=None, error=str(err))
+
+
+def make_backup(data=None, out=None, cloud=None, status_file=None, keep_days=KEEP_DAYS, say=print, today=None,
+                here=None, probe=None):
     """Bring the backup mirror up to date with data/. Returns the status dict.
-    cloud: the OneDrive folder to use; None = find OneDrive by itself; False = never use OneDrive (back up to `out`)."""
+    cloud: the OneDrive folder to use; None = find OneDrive by itself; False = never use OneDrive (back up to `out`).
+    here/probe: passed to live_guard (None = this copy's own folder and the real system; tests pass a synthetic
+    folder and probe). Outside the live folder the backup is refused before anything else happens: the returned
+    status has refused=True and nothing is looked up or written."""
     with _RUN:
-        return _make_backup(data, out, cloud, status_file, keep_days, say, today)
+        try:
+            live_guard.require_live(GUARD_OP, here, probe)      # FIRST: before OneDrive discovery or any write
+        except live_guard.NotLive as e:
+            say(str(e))
+            return refused_status(e)
+        return _make_backup(data, out, cloud, status_file, keep_days, say, today,
+                            recheck=lambda: live_guard.require_live(GUARD_OP, here, probe))
 
 
-def _make_backup(data, out, cloud, status_file, keep_days, say, today):
+def _make_backup(data, out, cloud, status_file, keep_days, say, today, recheck):
     data, out = Path(data or DATA), Path(out or OUT)
     status_file = Path(status_file or STATUS)
     prev = load_status(status_file) or {}
@@ -253,6 +282,20 @@ def _make_backup(data, out, cloud, status_file, keep_days, say, today):
             except (PermissionError, OSError) as e:
                 st["skipped"] += 1
                 say(f"  skipped {rel} ({e.__class__.__name__}) - it was busy; next backup gets it")
+        try:
+            recheck()                                       # still the live folder? checked again, fresh, before
+        except live_guard.NotLive as e:                     # removed files go to history/ and old history is pruned
+            # Interrupted, not refused: the copy loop has already run (changed files copied, their previous
+            # versions moved to history/). Report that work as it happened, skip removals and pruning, keep the
+            # last good backup time, and leave the saved status file exactly as it was.
+            st.update(ok=False, interrupted=True, identity=e.identity.kind,
+                      copied_mb=round(st["copied_mb"], 1),
+                      error=(f"Interrupted: this copy stopped being the live terminal folder during the backup "
+                             f"({e.identity.kind}: {'; '.join(e.identity.reasons)}). {st['copied']} new/changed "
+                             f"file(s) had already been copied and {st['skipped']} skipped; removing old files and "
+                             f"pruning history were skipped."))
+            say(st["error"])
+            return st                                       # not saved: backup_status.json stays untouched
         for rel in sorted(gone):                            # removed from data/ (e.g. set aside as damaged)
             try:
                 _to_history(mirror / rel, mirror, hist_day)
@@ -292,6 +335,10 @@ def describe(st):
     """One plain line for the console."""
     if not st:
         return "no backup yet"
+    if st.get("refused"):
+        return "backup refused (not the live terminal folder): " + (st.get("error") or "unknown")
+    if st.get("interrupted"):
+        return "backup interrupted: " + (st.get("error") or "unknown")
     if not st.get("ok"):
         return "backup failed: " + (st.get("error") or "unknown")
     where = "OneDrive" if st.get("cloud_file") else f"this PC only - {st.get('cloud_error') or 'no cloud copy'}"
@@ -302,6 +349,11 @@ def describe(st):
 
 def main():
     st = make_backup()
+    if st.get("refused"):
+        raise SystemExit(live_guard.EXIT_NOT_LIVE)        # 3: refused, nothing was looked up or written
+    if st.get("interrupted"):
+        print(describe(st))
+        raise SystemExit(live_guard.EXIT_NOT_LIVE)        # 3: stopped part-way (counts in the message above)
     if st.get("ok") and not st.get("cloud_file"):
         print("Tip: sign in to the OneDrive app and backups will go there automatically.")
 
