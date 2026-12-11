@@ -53,6 +53,7 @@ Classes:
 | tests/test_page_speed.py | G |  |
 | tests/test_past.py | G |  |
 | tests/test_phone.py | G |  |
+| tests/test_preserve_check.py | G |  |
 | tests/test_project.py | G |  |
 | tests/test_reliability.py | G |  |
 | tests/test_review_fixes.py | G |  |
