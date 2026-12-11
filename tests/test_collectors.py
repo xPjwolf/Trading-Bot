@@ -227,6 +227,8 @@ oi.path_for = real_path
 
 # ---------- backups (a mirror of data/, only new or changed files copied) ----------
 import os
+BK_LIVE = _setup.synthetic_live_folder()               # backups run only in a live folder: a synthetic one (fake probe)
+BK_GUARD = dict(here=BK_LIVE, probe=_setup.FakeProbe.make())
 data = tmp / "bk" / "data"; (data / "paper").mkdir(parents=True)
 (data / "paper" / "a.json").write_text("{}"); (data / "x.parquet").write_bytes(b"abc" * 1000)
 out, cloud = tmp / "bk" / "backups", tmp / "bk" / "cloud"
@@ -235,14 +237,14 @@ mir.mkdir(parents=True)
 left = mir / "x.parquet.999.part"; left.write_bytes(b"x" * 1000)
 os.utime(left, (time.time() - 7200, time.time() - 7200))
 fresh = mir / "y.parquet.998.part"; fresh.write_bytes(b"x")                # a copy being written right now
-s1 = bk.make_backup(data=data, out=out, cloud=cloud, status_file=tmp / "bk" / "st.json", say=lambda *a: None)
+s1 = bk.make_backup(data=data, out=out, cloud=cloud, status_file=tmp / "bk" / "st.json", say=lambda *a: None, **BK_GUARD)
 check("backups: a half-copied file left by a shutdown is cleared", s1["ok"] and not left.exists(), s1)
 check("backups: ...but never one that's still being written", fresh.exists())
 fresh.unlink()
 (data / "x.parquet").write_bytes(b"abcd" * 1000); os.utime(data / "x.parquet", (time.time() + 5, time.time() + 5))
 res = []
 th = [threading.Thread(target=lambda: res.append(bk.make_backup(data=data, out=out, cloud=cloud, status_file=tmp / "bk" / "st.json",
-                                                                 say=lambda *a: None))) for _ in range(2)]
+                                                                 say=lambda *a: None, **BK_GUARD))) for _ in range(2)]
 [t.start() for t in th]; [t.join() for t in th]
 check("backups: two at once (button + daily) take turns: both fine, the file copied once",
       all(r["ok"] for r in res) and sorted(r["copied"] for r in res) == [0, 1] and (mir / "x.parquet").read_bytes() == b"abcd" * 1000,
@@ -252,7 +254,7 @@ def short_copy(src, dst):
     Path(dst).write_bytes(Path(src).read_bytes()[:10])                      # a copy that came out cut short
 bk.shutil.copyfile = short_copy
 (data / "x.parquet").write_bytes(b"efgh" * 1000); os.utime(data / "x.parquet", (time.time() + 10, time.time() + 10))
-s3 = bk.make_backup(data=data, out=out, cloud=cloud, status_file=tmp / "bk" / "st.json", say=lambda *a: None)
+s3 = bk.make_backup(data=data, out=out, cloud=cloud, status_file=tmp / "bk" / "st.json", say=lambda *a: None, **BK_GUARD)
 bk.shutil.copyfile = real_copy
 check("backups: a copy that comes out the wrong size is never swapped in (old copy kept, no .part left)",
       s3["skipped"] == 1 and (mir / "x.parquet").read_bytes() == b"abcd" * 1000 and not list(mir.rglob("*.part")), s3)
