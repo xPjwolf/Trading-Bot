@@ -32,7 +32,7 @@ Until each item below exists and has been reviewed, the operation it protects is
 - **Never write to the LIVE folder** except in an owner-approved deployment (none are allowed yet, see Transition).
 - From DEV, never write to shared outside services: the OneDrive backup, OpenIndex scoreboard/problem board, Windows Task Scheduler, or any exchange account. Don't get around this with environment variables (`BACKUP_CLOUD_DIR`, `OPENINDEX_WIKI_TOKEN`, `OPENINDEX_WIKI_URL`). Tests use mocked services. The planned `LIVE_INSTANCE` marker is a safety catch, not a security boundary.
 - Restoring trading data or learning memory needs its **own** owner approval, separate from any code change, and is never automatic.
-- Each of these needs separate owner approval: OpenIndex writes, GitHub settings changes, merges, deployments, scheduled-task changes, data restores and any expense.
+- Each of these needs separate owner approval: OpenIndex writes, GitHub settings changes, merges (except Claude's standing merge OK under "Who does what"), deployments, scheduled-task changes, data restores and any expense.
 - Don't weaken Git protections (no `safe.directory=*`, no ownership changes) and don't widen any AI's access beyond what its role below needs.
 
 ## Who does what
@@ -72,7 +72,7 @@ Until each item below exists and has been reviewed, the operation it protects is
 1. In DEV: `git fetch`, then start a branch from the latest `origin/main` (`claude/<topic>`). Never commit to `main`.
 2. Make the change. Tests must pass (GitHub Actions now; also locally via `dev/run_tests.ps1` once local runs are switched on). If the page changed, also run the browser tests in `tests/ui/` (see their README).
 3. Commit with a plain-language message, pass **Before publishing** (below), push the **branch**, and open a pull request that lists: what changed, the files a deployment would touch (added / changed / deleted / renamed), whether `terminal.py` needs a restart, and whether anything touches Project or data formats.
-4. CI must be green. ChatGPT (and Codex if asked) reviews. **Stop there:** the owner decides on the merge.
+4. CI must be green. ChatGPT (and Codex if asked) reviews. **Stop there:** the owner decides on the merge, unless Claude's standing merge OK under "Who does what" applies.
 5. Nothing reaches LIVE until deployments are allowed and the owner approves that specific one (`docs/DEPLOY.md`).
 
 ## Before publishing (mandatory before every push)
