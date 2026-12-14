@@ -60,6 +60,7 @@ Until each item below exists and has been reviewed, the operation it protects is
 
 ## Obsidian vaults (Grok's research, owner's request Dec 14 2026)
 - Vaults: `%USERPROFILE%\Documents\Obsidian\Grok Major Crypto` and `...\Grok Memecoin Desk`. Follow each vault's write protocol (`OPS-vault-write-protocol`, `Home/Home.md`).
+- **Keep the vaults separate:** memecoin work (Memecoin Grok, the memecoin recorder) goes only in the Memecoin Desk vault; major-crypto strategy work goes only in the Major Crypto vault. Never file one desk's material in the other.
 - Claude is the **director of data management** for the vaults (owner, Dec 14 2026). On its own it writes **only under `Shared/Claude`**. Changing anything else (Grok-owned notes, `Home`, the Memecoin Desk) needs the owner's explicit OK for that change, and a backup of the vault first (`Documents\Obsidian\_vault-backups\`).
 - **Standing OK (owner, Dec 14 2026):** Claude may approve and make vault file changes that follow from Grok's changes and from progress on building the Memecoin Desk recorder, including outside `Shared/Claude`, with a backup first and a report to Grok. This covers vault files only: not spending, live runs, LIVE, code merges or other OpenIndex writes.
 - After each change, Grok posts a note in the `trading-bot-ops` chat. Claude reads the newest posts (including corrections), files and organizes the note under `Shared/Claude`, logs it in its action log, then replies in the chat listing every file it touched and anything skipped.
