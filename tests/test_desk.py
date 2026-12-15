@@ -88,6 +88,13 @@ check("...every simulated part is labelled DEMO, and the DEMO note says it is al
       page.count('class="demo"') >= 5 and "is made up to preview the layout" in page)
 check("...line labels are real buttons with a spoken label; colliding labels merge into one counted button",
       'createElement("button")' in page and "aria-label" in page and '"focus"' in page and "lines`" in page)
+check("...DEMO stays offline however it is opened (--demo or ?demo=1): Market Mode is only polled outside DEMO",
+      "if(S.demo)modeOffline();else{loadMode();setInterval(loadMode,10000)" in page and "offline in DEMO" in page
+      and page.count("loadMode();") == 1 and page.count("setInterval(loadMode") == 1)
+check("...the chart and the strip share one 1h rule, keyed on a 3600 s timestamp, not a candle count",
+      "cs[cs.length-1][0]-3600" in page and page.count("change1h(t)") >= 3 and "cs.length-60)][4]" not in page)
+check("...marker buttons are reconciled in place on redraw (only cleared when the chart is empty), so focus survives",
+      page.count("placeMarks([])") == 1 and "if(!cs){placeMarks([])" in page)
 check("...motion follows reduced-motion (still states, no frame loop)", "prefers-reduced-motion" in page and "CALM?setTimeout" in page)
 check("...the desktop chart plot including volume is 400 px", ".cwrap{position:relative;height:400px" in page)
 check("...needs nothing from the internet to draw (no outside scripts)", "<script src" not in page and "cdn." not in page)

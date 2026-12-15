@@ -322,6 +322,7 @@ async function j(u){const r=await fetch(u,{cache:"no-store"});return r.json()}
 const STALE_MS=60000;
 async function loadMode(){let got={};try{const d=await j("/api/tickers?coins=BTC,SOL");if(d.ok)got=d.tickers||{}}catch(e){}
  for(const c of ["BTC","SOL"])if(got[c]){S.mm[c]=got[c];S.mmSrc[c]=Date.now()}drawMode()}
+function modeOffline(){$("sdot").className="sdot off";$("srcTxt").innerHTML='<span class="src">Market Mode: </span><span class="mute">offline in DEMO</span>'}
 function drawMode(){const parts=["BTC","SOL"].map(c=>{const t=S.mm[c];if(!t)return null;const st=Date.now()-S.mmSrc[c]>STALE_MS;
   return`${c} <span class="${t.change>=0?"up":"dn"} num">${pct(t.change)}</span>${st?' <span class="amb">stale</span>':""}`}).filter(Boolean);
  const fresh=["BTC","SOL"].every(c=>S.mm[c]&&Date.now()-S.mmSrc[c]<=STALE_MS);
@@ -402,7 +403,7 @@ function drawWheel(now){const[x,W,H]=fit($("wheel"));x.clearRect(0,0,W,H);const 
 // ---------- chart
 function ema(a,n){const k=2/(n+1);let e=a[0];return a.map(v=>e=v*k+e*(1-k))}
 function drawChart(){const cv=$("chart"),t=S.tokens.find(x=>x.mint===S.sel),cs=t&&S.candles[t.mint+"|"+S.tf];$("wait").hidden=!!cs;$("legend").hidden=!cs;
- const[x,W,H]=fit(cv);x.clearRect(0,0,W,H);placeMarks([]);if(!cs){$("pair").textContent="No token";$("mint").textContent="";$("cpx").textContent="";$("cchg").textContent="";$("csrc").textContent="";return}
+ const[x,W,H]=fit(cv);x.clearRect(0,0,W,H);if(!cs){placeMarks([]);$("pair").textContent="No token";$("mint").textContent="";$("cpx").textContent="";$("cchg").textContent="";$("csrc").textContent="";return}
  x.font="11px ui-monospace,monospace";const pw=Math.max(...cs.flatMap(r=>[x.measureText(fp(r[2])).width,x.measureText(fp(r[3])).width]));
  const pad=Math.ceil(pw)+14,n=Math.min(cs.length,Math.max(40,Math.floor((W-pad)/(W<500?5:7)))),d=cs.slice(-n),ch=H*.8,vh=H*.13;
  const cl=cs.map(r=>r[4]),e9=ema(cl,9).slice(-n),e21=ema(cl,21).slice(-n),o=S.open.find(p=>p.mint===t.mint);
@@ -430,7 +431,7 @@ function drawChart(){const cv=$("chart"),t=S.tokens.find(x=>x.mint===S.sel),cs=t
  if(S.hover&&S.hover.x<W-pad){const i=Math.max(0,Math.min(n-1,Math.floor(S.hover.x/bw))),r=d[i];x.strokeStyle="#ffffff26";x.beginPath();x.moveTo(X(i),0);x.lineTo(X(i),H-18);x.stroke();
   x.textAlign="right";x.fillStyle="#8B98A9";x.fillText(`${hhmm(r[0]*1000)}  O ${fp(r[1])}  H ${fp(r[2])}  L ${fp(r[3])}  C ${fp(r[4])}`,W-pad-6,12)}
  $("pair").textContent=t.sym;$("mint").textContent=t.mint;$("mint").title="Solana token address (made up in DEMO)";$("cpx").textContent=fp(last);
- const chg=(last/cs[Math.max(0,cs.length-60)][4]-1)*100;const cg=$("cchg");cg.textContent=pct(chg)+" 1h";cg.className="num "+(chg>=0?"up":"dn");
+ const chg=change1h(t);const cg=$("cchg");cg.textContent=pct(chg)+" 1h";cg.className="num "+(chg>=0?"up":"dn");
  $("csrc").innerHTML='<span class="demo">DEMO</span> synthetic prices'}
 function placeMarks(gs){const box=$("marks"),keep=new Set();S.markers=gs;
  for(const g of gs){const key=g.items.map(l=>l.kind).join("|");keep.add(key);let b=[...box.children].find(e=>e.dataset.key===key);
@@ -454,7 +455,11 @@ function buildStrip(){if(!S.tokens.length){$("strip").innerHTML='<div class="non
  <div class="m"><span id="px_${t.mint}"></span><span id="mc_${t.mint}"></span><span id="lq_${t.mint}"></span><span class="amb">DEMO</span></div></div>`).join("");
  $("ttabs").innerHTML=S.tokens.map(t=>`<button id="tt_${t.mint}" onclick="pick('${t.mint}')" title="${t.mint}">${t.sym}</button>`).join("");
  $("tfs").innerHTML=["1m","5m"].map(f=>`<button id="tf_${f}" onclick="pickTf('${f}')">${f}</button>`).join("")}
-function drawStrip(){for(const t of S.tokens){const cs=S.candles[t.mint+"|1m"],ch=(t.price/cs[Math.max(0,cs.length-60)][4]-1)*100;$("cc_"+t.mint).className="cc"+(t.mint===S.sel?" on":"");
+// 1h move: one rule for the chart and the strip, whatever timeframe is shown. Reference = the close of the
+// last candle that started at least 3600 s before the newest candle (1m series first, 5m if no 1m).
+function closeAt(cs,ts){let r=cs[0];for(const c of cs){if(c[0]<=ts)r=c;else break}return r[4]}
+function change1h(t){const cs=S.candles[t.mint+"|1m"]||S.candles[t.mint+"|5m"];if(!cs||!cs.length)return 0;return(t.price/closeAt(cs,cs[cs.length-1][0]-3600)-1)*100}
+function drawStrip(){for(const t of S.tokens){const cs=S.candles[t.mint+"|1m"],ch=change1h(t);$("cc_"+t.mint).className="cc"+(t.mint===S.sel?" on":"");
  const c=$("ch_"+t.mint);c.textContent=pct(ch)+" 1h";c.className="c "+(ch>=0?"up":"dn");$("px_"+t.mint).textContent=fp(t.price);$("mc_"+t.mint).textContent="mcap "+usdK(t.mcap);$("lq_"+t.mint).textContent="liq "+t.liq+" SOL";
  spark($("sp_"+t.mint),cs.slice(-60).map(r=>r[4]),ch>=0?"#3DDC97":"#FF6B6B")}
  S.tokens.forEach(t=>$("tt_"+t.mint).className=t.mint===S.sel?"on":"");["1m","5m"].forEach(f=>$("tf_"+f)&&($("tf_"+f).className=f===S.tf?"on":""))}
@@ -464,8 +469,9 @@ function loop(){drawWheel();if(run&&!run.done&&stepIndex()>=STEPS.length)finishR
 async function boot(){let info={};try{info=await j("/api/info")}catch(e){}S.demo=!!info.demo||P.get("demo")==="1";
  if(matchMedia("(max-width:900px)").matches)$("logbox").open=false;
  if(S.demo){S.tokens=demoTokens();for(const t of S.tokens)for(const f of ["1m","5m"])S.candles[t.mint+"|"+f]=demoCandles(t,f);S.sel=S.tokens[1].mint}
- buildStrip();drawStrip();drawChart();render();loadMode();requestAnimationFrame(loop);
- setInterval(loadMode,10000);setInterval(drawMode,5000);
+ buildStrip();drawStrip();drawChart();render();requestAnimationFrame(loop);
+ // DEMO stays offline however it was opened (--demo or ?demo=1): no Market Mode requests at all.
+ if(S.demo)modeOffline();else{loadMode();setInterval(loadMode,10000);setInterval(drawMode,5000)}
  if(S.demo){startRun();setInterval(()=>{if(!run||run.done)startRun()},STEPS.length*STEP_S*1000+1400);
   setInterval(()=>{demoWiggle();manageExits();drawChart();drawStrip();render()},2000)}}
 window.addEventListener("resize",()=>{drawChart();drawWheel()});boot();
