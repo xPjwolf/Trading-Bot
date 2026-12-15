@@ -152,7 +152,93 @@ check("DEMO never calls GeckoTerminal or DexScreener", desk.answer_dex(dx, True,
 check("...an outside API failing -> a normal answer with ok=False",
       desk.answer_dex(desk.Dex(fetch=lambda u, h: (_ for _ in ()).throw(OSError("down"))), False, "/api/dex/trending", {})[1]["ok"] is False)
 
-srv = desk.start(0, fetch=fake_fetch, dex_fetch=dex_fetch)
+# ---------------------------------------------------------------- the Memecoin Desk's snapshot file (synthetic files only)
+import datetime as _dt, os as _os, tempfile as _tf
+SNOW = [float(int(time.time()))]
+SD = _tf.mkdtemp(prefix="desk_snapshot_test_")
+SF = _os.path.join(SD, "desk_snapshot.json")
+def _iso(t):
+    return _dt.datetime.fromtimestamp(t, _dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+def snap_doc(seq=1, age=0, **over):
+    now = int(SNOW[0] - age)
+    d = {"schema": "memecoin-desk-snapshot", "version": 1, "seq": seq, "generated_utc": _iso(now),
+         "source": {"desk": "memecoin-desk", "run_id": "SYNTH-RUN-1"},
+         "tokens": [{"mint": MA, "symbol": "PEPE", "verdict": "ELIGIBLE", "pool": PA, "price_sol": {"value": 0.0000412, "as_of": now},
+                     "candles": {"1m": {"as_of": now, "rows": [[now - 60, 1, 2, 0.5, 1.5, 3], [now - 120, 1, 1, 1, 1, 1], [now - 60, 1, 2, 0.5, 1.6, 3],
+                                                              [now + 3600, 9, 9, 9, 9, 9]]}}},
+                    {"mint": MB, "symbol": "PEPE", "verdict": "MAYBE", "candles": {}},
+                    {"mint": "bad mint!", "symbol": "BAD"}],
+         "agents": [{"name": "HOUND", "status": "working"}, {"name": "LEAD", "status": "dreaming"}, {"name": "NOBODY", "status": "idle"}],
+         "events": [{"id": "b", "t": now - 5, "agent": "VAULT", "mint": MB, "kind": "reject", "text": "liquidity 12 SOL < 30 SOL floor"},
+                    {"id": "a", "t": now - 5, "agent": "HOUND", "mint": MA, "kind": "observe", "text": "new pool"},
+                    {"id": "c", "t": now - 60, "agent": "FLASH", "mint": MA, "kind": "teleport", "text": "?"}],
+         "positions": {"as_of": now, "cash_sol": 9.9, "realized_pnl_sol": 0.0,
+                       "open": [{"mint": MA, "entry_price_sol": 0.000033, "size_sol": 0.1, "next_tier_pct": 25, "trail_armed": True,
+                                 "unrealized_pnl_sol": 0.0248}], "closed_recent": []},
+         "halt": {"halted": False, "reason": None}}
+    d.update(over)
+    return d
+def write_snap(d, raw=None):
+    tmp = SF + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(raw if raw is not None else json.dumps(d))
+    _os.replace(tmp, SF)
+sn = desk.Snapshot(SF, clock=lambda: SNOW[0])
+r = sn.read()
+check("snapshot A1: no file -> 'missing', nothing shown", r == {"ok": False, "state": "missing"}, r)
+check("...no --snapshot given -> 'off' (the page waits as before)", desk.Snapshot(None).read()["state"] == "off")
+write_snap(snap_doc(seq=5))
+r = sn.read(); s = r["snapshot"] if r.get("ok") else {}
+check("A2: a valid file is read: header, age, not stale", r["ok"] and r["state"] == "ok" and s["seq"] == 5 and r["age_s"] == 0 and r["stale"] is False, r.get("state"))
+check("A3: two tokens with the same symbol stay separate, keyed by address", [t["mint"] for t in s["tokens"]] == [MA, MB])
+check("A13: a bad token address is dropped and counted", s["skipped"] == 1 and all(t["symbol"] != "BAD" for t in s["tokens"]))
+check("A14: an unknown verdict or status word becomes UNKNOWN / unknown, never passing; unknown agents are dropped",
+      s["tokens"][1]["verdict"] == "UNKNOWN" and s["agents"]["LEAD"]["status"] == "unknown" and "NOBODY" not in s["agents"])
+c1 = s["tokens"][0]["candles"]["1m"]["rows"]
+check("A12: candles sorted oldest first, a repeated time keeps the last row, a future row dropped",
+      [x[0] for x in c1] == [int(SNOW[0]) - 120, int(SNOW[0]) - 60] and c1[1][4] == 1.6, c1)
+check("A8: a token with no candles keeps its other fields (no made-up chart)", s["tokens"][1]["candles"] == {})
+check("...events sorted by time then id; unknown kinds kept as 'other'", [e["id"] for e in s["events"]] == ["c", "a", "b"] and s["events"][0]["kind"] == "other")
+check("...positions in SOL with the exit plan fields", s["positions"]["open"][0]["entry_price_sol"] == 0.000033 and s["positions"]["open"][0]["trail_armed"] is True)
+write_snap(None, raw="{half a file")
+r = sn.read()
+check("A6: an unreadable file after a good one -> last good kept, marked stale with the reason",
+      r["ok"] and r["snapshot"]["seq"] == 5 and r["stale"] is True and "couldn't be read" in r["why"], r.get("why"))
+write_snap(snap_doc(seq=4))
+r = sn.read()
+check("A11: a lower seq is ignored, the previous one kept", r["snapshot"]["seq"] == 5 and "older" in r["why"])
+write_snap(snap_doc(seq=9, age=30))
+r = sn.read()
+check("...an earlier write time is ignored too, even with a higher seq", r["snapshot"]["seq"] == 5 and "older" in r["why"])
+write_snap(snap_doc(seq=6, version=2))
+r = sn.read()
+check("A4: version 2 -> 'unsupported', nothing from it", r == {"ok": False, "state": "unsupported", "detail": "format version 2"}, r)
+write_snap(snap_doc(seq=6, schema="something-else"))
+check("A5: wrong schema -> 'unsupported'", sn.read()["state"] == "unsupported")
+d7 = snap_doc(seq=7); del d7["positions"]; del d7["events"]
+write_snap(d7)
+r = sn.read()
+check("A7: missing sections are listed and left empty; the rest is still served",
+      r["ok"] and r["snapshot"]["positions"] is None and r["snapshot"]["events"] is None and r["snapshot"]["missing"] == ["events", "positions"]
+      and len(r["snapshot"]["tokens"]) == 2, r["snapshot"]["missing"])
+SNOW[0] += 180
+r = sn.read()
+check("A9: a 3-minute-old file is marked stale with its age", r["stale"] is True and r["age_s"] == 180)
+SNOW[0] -= 180
+_os.remove(SF)
+r = sn.read()
+check("...the file disappearing after a good one -> last good, marked stale", r["ok"] and r["stale"] is True and "gone" in r["why"])
+with open(SF, "wb") as f:
+    f.write(b" " * (desk.SNAP_MAX_BYTES + 1))
+check("...an oversized file is refused (last good kept)", sn.read()["snapshot"]["seq"] == 7)
+_os.remove(SF)
+st, d = desk.answer(desk.Market(fetch=boom, demo=True, snap=desk.Snapshot(SF)), "/api/desk", {})
+check("A15: DEMO never reads the desk file", d.get("demo") is True)
+check("A16: the reader opens the file read-only and never writes it",
+      'open(self.path, "rb")' in open(desk.__file__, encoding="utf-8").read() and "SNAP_SCHEMA" in open(desk.__file__, encoding="utf-8").read())
+write_snap(snap_doc(seq=11))
+
+srv = desk.start(0, fetch=fake_fetch, dex_fetch=dex_fetch, snapshot=SF)
 port = srv.server_address[1]
 check("listens on this PC only (127.0.0.1)", srv.server_address[0] == "127.0.0.1" and port > 0)
 def get(path, method="GET"):
@@ -200,6 +286,9 @@ check("...live view starts only outside DEMO, labels LIVE vs DEMO, credits both 
 check("...a pasted address is checked as a Solana address on the page too; repeated symbols get the address in their tab",
       'id="findIn"' in page and "B58.test(a)" in page and "x.sym===t.sym).length>1" in page)
 check("...a late, older live answer never overwrites a newer one", "if(at<S.liveAt)return" in page)
+check("...desk data: polled only outside DEMO; desk tokens first (DESK), prices in SOL; missing parts say 'not provided'",
+      "loadDesk();setInterval(loadDesk,5000)" in page and '<span class="dsk">DESK</span>' in page and 'unitOf=t=>t&&t.desk?"SOL":"USD"' in page
+      and "not provided by the desk" in page and "No candles for this token" in page and "can't read the desk's data" in page and "HALTED" in page)
 st, body, _ = get("/api/info")
 check("/api/info lists the coins the server can price", st == 200 and [x["coin"] for x in json.loads(body)["coins"]] == desk.coins.ORDER)
 st, body, _ = get("/api/market?coin=SOL&tf=1h")
@@ -215,6 +304,8 @@ check("/api/dex/trending serves the trending pools", st == 200 and len(json.load
 st, body, _ = get(f"/api/dex/candles?pool={PA}&tf=1m")
 check("/api/dex/candles serves candles", st == 200 and json.loads(body)["ok"] and json.loads(body)["candles"])
 check("/api/dex/live with a bad address -> 400", get("/api/dex/live?pools=abc")[0] == 400)
+st, body, _ = get("/api/desk")
+check("/api/desk serves the desk's snapshot", st == 200 and json.loads(body)["snapshot"]["seq"] == 11)
 check("unknown address -> 404", get("/api/nothing")[0] == 404)
 srv.shutdown(); srv.server_close()
 print(f"{sum(R)}/{len(R)} passed")
