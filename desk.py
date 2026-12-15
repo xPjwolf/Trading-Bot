@@ -206,13 +206,14 @@ header{display:flex;align-items:center;gap:12px;height:52px;border-bottom:1px so
 .bal{margin-left:auto;text-align:right;line-height:1.15}.bal .k{font-size:11px;color:var(--dim)}.bal .v{font:600 18px var(--mono);font-variant-numeric:tabular-nums}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px;min-width:0}
 .ph{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:600;color:var(--dim);margin-bottom:8px}.ph .r{margin-left:auto;font-weight:400}
-.main{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:12px}
+.main{display:grid;grid-template-columns:minmax(0,1fr) 340px;grid-template-areas:"chart sig" "sub sig";align-items:start;gap:12px}
+.chartP{grid-area:chart}.sig{grid-area:sig}.sub2{grid-area:sub}
 .chartHead{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}
 .chartHead .pair{font-weight:650;font-size:16px}.chartHead .px{font:600 22px var(--mono);font-variant-numeric:tabular-nums}
 .tabs{display:flex;gap:4px}.tabs.r{margin-left:auto}
 .tabs button{background:transparent;color:var(--dim);border:1px solid var(--line);border-radius:6px;font:500 12px var(--sans);padding:3px 9px;cursor:pointer}
 .tabs button.on{background:#1F2833;color:var(--txt);border-color:#3A4656}
-.chartP{display:flex;flex-direction:column}.cwrap{position:relative;flex:1;min-height:440px;margin-top:8px}#chart{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:crosshair;touch-action:pan-y}
+.chartP{display:flex;flex-direction:column}.cwrap{position:relative;height:400px;margin-top:8px}   /* plot incl. volume: 400 px on desktop (ChatGPT #269) */#chart{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:crosshair;touch-action:pan-y}
 .legend{font-size:11px;color:var(--dim);margin-top:4px}.legend i{display:inline-block;width:10px;height:2px;vertical-align:3px;margin:0 4px 0 10px}
 #marks{position:absolute;inset:0;pointer-events:none}
 .mk{position:absolute;left:6px;height:18px;pointer-events:auto;background:#0D1117;border:1px solid #8B98A9;border-radius:4px;color:#E6EDF3;font:600 11px var(--sans);padding:0 6px;cursor:pointer;line-height:16px}
@@ -229,7 +230,7 @@ header{display:flex;align-items:center;gap:12px;height:52px;border-bottom:1px so
 .checks .row{display:grid;grid-template-columns:74px 1fr 42px;align-items:center;gap:8px;font-size:12px;margin:5px 0}
 .checks .bar{height:4px;background:#1F2833;border-radius:2px}.checks .bar i{display:block;height:100%;border-radius:2px;background:#4A5A6E}
 .checks .row.on span:first-child{color:var(--amb)}
-.sub2{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}
+.sub2{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .log{max-height:280px;overflow:auto}
 .log .e{display:grid;grid-template-columns:42px 44px 40px 1fr auto;gap:8px;padding:5px 0;border-bottom:1px solid #1F2833;font-size:12px}
 .log .e .t{color:var(--mute)}.tag{font:600 11px var(--mono)}.tag.BUY{color:var(--up)}.tag.SKIP{color:var(--mute)}.tag.SELL,.tag.STOP{color:var(--dn)}
@@ -246,7 +247,7 @@ details.logbox summary{list-style:none;cursor:pointer}details.logbox summary::-w
 .cc .spk{grid-column:4;grid-row:1/3;width:60px;height:26px;align-self:center}.cc .m{grid-column:2/4;display:flex;gap:10px;font:11px var(--mono);color:var(--dim);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden}
 .note{font-size:11px;color:var(--mute);margin-top:10px}
 @media (max-width:900px){.wrap{padding:0 10px 70px}header{margin:0 -10px 10px;padding:0 10px}
- .main,.sub2{grid-template-columns:1fr}.cwrap{min-height:300px}.chartHead .px{font-size:20px}.tabs.r{margin-left:0}
+ .main,.sub2{grid-template-columns:1fr}.main{grid-template-areas:"chart" "sig" "sub"}.cwrap{height:300px}.chartHead .px{font-size:20px}.tabs.r{margin-left:0}
  .bal .v{font-size:15px}.status .src{display:none}#wheel{height:150px}.sigGrid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
  .strip .in{display:flex}.cc{flex:0 0 76%;scroll-snap-align:start}.strip .in{scroll-snap-type:x mandatory}
  .log{max-height:none}}
@@ -277,13 +278,13 @@ details.logbox summary{list-style:none;cursor:pointer}details.logbox summary::-w
     <div class="kv" style="margin-top:8px">Scans<b id="sScans">0</b></div><div class="kv">Passed / blocked<b id="sPB">0 / 0</b></div><div class="kv">Win rate<b id="wWin">–</b></div></div>
   </div>
  </div>
-</div>
-
 <div class="sub2">
  <div class="panel"><details class="logbox" id="logbox" open><summary class="ph">Bot log <span class="demo">DEMO</span><span class="r" id="logSum">newest first</span></summary><div class="log" id="log"></div></details></div>
  <div class="panel"><div class="ph">Entries <span class="demo">DEMO</span><span class="r" id="entSum"></span></div>
   <table><thead><tr><th>Time</th><th>Coin</th><th>Bot</th><th class="n">Entry</th><th class="n">Move</th><th class="n">Result</th></tr></thead><tbody id="ent"></tbody></table></div>
 </div>
+</div>
+
 <div class="note">Prices, candles and the coin strip are market data (source and time at the top). Everything marked DEMO is an animation: not the bots' real decisions, positions or trades.</div>
 </div>
 <div class="strip"><div class="in" id="strip"></div></div>
@@ -459,11 +460,11 @@ function buildStrip(){$("strip").innerHTML=S.coins.map(c=>`<div class="cc" id="c
  $("tfs").innerHTML=["1m","5m","15m","1h"].map(t=>`<button id="tf_${t}" onclick="pickTf('${t}')">${t}</button>`).join("")}
 function drawStrip(){for(const c of S.coins){const t=S.tick[c];if(!t)continue;$("cc_"+c).className="cc"+(c===S.coin?" on":"");$("px_"+c).textContent=fmt(t.last);
  const ch=$("ch_"+c);ch.textContent=pct(t.change);ch.className="c "+(t.change>=0?"up":"dn");
- const rd=t.last>=1000?0:2;$("rg_"+c).textContent=`${fmt(t.low,rd)}–${fmt(t.high,rd)}`;$("vo_"+c).textContent="vol $"+big(t.volume);
+ const rd=t.last>=100?0:2;$("rg_"+c).textContent=`${fmt(t.low,rd)}–${fmt(t.high,rd)}`;$("vo_"+c).textContent="$"+big(t.volume);
  const det=t.balance!=null?`spread ${t.spread!=null?t.spread.toFixed(3)+"%":"–"} · bids ${t.balance.toFixed(0)}% / asks ${(100-t.balance).toFixed(0)}% (±0.5%)`:"Order book unavailable";   // never a made-up 50/50
  const k=srcKind("t:"+c),src=k==="cb"?"Coinbase":k==="stale"?"Stale Coinbase":"Synthetic prices";
  $("sr_"+c).innerHTML=k==="cb"?"Coinbase":k==="stale"?'<span class="amb">Stale</span>':'<span class="amb">Synthetic</span>';
- $("cc_"+c).title=`${c} ${fmt(t.last)} · 24h ${fmt(t.low)}–${fmt(t.high)} · vol $${big(t.volume)} · ${det} · ${src}`;if(c===S.coin)$("cdet").textContent=`${det}${k==="cb"?"":" · "+src}`;
+ $("cc_"+c).title=`${c} ${fmt(t.last)} · 24h ${fmt(t.low)}–${fmt(t.high)} · vol $${big(t.volume)} · ${det} · ${src}`;if(c===S.coin)$("cdet").textContent=`${det}${k===srcKind("c:"+chartKey())?"":" · book & 24h: "+src}`;
  spark($("sp_"+c),t.spark,t.change>=0?"#3DDC97":"#FF6B6B")}
  S.coins.forEach(c=>$("ct_"+c).className=c===S.coin?"on":"");["1m","5m","15m","1h"].forEach(t=>$("tf_"+t).className=t===S.tf?"on":"")}
 function spark(c,data,col){const[x,W,H]=fit(c);x.clearRect(0,0,W,H);if(!data||data.length<2)return;const hi=Math.max(...data),lo=Math.min(...data),r=hi-lo||1;
