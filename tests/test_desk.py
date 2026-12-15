@@ -63,6 +63,10 @@ check("...says plainly that the bots' thinking is an animation, not real decisio
 check("...overlapping entry/stop labels merge into one counted marker (lines stay at their exact price)",
       "colliding labels merge" in page and "lines`" in page)
 check("...motion stops for people who ask for reduced motion", "prefers-reduced-motion" in page)
+check("...line labels are real buttons with a spoken label, so keyboard focus or a tap shows each bot, line and price",
+      'createElement("button")' in page and "aria-label" in page and '"focus"' in page)
+check("...offline quotes are labelled 'Synthetic prices', apart from the Coinbase source and the stale warning",
+      "Synthetic prices" in page and "Coinbase · " in page and "stale" in page)
 check("...needs nothing from the internet to draw (no outside scripts)", "<script src" not in page and "cdn." not in page)
 st, body, _ = get("/api/info")
 check("/api/info lists the terminal's coins", st == 200 and [x["coin"] for x in json.loads(body)["coins"]] == desk.coins.ORDER)

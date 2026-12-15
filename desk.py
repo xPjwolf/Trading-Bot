@@ -194,7 +194,7 @@ PAGE = r"""<!DOCTYPE html>
 <style>
 :root{--bg:#0D1117;--panel:#151B23;--line:#293341;--txt:#E6EDF3;--dim:#8B98A9;--mute:#5C6878;--up:#3DDC97;--dn:#FF6B6B;--amb:#F2B84B;
 --sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;--mono:ui-monospace,"SF Mono","Cascadia Mono",Consolas,monospace}
-*{box-sizing:border-box}html,body{margin:0;background:var(--bg);color:var(--txt);font:13px/1.4 var(--sans)}
+*{box-sizing:border-box}html,body{overflow-x:hidden;margin:0;background:var(--bg);color:var(--txt);font:13px/1.4 var(--sans)}
 .num,.mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
 .up{color:var(--up)}.dn{color:var(--dn)}.amb{color:var(--amb)}.dim{color:var(--dim)}
 .wrap{max-width:1600px;margin:0 auto;padding:0 14px 64px}
@@ -214,6 +214,9 @@ header{display:flex;align-items:center;gap:12px;height:52px;border-bottom:1px so
 .tabs button.on{background:#1F2833;color:var(--txt);border-color:#3A4656}
 .chartP{display:flex;flex-direction:column}.cwrap{position:relative;flex:1;min-height:440px;margin-top:8px}#chart{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:crosshair;touch-action:pan-y}
 .legend{font-size:11px;color:var(--dim);margin-top:4px}.legend i{display:inline-block;width:10px;height:2px;vertical-align:3px;margin:0 4px 0 10px}
+#marks{position:absolute;inset:0;pointer-events:none}
+.mk{position:absolute;left:6px;height:18px;pointer-events:auto;background:#0D1117;border:1px solid #8B98A9;border-radius:4px;color:#E6EDF3;font:600 11px var(--sans);padding:0 6px;cursor:pointer;line-height:16px}
+.mk:focus-visible{outline:2px solid #E6EDF3;outline-offset:2px}
 #tip{position:absolute;display:none;background:#0D1117;border:1px solid #3A4656;border-radius:6px;padding:6px 8px;font:12px var(--mono);pointer-events:none;z-index:3;white-space:nowrap}
 .sig{display:flex;flex-direction:column;gap:10px}
 #wheel{width:100%;height:230px;display:block}
@@ -235,11 +238,11 @@ td{padding:5px 4px;border-bottom:1px solid #1F2833}td.n,th.n{text-align:right}
 details.logbox summary{list-style:none;cursor:pointer}details.logbox summary::-webkit-details-marker{display:none}
 .strip{position:fixed;left:0;right:0;bottom:0;background:#0D1117f2;border-top:1px solid var(--line);z-index:5}
 .strip .in{max-width:1600px;margin:0 auto;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));overflow-x:auto;scrollbar-width:none}
-.cc{display:grid;grid-template-columns:38px 1fr auto;grid-template-rows:auto auto;column-gap:8px;padding:6px 14px;border-right:1px solid var(--line);cursor:pointer;min-width:0}
+.cc{display:grid;grid-template-columns:38px 1fr auto 60px;grid-template-rows:auto auto;column-gap:8px;padding:6px 14px;border-right:1px solid var(--line);cursor:pointer;min-width:0}
 .cc:last-child{border-right:0}.cc.on{background:#151B23;box-shadow:inset 0 2px 0 var(--txt)}
 .cc .sym{font-weight:650;grid-row:1/3;align-self:center}.cc .p{font:600 13px var(--mono);font-variant-numeric:tabular-nums}
 .cc .c{font:500 12px var(--mono);text-align:right;font-variant-numeric:tabular-nums}
-.cc .m{grid-column:2/4;display:flex;gap:10px;font:11px var(--mono);color:var(--dim);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden}
+.cc .spk{grid-column:4;grid-row:1/3;width:60px;height:26px;align-self:center}.cc .m{grid-column:2/4;display:flex;gap:10px;font:11px var(--mono);color:var(--dim);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden}
 .note{font-size:11px;color:var(--mute);margin-top:10px}
 @media (max-width:900px){.wrap{padding:0 10px 70px}header{margin:0 -10px 10px;padding:0 10px}
  .main,.sub2{grid-template-columns:1fr}.cwrap{min-height:300px}.chartHead .px{font-size:20px}.tabs.r{margin-left:0}
@@ -256,9 +259,9 @@ details.logbox summary{list-style:none;cursor:pointer}details.logbox summary::-w
 
 <div class="main">
  <div class="panel chartP">
-  <div class="chartHead"><span class="pair" id="pair">BTC/USD</span><span class="px" id="cpx">–</span><span class="num" id="cchg"></span>
+  <div class="chartHead"><span class="pair" id="pair">BTC/USD</span><span class="px" id="cpx">–</span><span class="num" id="cchg"></span><span class="num dim" id="cdet"></span>
    <div class="tabs" id="ctabs"></div><div class="tabs r" id="tfs"></div></div>
-  <div class="cwrap"><canvas id="chart"></canvas><div id="tip"></div></div>
+  <div class="cwrap"><canvas id="chart"></canvas><div id="marks"></div><div id="tip" role="tooltip"></div></div>
   <div class="legend"><i style="background:#F2B84B"></i>EMA 9<i style="background:#8FA3FF"></i>EMA 21<i style="background:#E6EDF3;height:0;border-top:1px dashed #E6EDF3"></i>bot entry<i style="height:0;border-top:1px dashed #FF6B6B"></i>stop <span class="demo" style="margin-left:6px">DEMO</span> entries and stops</div>
  </div>
  <div class="panel sig">
@@ -321,7 +324,7 @@ async function loadTickers(){try{const d=await j("/api/tickers");if(d.ok){for(co
  catch(e){S.live.tick=false}for(const c of S.coins)if(!S.live.tick||!S.tick[c])S.tick[c]=demoTick(c);status();drawStrip()}
 function status(){const live=S.live.mkt||S.live.tick,stale=live&&Date.now()-S.updated>60000;
  $("sdot").className="sdot"+(live&&!stale?"":" amb");
- $("srcTxt").innerHTML=live?`<span class="src">Market data: </span>Coinbase · ${stale?'<span class="amb">stale, </span>':""}${hms(S.updated)}`:`<span class="src">Market data: </span><span class="amb">made-up prices</span>`}
+ $("srcTxt").innerHTML=live?`<span class="src">Market data: </span>Coinbase · ${stale?'<span class="amb">stale, </span>':""}${hms(S.updated)}`:`<span class="src">Market data: </span><span class="amb">Synthetic prices</span>`}
 function price(coin){const cs=S.candles[coin+"|"+S.tf];if(coin===S.coin&&cs)return cs[cs.length-1][4];const t=S.tick[coin];return t?t.last:DEMO_PX[coin]}
 function series(coin){return S.candles[coin+"|"+S.tf]||S.candles[coin+"|5m"]||S.candles[coin+"|1h"]||null}
 
@@ -336,10 +339,11 @@ function readings(coin){const cs=series(coin),t=S.tick[coin]||{};if(!cs||cs.leng
   [cs[cs.length-1][5]>vAvg*.8,`volume ${(cs[cs.length-1][5]/vAvg).toFixed(1)}× avg`],[(t.balance??50)>48,`bids ${(t.balance??50).toFixed(0)}% of book`],
   [pos>.03&&pos<.97,`${(pos*100).toFixed(0)}% of 24h range`],[atr<1.2,`range ${atr.toFixed(2)}% a bar`]].map(([ok,why])=>({ok:ok&&Math.random()>.08,why}))}
 
-const STEP=CALM?0:.32,LEAD=CALM?0:.25;let step=null;
+const STEP=.32,LEAD=.25;   // reduced motion keeps the same steps, shown as still states (no pulse, no frame loop)
+let step=null;
 function startScan(){const bot=BOTS[S.scans%BOTS.length];const coin=Math.random()<.5?S.coin:S.coins[Math.floor(Math.random()*4)];
  step={bot,coin,res:readings(coin),t0:performance.now(),done:false};$("vCoin").textContent=`${bot.n} → ${coin}`;
- const v=$("verdict");v.className="vtag CHECKING";v.textContent="CHECKING";$("vWho").textContent="";$("vWhy").textContent=`${bot.n} is reading ${coin}`;if(CALM)finishScan()}
+ const v=$("verdict");v.className="vtag CHECKING";v.textContent="CHECKING";$("vWho").textContent="";$("vWhy").textContent=`${bot.n} is reading ${coin}`}
 function openPos(bot,coin,px,now){const size=Math.round(bot.cash*.2);bot.pos[coin]={coin,bot:bot.n,c:bot.c,entry:px,stop:px*.994,t:now,size};S.last=bot.pos[coin]}
 function finishScan(){const{bot,coin,res}=step;step.done=true;S.scans++;res.forEach((r,i)=>S.checkStats[i][r.ok?0:1]++);
  const passed=res.filter(r=>r.ok).length,px=price(coin),now=Date.now(),open=bot.pos[coin];let act,why,pnl=null;
@@ -376,15 +380,16 @@ function drawWheel(now){const[x,W,H]=fit($("wheel"));x.clearRect(0,0,W,H);const 
   x.fillStyle=on?"#E6EDF3":"#8B98A9";x.font=`${on?600:400} 10px system-ui,sans-serif`;x.textAlign=px<cx-4?"right":px>cx+4?"left":"center";x.textBaseline="middle";
   x.fillText(b.n,px+(px<cx-4?-12:px>cx+4?12:0),py+(Math.abs(px-cx)<4?(py<cy?-14:14):0))});
  CHECKS.forEach((c,i)=>{const a=-Math.PI/2+i/CHECKS.length*Math.PI*2,r=R*.55,px=cx+Math.cos(a)*r,py=cy+Math.sin(a)*r;
-  let col="#3A4656",rad=5;if(s){const t0=LEAD+i*STEP;if(done||el>t0+STEP)col=s.res[i].ok?"#3DDC97":"#FF6B6B";else if(el>=t0){col="#F2B84B";rad=5+1.5*Math.sin((el-t0)/STEP*Math.PI)}}
+  let col="#3A4656",rad=5;if(s){const t0=LEAD+i*STEP;if(done||el>t0+STEP)col=s.res[i].ok?"#3DDC97":"#FF6B6B";else if(el>=t0){col="#F2B84B";rad=CALM?6.5:5+1.5*Math.sin((el-t0)/STEP*Math.PI)}}
   x.fillStyle=col;x.beginPath();x.arc(px,py,rad,0,7);x.fill()});
  x.fillStyle="#E6EDF3";x.font="600 14px ui-monospace,monospace";x.textAlign="center";x.textBaseline="middle";x.fillText(s?s.coin:"",cx,cy-6);
- x.fillStyle=done?"#8B98A9":"#F2B84B";x.font="10px system-ui,sans-serif";const ai=Math.min(CHECKS.length-1,Math.floor(Math.max(0,el-LEAD)/(STEP||1)));
- x.fillText(!s?"":done?"decided":CHECKS[ai].toLowerCase(),cx,cy+10)}
+ const act=done&&S.log[0]?S.log[0].act:"";x.fillStyle=!done?"#F2B84B":act==="BUY"?"#3DDC97":act==="SELL"||act==="STOP"?"#FF6B6B":"#8B98A9";x.font=`${done?600:400} 10px system-ui,sans-serif`;const ai=Math.min(CHECKS.length-1,Math.floor(Math.max(0,el-LEAD)/(STEP||1)));
+ x.fillText(!s?"":done?act:CHECKS[ai].toLowerCase(),cx,cy+10)}
 
 // ---------- chart: lines stay at their exact price; colliding labels merge into one counted marker
 function drawChart(){const cv=$("chart"),cs=series(S.coin);if(!cs)return;const[x,W,H]=fit(cv);x.clearRect(0,0,W,H);S.markers=[];
- const pad=W<500?68:72,n=Math.min(cs.length,Math.max(40,Math.floor((W-pad)/(W<500?5:7)))),d=cs.slice(-n),ch=H*.8,vh=H*.13;
+ x.font="11px ui-monospace,monospace";const pw=Math.max(...cs.slice(-300).flatMap(r=>[x.measureText(fmt(r[2])).width,x.measureText(fmt(r[3])).width]));
+ const pad=Math.ceil(pw)+14,n=Math.min(cs.length,Math.max(40,Math.floor((W-pad)/(W<500?5:7)))),d=cs.slice(-n),ch=H*.8,vh=H*.13;
  const cl=cs.map(r=>r[4]),e9=ema(cl,9).slice(-n),e21=ema(cl,21).slice(-n),opens=BOTS.map(b=>b.pos[S.coin]).filter(Boolean);
  let hi=Math.max(...d.map(r=>r[2]),...opens.map(p=>p.entry)),lo=Math.min(...d.map(r=>r[3]),...opens.map(p=>p.stop));const m=(hi-lo)*.06||1;hi+=m;lo-=m;
  const Y=v=>6+(hi-v)/(hi-lo)*(ch-6),bw=(W-pad)/n,X=i=>i*bw+bw/2,vmax=Math.max(...d.map(r=>r[5]))||1;
@@ -399,12 +404,7 @@ function drawChart(){const cv=$("chart"),cs=series(S.coin);if(!cs)return;const[x
  for(const l of lines){x.setLineDash(l.kind==="entry"?[4,4]:[2,4]);x.strokeStyle=l.kind==="entry"?l.c:"#FF6B6B99";x.beginPath();x.moveTo(0,l.y);x.lineTo(W-pad,l.y);x.stroke()}x.setLineDash([]);
  // labels: group anything closer than 16px, one marker per group
  lines.sort((a,b)=>a.y-b.y);const groups=[];for(const l of lines){const g=groups[groups.length-1];if(g&&l.y-g[g.length-1].y<16)g.push(l);else groups.push([l])}
- x.font="600 11px system-ui,sans-serif";
- for(const g of groups){const y=g.reduce((a,l)=>a+l.y,0)/g.length,one=g.length===1,l0=g[0];
-  const txt=one?(l0.kind==="entry"?`${l0.bot} entry`:`${l0.bot} stop`):`${g.length} lines`;const w=x.measureText(txt).width+12;
-  x.fillStyle="#0D1117";x.strokeStyle=one?(l0.kind==="entry"?l0.c:"#FF6B6B"):"#8B98A9";x.beginPath();x.roundRect(6,y-9,w,18,4);x.fill();x.stroke();
-  x.fillStyle=one?(l0.kind==="entry"?l0.c:"#FF6B6B"):"#E6EDF3";x.textAlign="left";x.fillText(txt,12,y+.5);
-  S.markers.push({x:6,y:y-9,w,h:18,items:g})}
+ placeMarks(groups.map(g=>({y:g.reduce((a,l)=>a+l.y,0)/g.length,items:g})));
  // buy / exit tags on the candles (DEMO)
  const t0=d[0][0]*1000,sec=d.length>1?(d[1][0]-d[0][0])*1000:3e5,idx=t=>Math.min(n-1,Math.max(0,Math.round((t-t0)/sec)));
  const tri=(i,v,c,below)=>{const px=X(i),py=Y(v)+(below?7:-7);x.fillStyle=c;x.beginPath();x.moveTo(px,py);x.lineTo(px-4,py+(below?7:-7));x.lineTo(px+4,py+(below?7:-7));x.fill()};
@@ -414,37 +414,54 @@ function drawChart(){const cv=$("chart"),cs=series(S.coin);if(!cs)return;const[x
  const last=d[d.length-1][4],ly=Y(last),up=last>=d[d.length-1][1];x.fillStyle=up?"#3DDC97":"#FF6B6B";x.fillRect(W-pad+1,ly-9,pad-2,18);
  x.fillStyle="#0D1117";x.font="600 11px ui-monospace,monospace";x.textAlign="left";x.fillText(fmt(last),W-pad+5,ly+.5);
  x.fillStyle="#5C6878";x.font="11px ui-monospace,monospace";x.textAlign="center";const every=Math.ceil(n/(W<500?4:7));for(let i=every;i<n;i+=every)x.fillText(hhmm(d[i][0]*1000),X(i),H-6);
- if(S.hover&&S.hover.x<W-pad&&!S.hover.marker){const i=Math.max(0,Math.min(n-1,Math.floor(S.hover.x/bw))),r=d[i];x.strokeStyle="#ffffff26";x.beginPath();x.moveTo(X(i),0);x.lineTo(X(i),H-18);x.stroke();
+ if(S.hover&&S.hover.x<W-pad){const i=Math.max(0,Math.min(n-1,Math.floor(S.hover.x/bw))),r=d[i];x.strokeStyle="#ffffff26";x.beginPath();x.moveTo(X(i),0);x.lineTo(X(i),H-18);x.stroke();
   x.textAlign="right";x.fillStyle="#8B98A9";x.fillText(`${hhmm(r[0]*1000)}  O ${fmt(r[1])}  H ${fmt(r[2])}  L ${fmt(r[3])}  C ${fmt(r[4])}`,W-pad-6,12)}
  const t=S.tick[S.coin];$("pair").textContent=S.coin+"/USD";$("cpx").textContent=fmt(last);
  const cg=$("cchg");if(t){cg.textContent=pct(t.change)+" 24h";cg.className="num "+(t.change>=0?"up":"dn")}}
-function showTip(px,py){const m=S.markers.find(m=>px>=m.x&&px<=m.x+m.w&&py>=m.y&&py<=m.y+m.h),tip=$("tip");if(!m){tip.style.display="none";return false}
- tip.innerHTML=m.items.map(l=>`<div><span style="color:${l.kind==="entry"?l.c:"#FF6B6B"}">${l.bot}</span> ${l.kind} <b>${fmt(l.price)}</b></div>`).join("")+'<div class="dim" style="font-size:10px;margin-top:2px">DEMO</div>';
- tip.style.display="block";tip.style.left=(m.x+m.w+6)+"px";tip.style.top=(m.y+8)+"px";return true}
+// each label (or merged group) is a real button: focus, tap, click or hover lists bot, line type and price
+function lineTxt(l){return`${l.bot} ${l.kind}`}
+function placeMarks(gs){const box=$("marks"),keep=new Set();S.markers=gs;
+ for(const g of gs){const key=g.items.map(l=>l.bot+l.kind).join("|");keep.add(key);let b=[...box.children].find(e=>e.dataset.key===key);
+  if(!b){b=document.createElement("button");b.className="mk";b.dataset.key=key;b.type="button";
+   ["focus","mouseenter","click"].forEach(ev=>b.addEventListener(ev,()=>showTip(b)));["blur","mouseleave"].forEach(ev=>b.addEventListener(ev,()=>{if(document.activeElement!==b)hideTip()}));box.appendChild(b)}
+  const one=g.items.length===1,l0=g.items[0],col=one?(l0.kind==="entry"?l0.c:"#FF6B6B"):"#8B98A9";
+  b.textContent=one?lineTxt(l0):`${g.items.length} lines`;b.style.top=(g.y-9)+"px";b.style.borderColor=col;b.style.color=one?col:"#E6EDF3";b._items=g.items;
+  b.setAttribute("aria-label",(one?"":g.items.length+" lines: ")+g.items.map(l=>`${lineTxt(l)} ${fmt(l.price)}`).join(", ")+" (demo)")}
+ for(const e of [...box.children])if(!keep.has(e.dataset.key))box.removeChild(e);
+ const open=document.activeElement&&document.activeElement.parentNode===box?document.activeElement:null;if(open)showTip(open)}
+function showTip(b){const tip=$("tip"),wrap=b.parentNode.parentNode;
+ tip.innerHTML=b._items.map(l=>`<div><span style="color:${l.kind==="entry"?l.c:"#FF6B6B"}">${l.bot}</span> ${l.kind} <b>${fmt(l.price)}</b></div>`).join("")+'<div class="dim" style="font-size:10px;margin-top:2px">DEMO</div>';
+ tip.style.display="block";const top=b.offsetTop,maxTop=wrap.clientHeight-tip.offsetHeight-4;
+ tip.style.left=(b.offsetLeft+b.offsetWidth+6)+"px";tip.style.top=Math.max(4,Math.min(top,maxTop))+"px"}
+function hideTip(){$("tip").style.display="none"}
 const cv=$("chart");
-cv.addEventListener("mousemove",e=>{const mk=showTip(e.offsetX,e.offsetY);S.hover={x:e.offsetX,marker:mk};drawChart()});
-cv.addEventListener("mouseleave",()=>{S.hover=null;$("tip").style.display="none";drawChart()});
-cv.addEventListener("click",e=>showTip(e.offsetX,e.offsetY));
+cv.addEventListener("mousemove",e=>{S.hover={x:e.offsetX};drawChart()});
+cv.addEventListener("mouseleave",()=>{S.hover=null;drawChart()});
 
 // ---------- coin strip
-function buildStrip(){$("strip").innerHTML=S.coins.map(c=>`<div class="cc" id="cc_${c}" onclick="pick('${c}')"><span class="sym">${c}</span><span class="p" id="px_${c}">–</span><span class="c" id="ch_${c}"></span>
- <div class="m"><span id="rg_${c}"></span><span id="vo_${c}"></span><span id="sd_${c}"></span><span id="bl_${c}"></span></div></div>`).join("");
+function buildStrip(){$("strip").innerHTML=S.coins.map(c=>`<div class="cc" id="cc_${c}" onclick="pick('${c}')"><span class="sym">${c}</span><span class="p" id="px_${c}">–</span><span class="c" id="ch_${c}"></span><canvas class="spk" id="sp_${c}"></canvas>
+ <div class="m"><span id="rg_${c}"></span><span id="vo_${c}"></span></div></div>`).join("");
  $("ctabs").innerHTML=S.coins.map(c=>`<button id="ct_${c}" onclick="pick('${c}')">${c}</button>`).join("");
  $("tfs").innerHTML=["1m","5m","15m","1h"].map(t=>`<button id="tf_${t}" onclick="pickTf('${t}')">${t}</button>`).join("")}
 function drawStrip(){for(const c of S.coins){const t=S.tick[c];if(!t)continue;$("cc_"+c).className="cc"+(c===S.coin?" on":"");$("px_"+c).textContent=fmt(t.last);
  const ch=$("ch_"+c);ch.textContent=pct(t.change);ch.className="c "+(t.change>=0?"up":"dn");
  const rd=t.last>=1000?0:2;$("rg_"+c).textContent=`${fmt(t.low,rd)}–${fmt(t.high,rd)}`;$("vo_"+c).textContent="vol $"+big(t.volume);
- $("sd_"+c).textContent=t.spread!=null?`spr ${t.spread.toFixed(2)}%`:"";$("bl_"+c).textContent=`bids ${(t.balance??50).toFixed(0)}%`}
+ const det=`spread ${t.spread!=null?t.spread.toFixed(3)+"%":"–"} · bids ${(t.balance??50).toFixed(0)}% / asks ${(100-(t.balance??50)).toFixed(0)}% (±0.5%)`;
+ $("cc_"+c).title=`${c} ${fmt(t.last)} · 24h ${fmt(t.low)}–${fmt(t.high)} · vol $${big(t.volume)} · ${det}`;if(c===S.coin)$("cdet").textContent=det;
+ spark($("sp_"+c),t.spark,t.change>=0?"#3DDC97":"#FF6B6B")}
  S.coins.forEach(c=>$("ct_"+c).className=c===S.coin?"on":"");["1m","5m","15m","1h"].forEach(t=>$("tf_"+t).className=t===S.tf?"on":"")}
+function spark(c,data,col){const[x,W,H]=fit(c);x.clearRect(0,0,W,H);if(!data||data.length<2)return;const hi=Math.max(...data),lo=Math.min(...data),r=hi-lo||1;
+ x.strokeStyle=col;x.lineWidth=1.3;x.beginPath();data.forEach((v,i)=>{const px=i/(data.length-1)*W,py=2+(hi-v)/r*(H-4);i?x.lineTo(px,py):x.moveTo(px,py)});x.stroke()}
 function pick(c){S.coin=c;drawStrip();loadMarket()}function pickTf(t){S.tf=t;drawStrip();loadMarket()}
 
-// ?stack=N : test view with N bots entered at (almost) the same price on the shown coin (made-up, DEMO)
-function stackTest(nb){const px=price(S.coin),now=Date.now()-6e5;for(let i=0;i<nb;i++)openPos(BOTS[i],S.coin,px*(1+i*.00004),now)}
+// ?stack=N[&edge=top|bottom] : test view with N bots entered at (almost) the same price on the shown coin (made-up, DEMO)
+function stackTest(nb,edge){const cs=series(S.coin).slice(-120),now=Date.now()-6e5;
+ const px=edge==="top"?Math.max(...cs.map(r=>r[2])):edge==="bottom"?Math.min(...cs.map(r=>r[3])):price(S.coin);for(let i=0;i<nb;i++)openPos(BOTS[i],S.coin,px*(1+i*.00004),now)}
 
-function loop(now){drawWheel(now);if(step&&!step.done&&(now-step.t0)/1000>LEAD+CHECKS.length*STEP+.3)finishScan();if(step&&!step.done)renderSide();if(!CALM)requestAnimationFrame(loop)}
+function loop(now){drawWheel(now);if(step&&!step.done&&(now-step.t0)/1000>LEAD+CHECKS.length*STEP+.3)finishScan();if(step&&!step.done)renderSide();CALM?setTimeout(()=>requestAnimationFrame(loop),STEP*1000/2):requestAnimationFrame(loop)}
 async function boot(){buildStrip();if(matchMedia("(max-width:900px)").matches)$("logbox").open=false;
  for(const c of S.coins)S.candles[c+"|1h"]=S.candles[c+"|1h"]||demoCandles(c,"1h");
- await Promise.all([loadMarket(),loadTickers()]);if(P.get("stack"))stackTest(Math.min(8,+P.get("stack")||4));
+ await Promise.all([loadMarket(),loadTickers()]);if(P.get("stack"))stackTest(Math.min(8,+P.get("stack")||4),P.get("edge"));
  renderSide();startScan();requestAnimationFrame(loop);
  setInterval(()=>{if(!step||step.done)startScan()},3200);setInterval(loadMarket,15000);setInterval(loadTickers,10000);
  setInterval(()=>{if(!S.live.mkt&&!S.live.tick){wiggle();drawChart();drawStrip()}status();renderSide()},2000)}
