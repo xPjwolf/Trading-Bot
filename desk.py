@@ -9,17 +9,26 @@ CASHOUT, ALARM, SHADOW, ECHO, CHIEF), the desk's workflow steps, a memecoin cand
 take-profit tiers and trailing exit, a desk log, paper entries, and a strip of tracked tokens (each with its
 Solana token address, so tickers can't collide). Market Mode at the top is BTC and SOL from Coinbase's public prices.
 
+Live market charts (normal view): Solana pools trending on GeckoTerminal, 1m/5m candle history from GeckoTerminal and
+the live price from DexScreener moving the newest candle, in USD. Paste a token or pool address to chart any Solana
+pool. Both APIs are free and keyless; answers are cached and each API has a per-minute budget (stale answers are
+shown marked, never invented).
+
 View only, on purpose:
-- The Memecoin Desk shares no data with this page yet. Until it does, the normal view shows "Waiting for Memecoin
-  Desk data" and simulates nothing. Wiring in the desk's real data needs Grok and Parker's approval.
-- The DEMO view's tokens, addresses, prices, decisions and paper trades are all made up and labelled DEMO.
-- It reads only Coinbase's public BTC/SOL prices (no keys, no account), writes no files, never touches data/, the
-  paper accounts or any bot, listens on this PC only (127.0.0.1) and answers GET requests only.
+- The Memecoin Desk shares no data with this page yet, so the desk panels (wheel, log, paper entries, P&L) stay
+  empty and nothing is simulated. Wiring in the desk's real data needs Grok and Parker's approval.
+- The DEMO view's tokens, addresses, prices, decisions and paper trades are all made up and labelled DEMO. DEMO
+  makes no outside requests at all.
+- It reads only public market data (Coinbase BTC/SOL, GeckoTerminal, DexScreener; no keys, no account), writes no
+  files, never touches data/, the paper accounts or any bot, listens on this PC only (127.0.0.1) and answers GET
+  requests only. Only valid Solana addresses are ever put into an outside URL.
 """
 import argparse
 import json
+import re
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -43,10 +52,11 @@ class Market:
     """Fetches Coinbase's public candles, 24h stats and order book, reusing each answer for a few seconds so the
     page can refresh often without pestering the exchange. fetch(url) -> parsed JSON; tests replace it."""
 
-    def __init__(self, fetch=None, demo=False):
+    def __init__(self, fetch=None, demo=False, dex=None):
         self.fetch = fetch or self._fetch
         self.demo = demo
         self._cache, self._lock = {}, threading.Lock()
+        self.dex = dex or Dex()
 
     @staticmethod
     def _fetch(url):
@@ -102,6 +112,189 @@ class Market:
         return out
 
 
+# ---------------------------------------------------------------- live Solana pool charts (free, keyless, read only)
+GT = "https://api.geckoterminal.com/api/v2"       # GeckoTerminal: candle history and trending pools (free, no key)
+DS = "https://api.dexscreener.com"                 # DexScreener: the live price that moves the newest candle (free)
+GT_ACCEPT = "application/json;version=20230302"    # GeckoTerminal asks callers to pin the API version
+DEX_TTL = {"trending": 300, "1m": 60, "5m": 120, "live": 4, "find": 600}   # seconds an answer is reused
+GT_PER_MIN, DS_PER_MIN = 6, 60                     # stay well under the free limits (GeckoTerminal: 5-30/min)
+DEX_TF = {"1m": 1, "5m": 5}                        # GeckoTerminal minute candles, aggregate 1 or 5
+MAX_POOLS = 10
+B58 = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")  # a Solana address; anything else is refused before any fetch
+
+
+def is_address(s):
+    return isinstance(s, str) and bool(B58.match(s))
+
+
+class Busy(Exception):
+    """A free API's per-minute budget is used up (or it said 429) and nothing is cached yet."""
+
+
+def _num(v):
+    try:
+        f = float(v)
+        return f if f == f else None               # NaN -> None
+    except (TypeError, ValueError):
+        return None
+
+
+class Dex:
+    """Live charts for Solana pools from two free public APIs, with no keys and no account:
+    GeckoTerminal for 1m/5m candle history and trending pools, DexScreener for the live price.
+    Every answer is cached and each API has a per-minute budget; when the budget is used up the last answer is
+    served marked stale. Only valid Solana addresses are ever put in a URL. fetch(url, headers) -> parsed JSON."""
+
+    def __init__(self, fetch=None, clock=time.time):
+        self.fetch = fetch or self._fetch
+        self.clock = clock
+        self._cache, self._calls, self._lock = {}, {"gt": [], "ds": []}, threading.Lock()
+        self._blocked = {"gt": 0.0, "ds": 0.0}
+
+    @staticmethod
+    def _fetch(url, headers):
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **headers})
+        try:
+            with urllib.request.urlopen(req, timeout=8) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                raise Busy("429") from e
+            raise
+
+    def _get(self, api, ttl_key, url):
+        """(data, fetched_at, stale). Fresh cache first; then the API if its budget allows; then stale cache."""
+        now = self.clock()
+        with self._lock:
+            hit = self._cache.get(url)
+            if hit and now - hit[0] < DEX_TTL[ttl_key]:
+                return hit[1], hit[0], False
+            calls = self._calls[api] = [t for t in self._calls[api] if now - t < 60]
+            ok = now >= self._blocked[api] and len(calls) < (GT_PER_MIN if api == "gt" else DS_PER_MIN)
+            if ok:
+                calls.append(now)
+        if not ok:
+            if hit:
+                return hit[1], hit[0], True
+            raise Busy(api)
+        try:
+            data = self.fetch(url, {"Accept": GT_ACCEPT} if api == "gt" else {"Accept": "application/json"})
+        except Busy:
+            with self._lock:
+                self._blocked[api] = now + 60      # back off for a minute after a 429
+            if hit:
+                return hit[1], hit[0], True
+            raise
+        except Exception:                          # noqa: BLE001
+            if hit:
+                return hit[1], hit[0], True
+            raise
+        with self._lock:
+            self._cache[url] = (now, data)
+        return data, now, False
+
+    def trending(self):
+        """Up to 10 trending Solana pools: pool and token addresses, symbol, USD price, liquidity, FDV, changes."""
+        d, at, stale = self._get("gt", "trending", f"{GT}/networks/solana/trending_pools?include=base_token&page=1")
+        names = {i.get("id"): (i.get("attributes") or {}) for i in d.get("included") or []}
+        out = []
+        for p in d.get("data") or []:
+            a = p.get("attributes") or {}
+            rel = ((p.get("relationships") or {}).get("base_token") or {}).get("data") or {}
+            mint = str(rel.get("id", "")).split("_", 1)[-1]
+            pool = a.get("address")
+            if not (is_address(mint) and is_address(pool)):
+                continue
+            tok = names.get(rel.get("id"), {})
+            chg, vol = a.get("price_change_percentage") or {}, a.get("volume_usd") or {}
+            out.append(dict(pool=pool, mint=mint, symbol=str(tok.get("symbol") or str(a.get("name", "?")).split(" / ")[0])[:16],
+                            name=str(tok.get("name") or a.get("name") or "")[:40], price_usd=_num(a.get("base_token_price_usd")),
+                            liq_usd=_num(a.get("reserve_in_usd")), fdv_usd=_num(a.get("fdv_usd")), mcap_usd=_num(a.get("market_cap_usd")),
+                            chg_h1=_num(chg.get("h1")), chg_h24=_num(chg.get("h24")), vol_h24=_num(vol.get("h24"))))
+            if len(out) >= MAX_POOLS:
+                break
+        return dict(pools=out, as_of=int(at), stale=stale, source="GeckoTerminal")
+
+    def candles(self, pool, tf):
+        """Oldest-first [time_s, open, high, low, close, volume_usd] in USD for one pool's base token."""
+        d, at, stale = self._get("gt", tf, f"{GT}/networks/solana/pools/{pool}/ohlcv/minute"
+                                           f"?aggregate={DEX_TF[tf]}&limit=300&currency=usd&token=base")
+        rows = ((d.get("data") or {}).get("attributes") or {}).get("ohlcv_list") or []
+        seen = {}
+        for r in rows:
+            if isinstance(r, list) and len(r) >= 6:
+                v = [_num(x) for x in r[:6]]
+                if None not in v and v[0] > 0:
+                    seen[int(v[0])] = [int(v[0])] + v[1:]      # duplicates: the last one wins
+        out = [seen[k] for k in sorted(seen) if k <= at + 60]  # oldest first, nothing from the future
+        return dict(pool=pool, tf=tf, candles=out, as_of=int(at), stale=stale, source="GeckoTerminal", unit="USD")
+
+    @staticmethod
+    def _pair(p):
+        b, liq, vol, chg = p.get("baseToken") or {}, p.get("liquidity") or {}, p.get("volume") or {}, p.get("priceChange") or {}
+        return dict(pool=p.get("pairAddress"), mint=b.get("address"), symbol=str(b.get("symbol") or "?")[:16],
+                    name=str(b.get("name") or "")[:40], dex=str(p.get("dexId") or "")[:20],
+                    price_usd=_num(p.get("priceUsd")), price_sol=_num(p.get("priceNative")),
+                    liq_usd=_num(liq.get("usd")), fdv_usd=_num(p.get("fdv")), mcap_usd=_num(p.get("marketCap")),
+                    vol_h24=_num(vol.get("h24")), chg_h1=_num(chg.get("h1")), chg_h24=_num(chg.get("h24")))
+
+    def live(self, pools):
+        """The latest DexScreener price for up to 10 pools, keyed by pool address."""
+        d, at, stale = self._get("ds", "live", f"{DS}/latest/dex/pairs/solana/{','.join(sorted(pools))}")
+        got = d.get("pairs") or ([d["pair"]] if d.get("pair") else [])
+        out = {}
+        for p in got:
+            x = self._pair(p)
+            if x["pool"] in pools and is_address(x["mint"] or ""):
+                out[x["pool"]] = x
+        return dict(live=out, as_of=int(at), stale=stale, source="DexScreener")
+
+    def find(self, address):
+        """A pasted address -> its most liquid Solana pool (a token address), or that pool (a pool address)."""
+        d, at, _ = self._get("ds", "find", f"{DS}/token-pairs/v1/solana/{address}")
+        pairs = [self._pair(p) for p in (d if isinstance(d, list) else []) if p.get("chainId", "solana") == "solana"]
+        pairs = [p for p in pairs if p["mint"] == address and is_address(p["pool"] or "")]
+        if not pairs:
+            d, at, _ = self._get("ds", "find", f"{DS}/latest/dex/pairs/solana/{address}")
+            got = d.get("pairs") or ([d["pair"]] if d.get("pair") else [])
+            pairs = [self._pair(p) for p in got]
+            pairs = [p for p in pairs if p["pool"] == address and is_address(p["mint"] or "")]
+        if not pairs:
+            return None
+        best = max(pairs, key=lambda p: p["liq_usd"] or 0)
+        return dict(best, as_of=int(at), source="DexScreener")
+
+
+def answer_dex(dex, demo, path, query):
+    """(status, dict) for the /api/dex/... addresses. DEMO never calls out."""
+    if demo:
+        return 200, dict(ok=False, demo=True)
+    try:
+        if path == "/api/dex/trending":
+            return 200, dict(ok=True, **dex.trending())
+        if path == "/api/dex/candles":
+            pool, tf = query.get("pool", ""), query.get("tf", "1m")
+            if not is_address(pool) or tf not in DEX_TF:
+                return 400, dict(ok=False, error="bad pool address or timeframe")
+            return 200, dict(ok=True, **dex.candles(pool, tf))
+        if path == "/api/dex/live":
+            pools = [p for p in query.get("pools", "").split(",") if p]
+            if not pools or len(pools) > MAX_POOLS or not all(is_address(p) for p in pools):
+                return 400, dict(ok=False, error="give 1 to 10 pool addresses")
+            return 200, dict(ok=True, **dex.live(pools))
+        if path == "/api/dex/find":
+            a = query.get("address", "").strip()
+            if not is_address(a):
+                return 400, dict(ok=False, error="not a Solana address")
+            hit = dex.find(a)
+            return 200, (dict(ok=True, **hit) if hit else dict(ok=False, error="no Solana pool found for that address"))
+    except Busy:
+        return 200, dict(ok=False, error="busy", detail="free data limit reached; retrying shortly")
+    except Exception as e:                         # noqa: BLE001
+        return 200, dict(ok=False, error=type(e).__name__)
+    return 404, dict(ok=False, error="not found")
+
+
 def answer(market, path, query):
     """(status, dict) for a GET address. Any failure to reach the exchange is a normal answer with ok=False, so the
     page switches that part to made-up data instead of breaking."""
@@ -118,6 +311,8 @@ def answer(market, path, query):
             return 200, dict(ok=True, coin=coin, tf=tf, candles=market.candles(coin, tf))
         except Exception as e:                     # noqa: BLE001
             return 200, dict(ok=False, error=f"{type(e).__name__}")
+    if path.startswith("/api/dex/"):
+        return answer_dex(market.dex, market.demo, path, query)
     if path == "/api/tickers":
         if market.demo:
             return 200, dict(ok=False, demo=True)
@@ -163,9 +358,9 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-def start(port=PORT, demo=False, fetch=None):
+def start(port=PORT, demo=False, fetch=None, dex_fetch=None):
     """Start the desk server on 127.0.0.1 in a background thread and return it (port 0 = any free port)."""
-    handler = type("DeskHandler", (Handler,), {"market": Market(fetch=fetch, demo=demo)})
+    handler = type("DeskHandler", (Handler,), {"market": Market(fetch=fetch, demo=demo, dex=Dex(fetch=dex_fetch))})
     srv = ThreadingHTTPServer(("127.0.0.1", port), handler)
     threading.Thread(target=srv.serve_forever, daemon=True, name="desk").start()
     return srv
@@ -257,7 +452,10 @@ details.logbox summary{list-style:none;cursor:pointer}details.logbox summary::-w
 .cc .c{font:500 12px var(--mono);text-align:right;font-variant-numeric:tabular-nums}
 .cc .spk{grid-column:3;grid-row:1/3;width:60px;height:26px;align-self:center}
 .cc .m{grid-column:1/3;display:flex;gap:10px;font:11px var(--mono);color:var(--dim);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden}
-.note{font-size:11px;color:var(--mute);margin-top:10px}
+.note{font-size:11px;color:var(--mute);margin-top:10px}.note a{color:var(--dim)}
+.find{display:flex;gap:6px;align-items:center;margin-top:8px;flex-wrap:wrap}.find input{flex:1 1 260px;min-width:0;background:#0D1117;color:var(--txt);border:1px solid var(--line);border-radius:6px;font:12px var(--mono);padding:5px 8px}
+.find button{background:#1F2833;color:var(--txt);border:1px solid #3A4656;border-radius:6px;font:500 12px var(--sans);padding:4px 10px;cursor:pointer}.find .msg{font-size:12px;color:var(--dim)}
+.live{font:600 10px var(--sans);letter-spacing:.6px;color:var(--up)}
 @media (max-width:900px){.wrap{padding:0 10px 70px}header{margin:0 -10px 10px;padding:0 10px;gap:8px}
  .main,.sub2{grid-template-columns:1fr}.main{grid-template-areas:"chart" "sig" "sub"}.cwrap{height:300px}.chartHead .px{font-size:20px}.tabs.r{margin-left:0}
  .bal .v{font-size:15px}.status .src{display:none}.brand small{display:none}#wheel{height:170px}.cc{flex:0 0 78%;scroll-snap-align:start}.strip .in{scroll-snap-type:x mandatory}.log{max-height:none}}
@@ -272,8 +470,9 @@ details.logbox summary{list-style:none;cursor:pointer}details.logbox summary::-w
  <div class="panel chartP">
   <div class="chartHead"><span class="pair" id="pair">No token</span><span class="mint" id="mint"></span><span class="px" id="cpx"></span><span class="num" id="cchg"></span><span class="srcl dim" id="csrc"></span>
    <div class="tabs" id="ttabs"></div><div class="tabs r" id="tfs"></div></div>
+  <form class="find" id="find" hidden autocomplete="off"><input id="findIn" aria-label="Solana token or pool address" placeholder="Paste a Solana token or pool address" spellcheck="false"><button type="submit">Show chart</button><span class="msg" id="findMsg" role="status"></span></form>
   <div class="cwrap"><canvas id="chart"></canvas><div id="marks"></div><div id="tip" role="tooltip"></div>
-   <div class="wait" id="wait"><b>Waiting for Memecoin Desk data</b><span>Charts appear when Grok's Memecoin Desk shares the tokens it tracks.</span><span class="mute">Nothing is simulated in this view. Open the <a href="?demo=1" style="color:var(--dim)">DEMO view</a> to preview with made-up tokens.</span></div></div>
+   <div class="wait" id="wait"><b id="waitT">Waiting for Memecoin Desk data</b><span id="waitS">Charts appear when Grok's Memecoin Desk shares the tokens it tracks.</span><span class="mute">Nothing is simulated in this view. Open the <a href="?demo=1" style="color:var(--dim)">DEMO view</a> to preview with made-up tokens.</span></div></div>
   <div class="legend" id="legend"><i style="border-color:#F2B84B"></i>EMA 9<i style="border-color:#8FA3FF"></i>EMA 21<i style="border-color:#E6EDF3;border-top-style:dashed"></i>paper entry<i style="border-color:#3DDC97;border-top-style:dotted"></i>take-profit tiers<i style="border-color:#F2B84B;border-top-style:dashed"></i>trailing exit</div>
  </div>
  <div class="panel sig">
@@ -308,13 +507,14 @@ const BOT=Object.fromEntries(BOTS.map(b=>[b.n,b]));
 const STEPS=[{n:"Discover",a:"HOUND",built:1},{n:"AI-name block",a:"LEAD"},{n:"$20K cap floor",a:"LEAD"},{n:"Safety check",a:"VAULT",built:1},
  {n:"Social check (> $1.5M)",a:"ECHO"},{n:"$20K–$100K band",a:"LEAD"},{n:"Watch, then confirm",a:"LEAD"},{n:"Paper entry 0.1 SOL",a:"FLASH",built:1}];
 const TIERS=[25,60,120],TRAIL_ARM=25,TRAIL=20,SIZE=0.1,MAX_OPEN=3;
-const S={demo:false,tokens:[],sel:null,tf:"1m",candles:{},mm:{},mmSrc:{},log:[],open:[],closed:[],admit:0,reject:0,markers:[],hover:null};
+const S={liveAt:0,liveStale:false,liveErr:"",chartErr:{},candAt:{},demo:false,tokens:[],sel:null,tf:"1m",candles:{},mm:{},mmSrc:{},log:[],open:[],closed:[],admit:0,reject:0,markers:[],hover:null};
 const fmt=(v,d)=>{if(v==null||isNaN(v))return"–";return v.toLocaleString("en-US",{minimumFractionDigits:d,maximumFractionDigits:d})};
 const fp=v=>{if(v==null||isNaN(v))return"–";if(v>=1)return fmt(v,2);const z=Math.max(0,-Math.floor(Math.log10(v))-1);return v.toFixed(Math.min(z+4,12))};   // tiny memecoin prices
 const usdK=v=>v>=1e6?"$"+(v/1e6).toFixed(2)+"M":v>=1e3?"$"+(v/1e3).toFixed(1)+"K":"$"+fmt(v,0);
 const sol=v=>(v>=0?"+":"−")+Math.abs(v).toFixed(4)+" SOL";const pct=v=>(v>=0?"+":"−")+Math.abs(v).toFixed(1)+"%";
 const hhmm=t=>new Date(t).toTimeString().slice(0,5),hms=t=>new Date(t).toTimeString().slice(0,8);
 const shortMint=m=>m.slice(0,4)+"…"+m.slice(-4);
+const esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));   // names come from outside APIs
 function fit(c){const r=c.getBoundingClientRect(),d=window.devicePixelRatio||1;if(c.width!==Math.round(r.width*d)||c.height!==Math.round(r.height*d)){c.width=Math.round(r.width*d);c.height=Math.round(r.height*d)}const x=c.getContext("2d");x.setTransform(d,0,0,d,0,0);return[x,r.width,r.height]}
 async function j(u){const r=await fetch(u,{cache:"no-store"});return r.json()}
 
@@ -367,7 +567,7 @@ function addLog(agent,act,t,why,pnl){S.log.unshift({t:Date.now(),agent,act,sym:t
 // ---------- render
 function render(){const demo=S.demo;["sigDemo","logDemo","entDemo"].forEach(i=>$(i).hidden=!demo);
  $("note").textContent=demo?"DEMO view: every token, mint address, price, decision and paper trade here is made up to preview the layout. It is not the Memecoin Desk's real activity. Market Mode at the top is BTC and SOL from Coinbase's public prices.":
-  "View only. The Memecoin Desk (Grok's LEAD and its 8 bots) has not shared data with this page yet, so nothing below is simulated. Market Mode at the top is BTC and SOL from Coinbase's public prices.";
+  null;if(!demo)$("note").innerHTML="Live market charts: Solana pools trending on GeckoTerminal (1m/5m candle history), with DexScreener's live price moving the newest candle. Prices are in USD. These are market prices only: the Memecoin Desk (Grok's LEAD and its 8 bots) has not shared its tokens, decisions or paper trades with this page yet, so the desk panels stay empty and nothing is simulated. Market Mode at the top is BTC and SOL from Coinbase's public prices. Data: <a href=\"https://www.geckoterminal.com\" target=\"_blank\" rel=\"noopener\">GeckoTerminal</a>, <a href=\"https://dexscreener.com\" target=\"_blank\" rel=\"noopener\">DexScreener</a>.";
  const idx=stepIndex();
  $("steps").innerHTML=STEPS.map((s,i)=>{let cls=s.built?"":"plan";if(run&&s.built){if(run.done||idx>i)cls=(i===3&&!run.vault.ok)?"no":(i===7&&!run.vault.ok)?"":"ok";else if(idx===i)cls="on"}
   if(run&&!s.built&&idx===i&&!run.done)cls="plan on";
@@ -403,7 +603,9 @@ function drawWheel(now){const[x,W,H]=fit($("wheel"));x.clearRect(0,0,W,H);const 
 // ---------- chart
 function ema(a,n){const k=2/(n+1);let e=a[0];return a.map(v=>e=v*k+e*(1-k))}
 function drawChart(){const cv=$("chart"),t=S.tokens.find(x=>x.mint===S.sel),cs=t&&S.candles[t.mint+"|"+S.tf];$("wait").hidden=!!cs;$("legend").hidden=!cs;
- const[x,W,H]=fit(cv);x.clearRect(0,0,W,H);if(!cs){placeMarks([]);$("pair").textContent="No token";$("mint").textContent="";$("cpx").textContent="";$("cchg").textContent="";$("csrc").textContent="";return}
+ const[x,W,H]=fit(cv);x.clearRect(0,0,W,H);if(!cs){placeMarks([]);if(!S.demo){$("waitT").textContent=!t?(S.liveErr||"Loading trending Solana pools…"):(S.chartErr[t.mint+"|"+S.tf]||"Loading live chart…");
+  $("waitS").textContent="Live market data from GeckoTerminal and DexScreener. The Memecoin Desk's own trades aren't wired in yet."}
+  $("pair").textContent=t?t.sym:"No token";$("mint").textContent="";$("cpx").textContent="";$("cchg").textContent="";$("csrc").textContent="";return}
  x.font="11px ui-monospace,monospace";const pw=Math.max(...cs.flatMap(r=>[x.measureText(fp(r[2])).width,x.measureText(fp(r[3])).width]));
  const pad=Math.ceil(pw)+14,n=Math.min(cs.length,Math.max(40,Math.floor((W-pad)/(W<500?5:7)))),d=cs.slice(-n),ch=H*.8,vh=H*.13;
  const cl=cs.map(r=>r[4]),e9=ema(cl,9).slice(-n),e21=ema(cl,21).slice(-n),o=S.open.find(p=>p.mint===t.mint);
@@ -430,9 +632,11 @@ function drawChart(){const cv=$("chart"),t=S.tokens.find(x=>x.mint===S.sel),cs=t
  x.fillStyle="#5C6878";x.font="11px ui-monospace,monospace";x.textAlign="center";const every=Math.ceil(n/(W<500?4:7));for(let i=every;i<n;i+=every)x.fillText(hhmm(d[i][0]*1000),X(i),H-6);
  if(S.hover&&S.hover.x<W-pad){const i=Math.max(0,Math.min(n-1,Math.floor(S.hover.x/bw))),r=d[i];x.strokeStyle="#ffffff26";x.beginPath();x.moveTo(X(i),0);x.lineTo(X(i),H-18);x.stroke();
   x.textAlign="right";x.fillStyle="#8B98A9";x.fillText(`${hhmm(r[0]*1000)}  O ${fp(r[1])}  H ${fp(r[2])}  L ${fp(r[3])}  C ${fp(r[4])}`,W-pad-6,12)}
- $("pair").textContent=t.sym;$("mint").textContent=t.mint;$("mint").title="Solana token address (made up in DEMO)";$("cpx").textContent=fp(last);
+ $("pair").textContent=t.sym;$("mint").textContent=t.mint;$("mint").title=S.demo?"Solana token address (made up in DEMO)":"Solana token address · pool "+t.pool;$("cpx").textContent=(S.demo?"":"$")+fp(last);
  const chg=change1h(t);const cg=$("cchg");cg.textContent=pct(chg)+" 1h";cg.className="num "+(chg>=0?"up":"dn");
- $("csrc").innerHTML='<span class="demo">DEMO</span> synthetic prices'}
+ if(S.demo){$("csrc").innerHTML='<span class="demo">DEMO</span> synthetic prices';return}
+ const ca=S.candAt[t.mint+"|"+S.tf]||{},lst=!S.liveAt||Date.now()-S.liveAt>LIVE_STALE||S.liveStale;
+ $("csrc").innerHTML=`<span class="live">LIVE</span> GeckoTerminal ${S.tf} candles${ca.stale?' <span class="amb">(cached)</span>':""} · DexScreener price `+(S.liveAt?`<span class="${lst?"amb":""}">${hms(S.liveAt)}${lst?" stale":""}</span>`:'<span class="amb">waiting</span>')+" · USD"}
 function placeMarks(gs){const box=$("marks"),keep=new Set();S.markers=gs;
  for(const g of gs){const key=g.items.map(l=>l.kind).join("|");keep.add(key);let b=[...box.children].find(e=>e.dataset.key===key);
   if(!b){b=document.createElement("button");b.className="mk";b.dataset.key=key;b.type="button";
@@ -450,28 +654,60 @@ $("chart").addEventListener("mousemove",e=>{S.hover={x:e.offsetX};drawChart()});
 // ---------- token strip and tabs
 function spark(c,data,col){const[x,W,H]=fit(c);x.clearRect(0,0,W,H);if(!data||data.length<2)return;const hi=Math.max(...data),lo=Math.min(...data),r=hi-lo||1;
  x.strokeStyle=col;x.lineWidth=1.3;x.beginPath();data.forEach((v,i)=>{const px=i/(data.length-1)*W,py=2+(hi-v)/r*(H-4);i?x.lineTo(px,py):x.moveTo(px,py)});x.stroke()}
-function buildStrip(){if(!S.tokens.length){$("strip").innerHTML='<div class="none">No tracked memecoins yet: waiting for Memecoin Desk data.</div>';$("ttabs").innerHTML="";$("tfs").innerHTML="";return}
- $("strip").innerHTML=S.tokens.map(t=>`<div class="cc" id="cc_${t.mint}" tabindex="0" onclick="pick('${t.mint}')" onkeydown="if(event.key==='Enter')pick('${t.mint}')" title="${t.name} · ${t.mint} (made up)"><span class="sym">${t.sym}<small>${shortMint(t.mint)}</small></span><span class="c" id="ch_${t.mint}"></span><canvas class="spk" id="sp_${t.mint}"></canvas>
- <div class="m"><span id="px_${t.mint}"></span><span id="mc_${t.mint}"></span><span id="lq_${t.mint}"></span><span class="amb">DEMO</span></div></div>`).join("");
- $("ttabs").innerHTML=S.tokens.map(t=>`<button id="tt_${t.mint}" onclick="pick('${t.mint}')" title="${t.mint}">${t.sym}</button>`).join("");
+function buildStrip(){if(!S.tokens.length){$("strip").innerHTML=`<div class="none">${S.demo?"No tracked memecoins yet: waiting for Memecoin Desk data.":esc(S.liveErr||"Loading trending Solana pools…")}</div>`;$("ttabs").innerHTML="";$("tfs").innerHTML="";return}
+ $("strip").innerHTML=S.tokens.map(t=>`<div class="cc" id="cc_${t.mint}" tabindex="0" onclick="pick('${t.mint}')" onkeydown="if(event.key==='Enter')pick('${t.mint}')" title="${esc(t.name)} · ${t.mint}${S.demo?" (made up)":" · pool "+t.pool}"><span class="sym">${esc(t.sym)}<small>${shortMint(t.mint)}</small>${S.demo?"":' <span class="live">LIVE</span>'}</span><span class="c" id="ch_${t.mint}"></span><canvas class="spk" id="sp_${t.mint}"></canvas>
+ <div class="m"><span id="px_${t.mint}"></span><span id="mc_${t.mint}"></span><span id="lq_${t.mint}"></span>${S.demo?'<span class="amb">DEMO</span>':""}</div></div>`).join("");
+ $("ttabs").innerHTML=S.tokens.map(t=>`<button id="tt_${t.mint}" onclick="pick('${t.mint}')" title="${t.mint}">${esc(t.sym)}${S.tokens.filter(x=>x.sym===t.sym).length>1?" · "+t.mint.slice(0,4):""}</button>`).join("");
  $("tfs").innerHTML=["1m","5m"].map(f=>`<button id="tf_${f}" onclick="pickTf('${f}')">${f}</button>`).join("")}
 // 1h move: one rule for the chart and the strip, whatever timeframe is shown. Reference = the close of the
 // last candle that started at least 3600 s before the newest candle (1m series first, 5m if no 1m).
 function closeAt(cs,ts){let r=cs[0];for(const c of cs){if(c[0]<=ts)r=c;else break}return r[4]}
-function change1h(t){const cs=S.candles[t.mint+"|1m"]||S.candles[t.mint+"|5m"];if(!cs||!cs.length)return 0;return(t.price/closeAt(cs,cs[cs.length-1][0]-3600)-1)*100}
+function change1h(t){const cs=S.candles[t.mint+"|1m"]||S.candles[t.mint+"|5m"];if(!cs||!cs.length||t.price==null)return t.chg1h??0;return(t.price/closeAt(cs,cs[cs.length-1][0]-3600)-1)*100}
 function drawStrip(){for(const t of S.tokens){const cs=S.candles[t.mint+"|1m"],ch=change1h(t);$("cc_"+t.mint).className="cc"+(t.mint===S.sel?" on":"");
- const c=$("ch_"+t.mint);c.textContent=pct(ch)+" 1h";c.className="c "+(ch>=0?"up":"dn");$("px_"+t.mint).textContent=fp(t.price);$("mc_"+t.mint).textContent="mcap "+usdK(t.mcap);$("lq_"+t.mint).textContent="liq "+t.liq+" SOL";
- spark($("sp_"+t.mint),cs.slice(-60).map(r=>r[4]),ch>=0?"#3DDC97":"#FF6B6B")}
+ const c=$("ch_"+t.mint);c.textContent=pct(ch)+" 1h";c.className="c "+(ch>=0?"up":"dn");$("px_"+t.mint).textContent=(S.demo?"":"$")+fp(t.price);$("mc_"+t.mint).textContent="mcap "+(t.mcap==null?"–":usdK(t.mcap));$("lq_"+t.mint).textContent=S.demo?"liq "+t.liq+" SOL":"liq "+(t.liqUsd==null?"–":usdK(t.liqUsd));
+ spark($("sp_"+t.mint),(cs||[]).slice(-60).map(r=>r[4]),ch>=0?"#3DDC97":"#FF6B6B")}
  S.tokens.forEach(t=>$("tt_"+t.mint).className=t.mint===S.sel?"on":"");["1m","5m"].forEach(f=>$("tf_"+f)&&($("tf_"+f).className=f===S.tf?"on":""))}
-function pick(m){S.sel=m;drawStrip();drawChart()}function pickTf(f){S.tf=f;drawStrip();drawChart()}
+function pick(m){S.sel=m;drawStrip();drawChart();if(!S.demo)loadCandles()}function pickTf(f){S.tf=f;drawStrip();drawChart();if(!S.demo)loadCandles()}
 
+// ---------- live market (normal view only): GeckoTerminal candle history + DexScreener live price, via this server
+const LIVE_MS=5000,LIVE_STALE=30000,B58=/^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
+function liveTok(p,pinned){return{sym:p.symbol,name:p.name,mint:p.mint,pool:p.pool,price:p.price_usd,mcap:p.mcap_usd??p.fdv_usd,liqUsd:p.liq_usd,chg1h:p.chg_h1,pinned:!!pinned}}
+async function loadTrending(){let d;try{d=await j("/api/dex/trending")}catch(e){d={ok:false,error:"offline"}}
+ if(!d.ok){S.liveErr=d.error==="busy"?"Free data limit reached, retrying shortly…":"Trending pools unavailable right now, retrying…";if(!S.tokens.length){buildStrip();drawChart()}return}
+ S.liveErr="";const keep=S.tokens.filter(t=>t.pinned),seen=new Set(keep.map(t=>t.mint)),add=[];
+ for(const p of d.pools)if(!seen.has(p.mint)&&B58.test(p.mint)&&B58.test(p.pool)){seen.add(p.mint);add.push(liveTok(p))}
+ const old=Object.fromEntries(S.tokens.map(t=>[t.mint,t]));S.tokens=[...keep,...add].slice(0,10).map(t=>old[t.mint]&&!t.pinned?Object.assign(old[t.mint],{chg1h:t.chg1h??old[t.mint].chg1h}):t);
+ if(!S.tokens.find(t=>t.mint===S.sel))S.sel=S.tokens.length?S.tokens[0].mint:null;buildStrip();drawStrip();drawChart();loadCandles();loadLive()}
+async function loadCandles(){const t=S.tokens.find(x=>x.mint===S.sel);if(!t||!t.pool)return;const tf=S.tf,k=t.mint+"|"+tf;let d;
+ try{d=await j(`/api/dex/candles?pool=${t.pool}&tf=${tf}`)}catch(e){d={ok:false,error:"offline"}}
+ if(d.ok&&d.candles.length){S.candles[k]=d.candles.map(r=>r.slice());S.candAt[k]={at:d.as_of*1000,stale:d.stale};delete S.chartErr[k];applyLive(t)}
+ else if(!S.candles[k])S.chartErr[k]=d.ok?"No candle history for this pool yet":d.error==="busy"?"Free data limit reached, retrying shortly…":"Chart history unavailable right now, retrying…";
+ drawChart();drawStrip()}
+async function loadLive(){const ps=S.tokens.map(t=>t.pool).filter(Boolean);if(!ps.length)return;let d;
+ try{d=await j("/api/dex/live?pools="+ps.join(","))}catch(e){d={ok:false}}
+ if(!d.ok){S.liveStale=true;drawChart();return}const at=d.as_of*1000;if(at<S.liveAt)return;   // an older answer arriving late is ignored
+ S.liveAt=at;S.liveStale=!!d.stale;
+ for(const t of S.tokens){const x=d.live[t.pool];if(!x||x.price_usd==null)continue;t.price=x.price_usd;t.mcap=x.mcap_usd??x.fdv_usd??t.mcap;t.liqUsd=x.liq_usd??t.liqUsd;t.chg1h=x.chg_h1??t.chg1h;applyLive(t)}
+ drawStrip();drawChart()}
+// The live price moves the newest candle, or opens the next one when its time bucket starts. Older prices never rewrite history.
+function applyLive(t){if(t.price==null||!S.liveAt)return;const ts=Math.floor(S.liveAt/1000);
+ for(const f of ["1m","5m"]){const cs=S.candles[t.mint+"|"+f];if(!cs||!cs.length)continue;const sec=f==="1m"?60:300,b=Math.floor(ts/sec)*sec,l=cs[cs.length-1],p=t.price;
+  if(b>l[0]){cs.push([b,l[4],Math.max(l[4],p),Math.min(l[4],p),p,0]);if(cs.length>400)cs.shift()}else if(b===l[0]){l[2]=Math.max(l[2],p);l[3]=Math.min(l[3],p);l[4]=p}}}
+async function findAddr(e){e.preventDefault();const a=$("findIn").value.trim(),m=$("findMsg");
+ if(!B58.test(a)){m.textContent="That isn't a Solana address.";return}m.textContent="Looking up…";let d;
+ try{d=await j("/api/dex/find?address="+encodeURIComponent(a))}catch(x){d={ok:false}}
+ if(!d.ok){m.textContent=d.error==="busy"?"Free data limit reached, try again in a minute.":"No Solana pool found for that address.";return}
+ S.tokens=[liveTok(d,true),...S.tokens.filter(t=>t.mint!==d.mint)].slice(0,10);S.sel=d.mint;m.textContent=`Showing ${d.symbol}${d.dex?" ("+d.dex+", most liquid pool)":""}`;
+ buildStrip();drawStrip();drawChart();loadCandles();loadLive()}
+function startLive(){$("find").hidden=false;$("find").addEventListener("submit",findAddr);loadTrending();
+ setInterval(loadTrending,300000);setInterval(loadLive,LIVE_MS);setInterval(loadCandles,60000);setInterval(drawChart,5000)}
 function loop(){drawWheel();if(run&&!run.done&&stepIndex()>=STEPS.length)finishRun();if(run&&!run.done)render();CALM?setTimeout(()=>requestAnimationFrame(loop),STEP_S*500):requestAnimationFrame(loop)}
 async function boot(){let info={};try{info=await j("/api/info")}catch(e){}S.demo=!!info.demo||P.get("demo")==="1";
  if(matchMedia("(max-width:900px)").matches)$("logbox").open=false;
  if(S.demo){S.tokens=demoTokens();for(const t of S.tokens)for(const f of ["1m","5m"])S.candles[t.mint+"|"+f]=demoCandles(t,f);S.sel=S.tokens[1].mint}
  buildStrip();drawStrip();drawChart();render();requestAnimationFrame(loop);
  // DEMO stays offline however it was opened (--demo or ?demo=1): no Market Mode requests at all.
- if(S.demo)modeOffline();else{loadMode();setInterval(loadMode,10000);setInterval(drawMode,5000)}
+ if(S.demo)modeOffline();else{loadMode();setInterval(loadMode,10000);setInterval(drawMode,5000);startLive()}
  if(S.demo){startRun();setInterval(()=>{if(!run||run.done)startRun()},STEPS.length*STEP_S*1000+1400);
   setInterval(()=>{demoWiggle();manageExits();drawChart();drawStrip();render()},2000)}}
 window.addEventListener("resize",()=>{drawChart();drawWheel()});boot();
