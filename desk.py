@@ -192,288 +192,263 @@ PAGE = r"""<!DOCTYPE html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Trading Desk</title>
 <style>
-:root{--bg:#05090a;--panel:#0a1213;--line:#16302a;--dim:#5d7a72;--txt:#d8ece6;--g:#3ef08a;--g2:#1fbf6a;--r:#ff4d6d;
---y:#ffd24d;--b:#4d8bff;--mono:ui-monospace,"SF Mono","Cascadia Mono",Consolas,monospace}
-*{box-sizing:border-box}html,body{margin:0;background:var(--bg);color:var(--txt);font:14px/1.35 system-ui,-apple-system,"Segoe UI",sans-serif}
-body{background:radial-gradient(1200px 600px at 50% -10%,#0d2a22 0,transparent 60%),var(--bg);min-height:100vh}
-.wrap{max-width:1500px;margin:0 auto;padding:14px 16px 120px}
-header{display:flex;align-items:center;gap:14px;margin-bottom:12px}
-.logo{width:46px;height:46px;border-radius:12px;background:radial-gradient(circle at 35% 30%,#7dffb5,#0c7a45 60%,#04281a);box-shadow:0 0 24px #3ef08a55}
-h1{margin:0;font-size:24px;letter-spacing:-.5px}h1 span{color:var(--g)}
-.sub{font:11px var(--mono);color:var(--dim)}.sub b{color:var(--g)}
-.pill{display:inline-block;padding:2px 8px;border-radius:99px;font:600 10px var(--mono);letter-spacing:.5px}
-.pill.demo{background:#3a2c05;color:var(--y);border:1px solid #6a5310}.pill.live{background:#0c2a1b;color:var(--g);border:1px solid #1d5a3a}
-.bal{margin-left:auto;text-align:right}.bal .k{font:10px var(--mono);color:var(--dim);letter-spacing:1px}
-.bal .v{font:700 34px var(--mono);color:var(--g);text-shadow:0 0 18px #3ef08a55}.bal .v.neg{color:var(--r)}
-.grid{display:grid;gap:12px;grid-template-columns:330px 1fr}
-.panel{background:linear-gradient(180deg,#0b1617,#081011);border:1px solid var(--line);border-radius:14px;padding:12px;position:relative;overflow:hidden}
-.ptitle{font:600 11px var(--mono);letter-spacing:1.5px;color:#8fb3a8;text-transform:uppercase;display:flex;gap:8px;align-items:center}
-.ptitle .r{margin-left:auto;color:var(--dim);font-weight:400;letter-spacing:.5px;text-transform:none}
-.dot{width:7px;height:7px;border-radius:50%;background:var(--g);box-shadow:0 0 8px var(--g);animation:bl 1.4s infinite}
-@keyframes bl{50%{opacity:.3}}
-#wheelP{grid-column:1/-1;display:grid;grid-template-columns:210px 1fr 260px;gap:10px;min-height:470px}
-.stat{margin:10px 0}.stat .k{font:10px var(--mono);color:var(--dim);letter-spacing:1px;text-transform:uppercase}
-.stat .v{font:600 22px var(--mono)}
-.bars .row{display:flex;justify-content:space-between;font:11px var(--mono);margin-top:7px}
-.bars .bar{height:3px;background:#12241f;border-radius:2px;margin-top:3px}.bars .bar i{display:block;height:100%;border-radius:2px;background:var(--g);transition:width .5s}
-#wheel{width:100%;height:100%;min-height:440px;display:block}
-.verdict{font:800 26px var(--mono);text-align:center;padding:10px;border-radius:10px;margin:8px 0;background:#0e1d1a;border:1px solid var(--line);transition:all .3s}
-.verdict.buy{background:linear-gradient(180deg,#1aa860,#0b6a3a);color:#fff;box-shadow:0 0 24px #3ef08a55}
-.verdict.skip{background:#2a0f16;color:var(--r);border-color:#5a1a28}
-.verdict.sell{background:linear-gradient(180deg,#c43354,#7a1a2f);color:#fff}
-.why{font:11px var(--mono);color:var(--dim);min-height:30px}
-.pos{border:1px solid #6a5310;border-radius:10px;padding:10px;background:#120f04;margin-top:10px}
-.pos .t{font:600 11px var(--mono);color:var(--y);letter-spacing:1px}.pos .n{font:700 22px var(--mono);margin:4px 0}
-.kv{display:flex;justify-content:space-between;font:11px var(--mono);color:var(--dim);margin:3px 0}.kv b{color:var(--txt);font-weight:500}
-.big{font:700 24px var(--mono)}.up{color:var(--g)}.dn{color:var(--r)}
-.row2{display:grid;grid-template-columns:330px 1fr;gap:12px;margin-top:12px}
-#radar{width:100%;aspect-ratio:1;display:block}
-.chartHead{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-.chartHead .pair{font:700 17px var(--mono)}.chartHead .meta{font:11px var(--mono);color:var(--dim)}
-.tabs{display:flex;gap:4px;margin-left:auto}.tabs button,.ctabs button{background:#0e1d1a;color:#8fb3a8;border:1px solid var(--line);border-radius:7px;font:600 11px var(--mono);padding:4px 9px;cursor:pointer}
-.tabs button.on,.ctabs button.on{background:#123a2a;color:var(--g);border-color:#2a6a4a}
-.ctabs{display:flex;gap:4px}
-#chart{width:100%;height:390px;display:block;margin-top:6px;cursor:crosshair}
-.row3{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}
-.log{height:300px;overflow:hidden;font:12px var(--mono);margin-top:6px}
-.log .e{display:grid;grid-template-columns:44px 46px 48px 1fr auto;gap:8px;padding:6px 2px;border-bottom:1px solid #0f1f1b;animation:in .4s}
-@keyframes in{from{opacity:0;transform:translateY(-6px)}}
-.log .e .why{min-height:0;color:#7d9a92}.tag{font-weight:700}.tag.BUY{color:var(--g)}.tag.SKIP{color:#55706a}.tag.SELL{color:var(--y)}.tag.STOP{color:var(--r)}
-table{width:100%;border-collapse:collapse;font:12px var(--mono);margin-top:6px}th{font-weight:500;color:var(--dim);text-align:left;font-size:10px;letter-spacing:1px;padding:5px 4px;border-bottom:1px solid var(--line)}
-td{padding:6px 4px;border-bottom:1px solid #0f1f1b}td.n,th.n{text-align:right}
-.coinbar{position:fixed;left:0;right:0;bottom:0;background:#060c0dee;backdrop-filter:blur(10px);border-top:1px solid var(--line);z-index:5}
-.coinbar .in{max-width:1500px;margin:0 auto;display:grid;grid-template-columns:repeat(4,1fr);gap:10px;padding:8px 16px}
-.cc{border:1px solid var(--line);border-radius:12px;padding:8px 10px;cursor:pointer;background:#0a1415;display:grid;grid-template-columns:1fr 90px;gap:2px 8px}
-.cc.on{border-color:#2a8a5a;box-shadow:0 0 0 1px #2a8a5a inset,0 0 18px #3ef08a22}
-.cc .nm{font:700 13px var(--mono)}.cc .nm small{color:var(--dim);font-weight:400}.cc .px{font:700 17px var(--mono)}
-.cc canvas{grid-row:1/3;grid-column:2;width:90px;height:38px}
-.cc .ln{grid-column:1/-1;display:flex;justify-content:space-between;font:10px var(--mono);color:var(--dim)}
-.rng{grid-column:1/-1;height:4px;background:#13241f;border-radius:2px;position:relative;margin:3px 0}.rng i{position:absolute;top:-2px;width:3px;height:8px;background:var(--txt);border-radius:1px}
-.bal2{grid-column:1/-1;height:4px;border-radius:2px;background:var(--r);overflow:hidden}.bal2 i{display:block;height:100%;background:var(--g)}
-.note{font:11px var(--mono);color:var(--dim);margin-top:12px;text-align:center}
-@media (max-width:1000px){.grid,.row2,.row3{grid-template-columns:1fr}#wheelP{grid-template-columns:1fr;min-height:0}
-#wheelP .side{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}#wheelP .side .bars{grid-column:1/-1}
-#wheel{min-height:360px;height:360px}.coinbar .in{grid-template-columns:repeat(2,1fr);padding:6px 8px;gap:6px}
-.cc{grid-template-columns:1fr 64px;padding:6px 8px}.cc canvas{width:64px;height:30px}.cc .px{font-size:14px}
-.bal .v{font-size:24px}h1{font-size:19px}.wrap{padding:10px 10px 10px}.coinbar{position:static;border-top:0;background:none}#radarP{display:none}.stat .v{font-size:18px}}
+:root{--bg:#0D1117;--panel:#151B23;--line:#293341;--txt:#E6EDF3;--dim:#8B98A9;--mute:#5C6878;--up:#3DDC97;--dn:#FF6B6B;--amb:#F2B84B;
+--sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;--mono:ui-monospace,"SF Mono","Cascadia Mono",Consolas,monospace}
+*{box-sizing:border-box}html,body{margin:0;background:var(--bg);color:var(--txt);font:13px/1.4 var(--sans)}
+.num,.mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.up{color:var(--up)}.dn{color:var(--dn)}.amb{color:var(--amb)}.dim{color:var(--dim)}
+.wrap{max-width:1600px;margin:0 auto;padding:0 14px 64px}
+header{display:flex;align-items:center;gap:12px;height:52px;border-bottom:1px solid var(--line);margin:0 -14px 12px;padding:0 14px}
+.brand{white-space:nowrap;display:flex;align-items:center;gap:8px;font-weight:650;font-size:15px;letter-spacing:-.2px}
+.status{display:flex;align-items:center;gap:6px;color:var(--dim);font-size:12px;white-space:nowrap;min-width:0}
+.sdot{width:7px;height:7px;border-radius:50%;background:var(--up)}.sdot.amb{background:var(--amb)}
+.demo{display:inline-block;font:600 10px var(--sans);letter-spacing:.6px;color:var(--amb);border:1px solid #5a4a22;border-radius:4px;padding:0 5px;line-height:16px;vertical-align:1px}
+.bal{margin-left:auto;text-align:right;line-height:1.15}.bal .k{font-size:11px;color:var(--dim)}.bal .v{font:600 18px var(--mono);font-variant-numeric:tabular-nums}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px;min-width:0}
+.ph{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:600;color:var(--dim);margin-bottom:8px}.ph .r{margin-left:auto;font-weight:400}
+.main{display:grid;grid-template-columns:minmax(0,1fr) 340px;gap:12px}
+.chartHead{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}
+.chartHead .pair{font-weight:650;font-size:16px}.chartHead .px{font:600 22px var(--mono);font-variant-numeric:tabular-nums}
+.tabs{display:flex;gap:4px}.tabs.r{margin-left:auto}
+.tabs button{background:transparent;color:var(--dim);border:1px solid var(--line);border-radius:6px;font:500 12px var(--sans);padding:3px 9px;cursor:pointer}
+.tabs button.on{background:#1F2833;color:var(--txt);border-color:#3A4656}
+.chartP{display:flex;flex-direction:column}.cwrap{position:relative;flex:1;min-height:440px;margin-top:8px}#chart{position:absolute;inset:0;width:100%;height:100%;display:block;cursor:crosshair;touch-action:pan-y}
+.legend{font-size:11px;color:var(--dim);margin-top:4px}.legend i{display:inline-block;width:10px;height:2px;vertical-align:3px;margin:0 4px 0 10px}
+#tip{position:absolute;display:none;background:#0D1117;border:1px solid #3A4656;border-radius:6px;padding:6px 8px;font:12px var(--mono);pointer-events:none;z-index:3;white-space:nowrap}
+.sig{display:flex;flex-direction:column;gap:10px}
+#wheel{width:100%;height:230px;display:block}
+.verdict{display:flex;align-items:center;gap:10px}
+.vtag{font:700 15px var(--mono);padding:4px 12px;border-radius:6px;border:1px solid var(--line);color:var(--dim);min-width:92px;text-align:center}
+.vtag.BUY{color:var(--up);border-color:#2a6a52;background:#12261f}.vtag.SKIP{color:var(--dim)}.vtag.SELL,.vtag.STOP{color:var(--dn);border-color:#6a2f35;background:#2a1719}
+.vtag.CHECKING{color:var(--amb);border-color:#5a4a22}
+.why{font-size:12px;color:var(--dim);margin-top:4px}
+.kv{display:flex;justify-content:space-between;font-size:12px;margin:3px 0;color:var(--dim)}.kv b{color:var(--txt);font:500 12px var(--mono);font-variant-numeric:tabular-nums}
+.checks .row{display:grid;grid-template-columns:74px 1fr 42px;align-items:center;gap:8px;font-size:12px;margin:5px 0}
+.checks .bar{height:4px;background:#1F2833;border-radius:2px}.checks .bar i{display:block;height:100%;border-radius:2px;background:#4A5A6E}
+.checks .row.on span:first-child{color:var(--amb)}
+.sub2{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}
+.log{max-height:280px;overflow:auto}
+.log .e{display:grid;grid-template-columns:42px 44px 40px 1fr auto;gap:8px;padding:5px 0;border-bottom:1px solid #1F2833;font-size:12px}
+.log .e .t{color:var(--mute)}.tag{font:600 11px var(--mono)}.tag.BUY{color:var(--up)}.tag.SKIP{color:var(--mute)}.tag.SELL,.tag.STOP{color:var(--dn)}
+table{width:100%;border-collapse:collapse;font-size:12px}th{font-weight:500;color:var(--dim);text-align:left;padding:4px;border-bottom:1px solid var(--line)}
+td{padding:5px 4px;border-bottom:1px solid #1F2833}td.n,th.n{text-align:right}
+details.logbox summary{list-style:none;cursor:pointer}details.logbox summary::-webkit-details-marker{display:none}
+.strip{position:fixed;left:0;right:0;bottom:0;background:#0D1117f2;border-top:1px solid var(--line);z-index:5}
+.strip .in{max-width:1600px;margin:0 auto;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));overflow-x:auto;scrollbar-width:none}
+.cc{display:grid;grid-template-columns:38px 1fr auto;grid-template-rows:auto auto;column-gap:8px;padding:6px 14px;border-right:1px solid var(--line);cursor:pointer;min-width:0}
+.cc:last-child{border-right:0}.cc.on{background:#151B23;box-shadow:inset 0 2px 0 var(--txt)}
+.cc .sym{font-weight:650;grid-row:1/3;align-self:center}.cc .p{font:600 13px var(--mono);font-variant-numeric:tabular-nums}
+.cc .c{font:500 12px var(--mono);text-align:right;font-variant-numeric:tabular-nums}
+.cc .m{grid-column:2/4;display:flex;gap:10px;font:11px var(--mono);color:var(--dim);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden}
+.note{font-size:11px;color:var(--mute);margin-top:10px}
+@media (max-width:900px){.wrap{padding:0 10px 70px}header{margin:0 -10px 10px;padding:0 10px}
+ .main,.sub2{grid-template-columns:1fr}.cwrap{min-height:300px}.chartHead .px{font-size:20px}.tabs.r{margin-left:0}
+ .bal .v{font-size:15px}.status .src{display:none}#wheel{height:150px}.sigGrid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+ .strip .in{display:flex}.cc{flex:0 0 76%;scroll-snap-align:start}.strip .in{scroll-snap-type:x mandatory}
+ .log{max-height:none}}
+@media (min-width:901px){details.logbox>summary{pointer-events:none}}
 </style></head><body><div class="wrap">
-<header><div class="logo"></div><div><h1>Trading <span>Desk</span></h1>
-<div class="sub"><span id="clock"></span> · BTC ETH SOL ZEC · paper · <span id="mode" class="pill demo">DEMO</span></div></div>
-<div class="bal"><div class="k">DEMO BALANCE · 8 BOTS</div><div class="v" id="bal">$80,000.00</div><div class="sub" id="balsub"></div></div></header>
+<header>
+ <div class="brand"><svg width="22" height="22" viewBox="0 0 22 22" aria-hidden="true"><line x1="7" y1="2" x2="7" y2="20" stroke="#3DDC97" stroke-width="1.5"/><rect x="4" y="6" width="6" height="9" rx="1" fill="#3DDC97"/><line x1="15" y1="4" x2="15" y2="19" stroke="#FF6B6B" stroke-width="1.5"/><rect x="12" y="8" width="6" height="7" rx="1" fill="#FF6B6B"/></svg>Trading Desk</div>
+ <div class="status"><span class="sdot amb" id="sdot"></span><span id="srcTxt">Market data: connecting…</span></div>
+ <div class="bal"><div class="k">Balance, 8 bots <span class="demo">DEMO</span></div><div class="v" id="bal">$80,000.00</div></div>
+</header>
 
-<div class="grid"><div class="panel" id="wheelP">
- <div class="side">
-  <div class="ptitle" style="grid-column:1/-1">Signal wheel · 8 bots</div>
-  <div class="stat"><div class="k">Scans</div><div class="v" id="sScans">0</div></div>
-  <div class="stat"><div class="k">Checks / min</div><div class="v" id="sRate">0</div></div>
-  <div class="stat"><div class="k">Passed</div><div class="v up" id="sPass">0</div></div>
-  <div class="stat"><div class="k">Blocked</div><div class="v dn" id="sBlock">0</div></div>
-  <div class="stat"><div class="k">Agreement</div><div class="v" style="color:var(--y)" id="sCons">0.00</div></div>
-  <div class="bars" id="checkBars"></div>
+<div class="main">
+ <div class="panel chartP">
+  <div class="chartHead"><span class="pair" id="pair">BTC/USD</span><span class="px" id="cpx">–</span><span class="num" id="cchg"></span>
+   <div class="tabs" id="ctabs"></div><div class="tabs r" id="tfs"></div></div>
+  <div class="cwrap"><canvas id="chart"></canvas><div id="tip"></div></div>
+  <div class="legend"><i style="background:#F2B84B"></i>EMA 9<i style="background:#8FA3FF"></i>EMA 21<i style="background:#E6EDF3;height:0;border-top:1px dashed #E6EDF3"></i>bot entry<i style="height:0;border-top:1px dashed #FF6B6B"></i>stop <span class="demo" style="margin-left:6px">DEMO</span> entries and stops</div>
  </div>
- <canvas id="wheel"></canvas>
- <div class="side2">
-  <div class="ptitle"><span class="dot"></span>Wheel verdict<span class="r" id="vCoin"></span></div>
-  <div class="verdict" id="verdict">…</div><div class="why" id="vWhy">warming up</div>
-  <div class="pos" id="posBox"><div class="t">LAST POSITION</div><div class="n" id="pCoin">–</div>
-   <div class="kv">Bot<b id="pBot">–</b></div><div class="kv">Size<b id="pSize">–</b></div>
-   <div class="kv">Entry<b id="pEntry">–</b></div><div class="kv">Now<b id="pNow">–</b></div>
-   <div class="big" id="pPnl">–</div></div>
-  <div class="kv" style="margin-top:10px">Win rate<b id="wWin">–</b></div>
-  <div class="kv">Best trade<b id="wBest">–</b></div><div class="kv">Trades<b id="wTrades">0</b></div>
+ <div class="panel sig">
+  <div class="ph">Signal <span class="demo">DEMO</span><span class="r" id="vCoin"></span></div>
+  <canvas id="wheel"></canvas>
+  <div><div class="verdict"><span class="vtag" id="verdict">…</span><span class="dim" id="vWho"></span></div><div class="why" id="vWhy">warming up</div></div>
+  <div class="sigGrid">
+   <div class="checks" id="checkBars"></div>
+   <div><div class="ph" style="margin:6px 0 4px">Last position <span class="demo">DEMO</span></div>
+    <div class="kv">Coin<b id="pCoin">–</b></div><div class="kv">Bot<b id="pBot">–</b></div><div class="kv">Entry<b id="pEntry">–</b></div>
+    <div class="kv">Now<b id="pNow">–</b></div><div class="kv">P&amp;L<b id="pPnl">–</b></div>
+    <div class="kv" style="margin-top:8px">Scans<b id="sScans">0</b></div><div class="kv">Passed / blocked<b id="sPB">0 / 0</b></div><div class="kv">Win rate<b id="wWin">–</b></div></div>
+  </div>
  </div>
-</div></div>
-
-<div class="row2"><div class="panel" id="radarP"><div class="ptitle">Coin radar<span class="r">sweep</span></div><canvas id="radar"></canvas></div>
-<div class="panel"><div class="chartHead"><span class="pair" id="pair">BTC/USD</span><span class="meta" id="cmeta"></span>
- <div class="ctabs" id="ctabs"></div><div class="tabs" id="tfs"></div></div><canvas id="chart"></canvas></div></div>
-
-<div class="row3"><div class="panel"><div class="ptitle"><span class="dot"></span>Bot log<span class="r">newest first</span></div><div class="log" id="log"></div></div>
-<div class="panel"><div class="ptitle">Entries<span class="r" id="entSum"></span></div>
-<table><thead><tr><th>Time</th><th>Coin</th><th>Bot</th><th class="n">Entry</th><th class="n">Move</th><th class="n">Result</th></tr></thead><tbody id="ent"></tbody></table></div></div>
-<div class="note">Prices, charts and the coin bars below are real public Coinbase data when the LIVE badge shows.
-The wheel, log, entries and balance are an animation (DEMO): they are not the bots' real decisions or trades.</div>
 </div>
-<div class="coinbar"><div class="in" id="coinbar"></div></div>
+
+<div class="sub2">
+ <div class="panel"><details class="logbox" id="logbox" open><summary class="ph">Bot log <span class="demo">DEMO</span><span class="r" id="logSum">newest first</span></summary><div class="log" id="log"></div></details></div>
+ <div class="panel"><div class="ph">Entries <span class="demo">DEMO</span><span class="r" id="entSum"></span></div>
+  <table><thead><tr><th>Time</th><th>Coin</th><th>Bot</th><th class="n">Entry</th><th class="n">Move</th><th class="n">Result</th></tr></thead><tbody id="ent"></tbody></table></div>
+</div>
+<div class="note">Prices, candles and the coin strip are market data (source and time at the top). Everything marked DEMO is an animation: not the bots' real decisions, positions or trades.</div>
+</div>
+<div class="strip"><div class="in" id="strip"></div></div>
 <script>
 const $=id=>document.getElementById(id);
-const BOTS=[["VWAP","#4d8bff"],["PROJECT","#ffd24d"],["SMART","#3ef08a"],["BE","#29d3e6"],["TREND","#b06bff"],["FLOOR","#ff8a3d"],["LEARN","#ff4dd2"],["AMD","#ff4d6d"]]
- .map(([n,c],i)=>({n,c,i,pnl:0,cash:10000,pos:{}}));
-const CHECKS=["Trend","Momentum","Volume","Order book","Range","Volatility"],SHORT=["TREND","RSI","VOL","BOOK","RANGE","ATR"];
+const CALM=matchMedia("(prefers-reduced-motion: reduce)").matches;
+const BOTS=[["VWAP","#6EA8FE"],["PROJECT","#F2B84B"],["SMART","#3DDC97"],["BE","#5CC8D7"],["TREND","#B392F0"],["FLOOR","#F0883E"],["LEARN","#E38FD1"],["AMD","#FF6B6B"]]
+ .map(([n,c],i)=>({n,c,i,cash:10000,pos:{}}));
+const CHECKS=["Trend","RSI","Volume","Book","Range","ATR"];
 const DEMO_PX={BTC:90000,ETH:3200,SOL:140,ZEC:420};
-const S={coin:"BTC",tf:"5m",coins:["BTC","ETH","SOL","ZEC"],names:{BTC:"Bitcoin",ETH:"Ethereum",SOL:"Solana",ZEC:"Zcash"},
- candles:{},tick:{},live:{mkt:false,tick:false},demo:false,scans:0,pass:0,block:0,stamps:[],checkStats:CHECKS.map(()=>[0,0]),
- log:[],trades:[],last:null,active:null,blips:[],hover:null};
-const fmt=(v,d)=>{if(v==null||isNaN(v))return"–";d=d??(v>=1000?2:v>=10?2:4);return v.toLocaleString("en-US",{minimumFractionDigits:d,maximumFractionDigits:d})};
-const usd=v=>(v<0?"-$":"$")+fmt(Math.abs(v),2);
-const sgn=v=>(v>=0?"+":"")+fmt(v,2);
+const P=new URLSearchParams(location.search);
+const S={coin:"BTC",tf:"5m",coins:["BTC","ETH","SOL","ZEC"],candles:{},tick:{},live:{mkt:false,tick:false},updated:null,
+ scans:0,pass:0,block:0,checkStats:CHECKS.map(()=>[0,0]),log:[],trades:[],last:null,markers:[]};
+const fmt=(v,d)=>{if(v==null||isNaN(v))return"–";d=d??(v>=10?2:4);return v.toLocaleString("en-US",{minimumFractionDigits:d,maximumFractionDigits:d})};
+const usd=v=>(v<0?"-$":"$")+fmt(Math.abs(v),2);const sgn=v=>(v>=0?"+":"−")+fmt(Math.abs(v),2);const pct=v=>(v>=0?"+":"−")+Math.abs(v).toFixed(2)+"%";
 const big=v=>v>=1e9?(v/1e9).toFixed(2)+"B":v>=1e6?(v/1e6).toFixed(1)+"M":v>=1e3?(v/1e3).toFixed(0)+"K":fmt(v,0);
-const hhmm=t=>new Date(t).toTimeString().slice(0,5);
+const hhmm=t=>new Date(t).toTimeString().slice(0,5);const hms=t=>new Date(t).toTimeString().slice(0,8);
 function fit(c){const r=c.getBoundingClientRect(),d=window.devicePixelRatio||1;if(c.width!==Math.round(r.width*d)||c.height!==Math.round(r.height*d)){c.width=Math.round(r.width*d);c.height=Math.round(r.height*d)}const x=c.getContext("2d");x.setTransform(d,0,0,d,0,0);return[x,r.width,r.height]}
 
-// ---------- made-up prices (used when the exchange can't be reached, or with --demo)
+// ---------- made-up prices (offline, --demo, or the exchange can't be reached)
 function demoCandles(coin,tf){const sec={"1m":60,"5m":300,"15m":900,"1h":3600}[tf];let p=DEMO_PX[coin],out=[];let seed=coin.charCodeAt(0)*31+sec;
  const rnd=()=>{seed=(seed*16807)%2147483647;return seed/2147483647};const now=Math.floor(Date.now()/1000/sec)*sec;let drift=0;
  for(let i=199;i>=0;i--){if(i%40===0)drift=(rnd()-.5)*.0012;const o=p,c=o*(1+drift+(rnd()-.5)*.006*Math.sqrt(sec/300));
-  const h=Math.max(o,c)*(1+rnd()*.002),l=Math.min(o,c)*(1-rnd()*.002);out.push([now-i*sec,o,h,l,c,(.4+rnd())*1000/p*1e3]);p=c}const k=DEMO_PX[coin]/p;return out.map(r=>[r[0],r[1]*k,r[2]*k,r[3]*k,r[4]*k,r[5]/k])}
-function demoTick(coin){const cs=S.candles[coin+"|1h"]||demoCandles(coin,"1h");const last=cs[cs.length-1][4],o=cs[Math.max(0,cs.length-25)][1];
- const day=cs.slice(-24);return{coin,last,open:o,change:(last/o-1)*100,high:Math.max(...day.map(r=>r[2])),low:Math.min(...day.map(r=>r[3])),
+  const h=Math.max(o,c)*(1+rnd()*.002),l=Math.min(o,c)*(1-rnd()*.002);out.push([now-i*sec,o,h,l,c,(.4+rnd())*1000/p*1e3]);p=c}
+ const k=DEMO_PX[coin]/p;return out.map(r=>[r[0],r[1]*k,r[2]*k,r[3]*k,r[4]*k,r[5]/k])}
+function demoTick(coin){const cs=S.candles[coin+"|1h"]||demoCandles(coin,"1h");const day=cs.slice(-24),last=cs[cs.length-1][4],o=day[0][1];
+ return{coin,last,open:o,change:(last/o-1)*100,high:Math.max(...day.map(r=>r[2])),low:Math.min(...day.map(r=>r[3])),
  volume:day.reduce((a,r)=>a+r[5]*r[4],0),spread:.01,balance:50+18*Math.sin(Date.now()/9e4+S.coins.indexOf(coin)*1.9),spark:day.map(r=>r[4])}}
-function wiggle(){const f={};for(const c of S.coins)f[c]=1+(Math.random()-.5)*.0012;   // same move for every timeframe of a coin
+function wiggle(){const f={};for(const c of S.coins)f[c]=1+(Math.random()-.5)*.0012;
  for(const k in S.candles){const cs=S.candles[k],b=cs[cs.length-1],c=b[4]*f[k.split("|")[0]];b[4]=c;b[2]=Math.max(b[2],c);b[3]=Math.min(b[3],c)}
- for(const c of S.coins)if(!S.live.tick)S.tick[c]=demoTick(c)}
+ for(const c of S.coins)S.tick[c]=demoTick(c)}
 
 // ---------- data
 async function j(u){const r=await fetch(u,{cache:"no-store"});return r.json()}
 async function loadMarket(){const k=S.coin+"|"+S.tf;try{const d=await j(`/api/market?coin=${S.coin}&tf=${S.tf}`);
- if(d.ok&&d.candles&&d.candles.length>20){S.candles[k]=d.candles;S.live.mkt=true}else throw 0}
- catch(e){S.live.mkt=false;if(!S.candles[k])S.candles[k]=demoCandles(S.coin,S.tf)}badge();drawChart()}
-async function loadTickers(){try{const d=await j("/api/tickers");if(d.ok){for(const c in d.tickers)S.tick[c]=d.tickers[c];S.live.tick=true}else throw 0}
- catch(e){S.live.tick=false}for(const c of S.coins)if(!S.live.tick||!S.tick[c])S.tick[c]=demoTick(c);badge();drawCoinbar()}
-function badge(){const live=S.live.mkt||S.live.tick;const m=$("mode");m.className="pill "+(live?"live":"demo");m.textContent=live?"LIVE PRICES · DEMO BOTS":"DEMO";}
-function price(coin){const t=S.tick[coin];if(coin===S.coin){const cs=S.candles[S.coin+"|"+S.tf];if(cs)return cs[cs.length-1][4]}return t?t.last:DEMO_PX[coin]}
+ if(d.ok&&d.candles&&d.candles.length>20){S.candles[k]=d.candles;S.live.mkt=true;S.updated=Date.now()}else throw 0}
+ catch(e){S.live.mkt=false;if(!S.candles[k])S.candles[k]=demoCandles(S.coin,S.tf)}status();drawChart()}
+async function loadTickers(){try{const d=await j("/api/tickers");if(d.ok){for(const c in d.tickers)S.tick[c]=d.tickers[c];S.live.tick=true;S.updated=Date.now()}else throw 0}
+ catch(e){S.live.tick=false}for(const c of S.coins)if(!S.live.tick||!S.tick[c])S.tick[c]=demoTick(c);status();drawStrip()}
+function status(){const live=S.live.mkt||S.live.tick,stale=live&&Date.now()-S.updated>60000;
+ $("sdot").className="sdot"+(live&&!stale?"":" amb");
+ $("srcTxt").innerHTML=live?`<span class="src">Market data: </span>Coinbase · ${stale?'<span class="amb">stale, </span>':""}${hms(S.updated)}`:`<span class="src">Market data: </span><span class="amb">made-up prices</span>`}
+function price(coin){const cs=S.candles[coin+"|"+S.tf];if(coin===S.coin&&cs)return cs[cs.length-1][4];const t=S.tick[coin];return t?t.last:DEMO_PX[coin]}
 function series(coin){return S.candles[coin+"|"+S.tf]||S.candles[coin+"|5m"]||S.candles[coin+"|1h"]||null}
 
-// ---------- indicators (real numbers from the candles, used to colour the checks)
+// ---------- check colours come from real candle numbers; the decision itself is DEMO
 function ema(a,n){const k=2/(n+1);let e=a[0];return a.map(v=>e=v*k+e*(1-k))}
 function rsi(a,n=14){let g=0,l=0;for(let i=a.length-n;i<a.length;i++){const d=a[i]-a[i-1];d>0?g+=d:l-=d}return l===0?100:100-100/(1+g/l)}
-function readings(coin){const cs=series(coin);const t=S.tick[coin]||{};if(!cs||cs.length<30)return CHECKS.map(c=>{const ok=Math.random()>.4;return{ok,why:c.toLowerCase()+(ok?" ok":" weak")}})
- const cl=cs.map(r=>r[4]),e21=ema(cl,21),last=cl[cl.length-1],R=rsi(cl);
- const vol=cs.slice(-20).map(r=>r[5]),vAvg=vol.reduce((a,b)=>a+b,0)/vol.length;
- const atr=cs.slice(-14).reduce((a,r)=>a+(r[2]-r[3]),0)/14/last*100;
+function readings(coin){const cs=series(coin),t=S.tick[coin]||{};if(!cs||cs.length<30)return CHECKS.map(c=>{const ok=Math.random()>.4;return{ok,why:c+(ok?" ok":" weak")}});
+ const cl=cs.map(r=>r[4]),e21=ema(cl,21),last=cl[cl.length-1],R=rsi(cl),above=last>e21[e21.length-1];
+ const vol=cs.slice(-20).map(r=>r[5]),vAvg=vol.reduce((a,b)=>a+b,0)/vol.length,atr=cs.slice(-14).reduce((a,r)=>a+(r[2]-r[3]),0)/14/last*100;
  const pos=t.high>t.low?(t.last-t.low)/(t.high-t.low):.5;
- const above=last>e21[e21.length-1];
  return[[above||R<35,above?"price above 21-EMA":R<35?`oversold, RSI ${R.toFixed(0)}`:"price below 21-EMA"],[R>30&&R<72,`RSI ${R.toFixed(0)}`],
-  [cs[cs.length-1][5]>vAvg*.8,`volume ${(cs[cs.length-1][5]/vAvg).toFixed(1)}x avg`],[(t.balance??50)>48,`bids ${(t.balance??50).toFixed(0)}% of book`],
-  [pos>.03&&pos<.97,`${(pos*100).toFixed(0)}% of 24h range`],[atr<1.2,`range ${atr.toFixed(2)}%/bar`]].map(([ok,why])=>({ok:ok&&Math.random()>.08,why}))}
+  [cs[cs.length-1][5]>vAvg*.8,`volume ${(cs[cs.length-1][5]/vAvg).toFixed(1)}× avg`],[(t.balance??50)>48,`bids ${(t.balance??50).toFixed(0)}% of book`],
+  [pos>.03&&pos<.97,`${(pos*100).toFixed(0)}% of 24h range`],[atr<1.2,`range ${atr.toFixed(2)}% a bar`]].map(([ok,why])=>({ok:ok&&Math.random()>.08,why}))}
 
-// ---------- the wheel animation: one bot at a time checks one coin
-let step=null;
+const STEP=CALM?0:.32,LEAD=CALM?0:.25;let step=null;
 function startScan(){const bot=BOTS[S.scans%BOTS.length];const coin=Math.random()<.5?S.coin:S.coins[Math.floor(Math.random()*4)];
- step={bot,coin,res:readings(coin),t0:performance.now(),done:false};S.active=step;$("vCoin").textContent=bot.n+" → "+coin;
- $("verdict").className="verdict";$("verdict").textContent="CHECKING";$("vWhy").textContent=`${bot.n} is reading ${coin}…`}
-function finishScan(){const{bot,coin,res}=step;step.done=true;S.scans++;S.stamps.push(Date.now());
- res.forEach((r,i)=>S.checkStats[i][r.ok?0:1]++);const passed=res.filter(r=>r.ok).length;const px=price(coin),now=Date.now();
- const open=bot.pos[coin];let act,why,pnl=null;
- if(open){const mv=(px/open.entry-1)*100;if(mv<=-0.6){act="STOP";why=`stop hit ${mv.toFixed(2)}%`}else if(mv>=0.4||passed<=2){act="SELL";why=mv>=0.4?"took profit":"checks turned"}
-  if(act){pnl=open.size*(px/open.entry-1);bot.cash+=pnl;bot.pnl+=pnl;delete bot.pos[coin];open.exit=px;open.exitT=now;open.pnl=pnl;S.trades.unshift(open)}
-  else{act="SKIP";why=`holding ${coin} ${mv>=0?"+":""}${mv.toFixed(2)}%`}}
- else if(passed>=4){act="BUY";why=res.filter(r=>r.ok).slice(0,2).map(r=>r.why).join(" · ");
-  const size=Math.round(bot.cash*.2);bot.pos[coin]={coin,bot:bot.n,c:bot.c,entry:px,t:now,size};S.last=bot.pos[coin]}
+ step={bot,coin,res:readings(coin),t0:performance.now(),done:false};$("vCoin").textContent=`${bot.n} → ${coin}`;
+ const v=$("verdict");v.className="vtag CHECKING";v.textContent="CHECKING";$("vWho").textContent="";$("vWhy").textContent=`${bot.n} is reading ${coin}`;if(CALM)finishScan()}
+function openPos(bot,coin,px,now){const size=Math.round(bot.cash*.2);bot.pos[coin]={coin,bot:bot.n,c:bot.c,entry:px,stop:px*.994,t:now,size};S.last=bot.pos[coin]}
+function finishScan(){const{bot,coin,res}=step;step.done=true;S.scans++;res.forEach((r,i)=>S.checkStats[i][r.ok?0:1]++);
+ const passed=res.filter(r=>r.ok).length,px=price(coin),now=Date.now(),open=bot.pos[coin];let act,why,pnl=null;
+ if(open){const mv=(px/open.entry-1)*100;if(px<=open.stop){act="STOP";why=`stop hit ${pct(mv)}`}else if(mv>=0.4||passed<=2){act="SELL";why=mv>=0.4?"took profit":"checks turned"}
+  if(act){pnl=open.size*(px/open.entry-1);bot.cash+=pnl;delete bot.pos[coin];Object.assign(open,{exit:px,exitT:now,pnl});S.trades.unshift(open)}
+  else{act="SKIP";why=`holding ${coin} ${pct(mv)}`}}
+ else if(passed>=4){act="BUY";why=res.filter(r=>r.ok).slice(0,2).map(r=>r.why).join(" · ");openPos(bot,coin,px,now)}
  else{act="SKIP";const f=res.find(r=>!r.ok);why=f?f.why:"no setup"}
- if(act==="BUY")S.pass++;else if(act==="SKIP")S.block++;
+ act==="BUY"?S.pass++:act==="SKIP"&&S.block++;
  S.log.unshift({t:now,act,coin,bot:bot.n,why,pnl});S.log.length=Math.min(S.log.length,40);
- S.blips.push({coin,ang:bot.i/8*Math.PI*2,ok:act!=="SKIP",t:now});
- const v=$("verdict");v.className="verdict "+(act==="BUY"?"buy":act==="SKIP"?"skip":"sell");v.textContent=act==="SKIP"?"SKIP":act;
- $("vWhy").textContent=`${bot.n} · ${coin} · ${why}`;renderSide();drawChart()}
-function renderSide(){$("sScans").textContent=S.scans;const cut=Date.now()-6e4;S.stamps=S.stamps.filter(t=>t>cut);
- $("sRate").textContent=S.stamps.length*CHECKS.length;$("sPass").textContent=S.pass;$("sBlock").textContent=S.block;
- const agree=S.active?S.active.res.filter(r=>r.ok).length/CHECKS.length:0;$("sCons").textContent=agree.toFixed(2);
- $("checkBars").innerHTML=CHECKS.map((c,i)=>{const[p,f]=S.checkStats[i],n=p+f||1;return`<div class="row"><span>${c}</span><span>${p}/${p+f}</span></div><div class="bar"><i style="width:${p/n*100}%"></i></div>`}).join("");
- $("log").innerHTML=S.log.map(e=>`<div class="e"><span style="color:var(--dim)">${hhmm(e.t)}</span><span class="tag ${e.act}">${e.act}</span><b>${e.coin}</b><span class="why">${e.bot} · ${e.why}</span><span class="${e.pnl==null?"":e.pnl>=0?"up":"dn"}">${e.pnl==null?"":sgn(e.pnl)}</span></div>`).join("");
- const opens=BOTS.flatMap(b=>Object.values(b.pos)),rows=[...opens,...S.trades].slice(0,9);
+ const v=$("verdict");v.className="vtag "+act;v.textContent=act;$("vWho").textContent=`${bot.n} · ${coin}`;$("vWhy").textContent=why;renderSide();drawChart();if(CALM)drawWheel(performance.now())}
+function renderSide(){$("sScans").textContent=S.scans;$("sPB").textContent=`${S.pass} / ${S.block}`;
+ const active=step&&!step.done?Math.floor(Math.max(0,(performance.now()-step.t0)/1000-LEAD)/(STEP||1)):-1;
+ $("checkBars").innerHTML=CHECKS.map((c,i)=>{const[p,f]=S.checkStats[i],n=p+f||1;return`<div class="row${i===active?" on":""}"><span>${c}</span><div class="bar"><i style="width:${p/n*100}%"></i></div><span class="num dim" style="text-align:right">${p}/${p+f}</span></div>`}).join("");
+ $("log").innerHTML=S.log.map(e=>`<div class="e"><span class="t num">${hhmm(e.t)}</span><span class="tag ${e.act}">${e.act}</span><b>${e.coin}</b><span class="dim">${e.bot} · ${e.why}</span><span class="num ${e.pnl==null?"":e.pnl>=0?"up":"dn"}">${e.pnl==null?"":sgn(e.pnl)}</span></div>`).join("");
+ $("logSum").textContent=S.log.length?`${S.log[0].act} ${S.log[0].coin} · ${hhmm(S.log[0].t)}`:"newest first";
+ const opens=BOTS.flatMap(b=>Object.values(b.pos)),rows=[...opens.sort((a,b)=>b.t-a.t),...S.trades].slice(0,8);
  $("ent").innerHTML=rows.map(r=>{const px=r.exit??price(r.coin),mv=(px/r.entry-1)*100,res=r.pnl??r.size*(px/r.entry-1);
-  return`<tr><td>${hhmm(r.t)}</td><td><b>${r.coin}</b></td><td style="color:${r.c}">${r.bot}</td><td class="n">${fmt(r.entry)}</td><td class="n ${mv>=0?"up":"dn"}">${mv>=0?"+":""}${mv.toFixed(2)}%</td><td class="n ${res>=0?"up":"dn"}">${r.exit?sgn(res):"open "+sgn(res)}</td></tr>`}).join("")||`<tr><td colspan=6 style="color:var(--dim)">no entries yet</td></tr>`;
- const wins=S.trades.filter(t=>t.pnl>0).length;$("wWin").textContent=S.trades.length?Math.round(wins/S.trades.length*100)+"%":"–";
- $("wBest").textContent=S.trades.length?sgn(Math.max(...S.trades.map(t=>t.pnl))):"–";$("wTrades").textContent=S.trades.length;
+  return`<tr><td class="num">${hhmm(r.t)}</td><td><b>${r.coin}</b></td><td style="color:${r.c}">${r.bot}</td><td class="n num">${fmt(r.entry)}</td><td class="n num ${mv>=0?"up":"dn"}">${pct(mv)}</td><td class="n num ${res>=0?"up":"dn"}">${r.exit?"":"open "}${sgn(res)}</td></tr>`}).join("")||`<tr><td colspan=6 class="dim">no entries yet</td></tr>`;
  $("entSum").textContent=`${opens.length} open · ${S.trades.length} closed`;
+ const wins=S.trades.filter(t=>t.pnl>0).length;$("wWin").textContent=S.trades.length?Math.round(wins/S.trades.length*100)+"%":"–";
  let total=0;for(const b of BOTS){total+=b.cash;for(const p of Object.values(b.pos))total+=p.size*(price(p.coin)/p.entry-1)}
- const bv=$("bal");bv.textContent=usd(total);bv.className="v"+(total<80000?" neg":"");$("balsub").textContent=`${sgn(total-80000)} from $80,000 · ${S.trades.length} trades`;
- const L=S.last;if(L){const px=price(L.coin),mv=(px/L.entry-1)*100,res=L.pnl??L.size*(px/L.entry-1);$("pCoin").textContent=L.coin+(L.exit?" (closed)":"");$("pBot").textContent=L.bot;
-  $("pSize").textContent=usd(L.size);$("pEntry").textContent=fmt(L.entry);$("pNow").textContent=fmt(L.exit??px)+` (${mv>=0?"+":""}${mv.toFixed(2)}%)`;
-  const p=$("pPnl");p.textContent=sgn(res);p.className="big "+(res>=0?"up":"dn")}}
+ const bv=$("bal");bv.textContent=usd(total);bv.className="v "+(total>=80000?"up":"dn");
+ const L=S.last;if(L){const px=L.exit??price(L.coin),mv=(px/L.entry-1)*100,res=L.pnl??L.size*(px/L.entry-1);$("pCoin").textContent=L.coin+(L.exit?" (closed)":"");
+  $("pBot").textContent=L.bot;$("pEntry").textContent=fmt(L.entry);$("pNow").textContent=`${fmt(px)} (${pct(mv)})`;const p=$("pPnl");p.textContent=sgn(res);p.style.color=res>=0?"var(--up)":"var(--dn)"}}
 
-function drawWheel(now){const[x,W,H]=fit($("wheel"));x.clearRect(0,0,W,H);const cx=W/2,cy=H/2,R=Math.min(W,H)/2-34;
- const g=x.createRadialGradient(cx,cy,0,cx,cy,R*1.1);g.addColorStop(0,"#0d2a20");g.addColorStop(1,"transparent");x.fillStyle=g;x.fillRect(0,0,W,H);
- const t=now/1000;
- // thread ring: many thin wobbling loops
- x.lineWidth=.7;for(let k=0;k<46;k++){const ph=k*2.39,rr=R*.56+Math.sin(t*.7+ph)*R*.05;x.strokeStyle=`rgba(62,240,138,${.07+.05*Math.sin(t+ph)})`;x.beginPath();
-  for(let a=0;a<=64;a++){const th=a/64*Math.PI*2,w=rr+Math.sin(th*3+ph+t*.9)*R*.035+Math.cos(th*5-ph)*R*.02;const px=cx+Math.cos(th+t*.05)*w,py=cy+Math.sin(th+t*.05)*w;a?x.lineTo(px,py):x.moveTo(px,py)}x.stroke()}
- // outer segmented ring
- x.lineWidth=4;for(let k=0;k<24;k++){const a0=k/24*Math.PI*2+t*.08;x.strokeStyle=k%3===0?"#2fd6a8":"#123a30";x.beginPath();x.arc(cx,cy,R*.86,a0,a0+.18);x.stroke()}
- // check icons on an inner ring
- const s=step,el=s?(now-s.t0)/1000:0;
- CHECKS.forEach((c,i)=>{const a=-Math.PI/2+i/CHECKS.length*Math.PI*2+Math.PI/CHECKS.length,r=R*.36,px=cx+Math.cos(a)*r,py=cy+Math.sin(a)*r;
-  let col="#2a4a42",glow=0;if(s){const tt=.35+i*.28;if(el>tt+.2){col=s.res[i].ok?"#3ef08a":"#ff4d6d";glow=12}else if(el>tt){col="#ffd24d";glow=16}}
-  x.shadowColor=col;x.shadowBlur=glow;x.fillStyle="#08130f";x.strokeStyle=col;x.lineWidth=2;x.beginPath();x.arc(px,py,15,0,7);x.fill();x.stroke();x.shadowBlur=0;
-  x.fillStyle=col;x.font="600 9px ui-monospace,monospace";x.textAlign="center";x.textBaseline="middle";x.fillText(SHORT[i],px,py)});
- // bot nodes
- BOTS.forEach(b=>{const a=-Math.PI/2+b.i/8*Math.PI*2,px=cx+Math.cos(a)*R,py=cy+Math.sin(a)*R,on=s&&s.bot===b&&!s.done;
-  if(on){const q=Math.min(1,el/.4);x.strokeStyle=b.c;x.lineWidth=1.5;x.setLineDash([4,5]);x.lineDashOffset=-t*30;x.beginPath();x.moveTo(px,py);
-   x.quadraticCurveTo(cx+Math.cos(a+.5)*R*.5,cy+Math.sin(a+.5)*R*.5,px+(cx-px)*q,py+(cy-py)*q);x.stroke();x.setLineDash([]);
-   for(let k=0;k<3;k++){const u=((t*.8+k/3)%1);x.fillStyle=b.c;x.beginPath();x.arc(px+(cx-px)*u,py+(cy-py)*u,2.2,0,7);x.fill()}}
-  x.shadowColor=b.c;x.shadowBlur=on?26:8;x.fillStyle=b.c;x.beginPath();x.arc(px,py,on?17:13,0,7);x.fill();x.shadowBlur=0;
-  x.fillStyle="#04100b";x.font="700 9px ui-monospace,monospace";x.textAlign="center";x.textBaseline="middle";x.fillText(b.n.slice(0,2),px,py);
-  x.fillStyle="#cfe";x.font="600 10px ui-monospace,monospace";x.fillText(b.n,px,py+(py>cy?28:-26));
-  const pn=b.cash-10000;if(pn){x.fillStyle=pn>=0?"#3ef08a":"#ff4d6d";x.font="9px ui-monospace,monospace";x.fillText(sgn(pn),px,py+(py>cy?40:-38))}});
- // core
- const pulse=1+.04*Math.sin(t*3);x.shadowColor="#3ef08a";x.shadowBlur=30;x.fillStyle="#071a12";x.strokeStyle="#3ef08a";x.lineWidth=2;
- x.beginPath();x.arc(cx,cy,R*.2*pulse,0,7);x.fill();x.stroke();x.shadowBlur=0;
- x.fillStyle="#e8fff3";x.font=`800 ${Math.round(R*.09)}px ui-monospace,monospace`;x.textAlign="center";x.textBaseline="middle";
- x.fillText(s?s.coin:"…",cx,cy-R*.03);x.fillStyle="#3ef08a";x.font="600 10px ui-monospace,monospace";
- let label="THINKING";if(s&&!s.done){const i=Math.min(CHECKS.length-1,Math.floor(Math.max(0,el-.35)/.28));label=el<.35?"READING":"CHECKING "+CHECKS[i].toUpperCase()}else if(s)label="DECIDED";
- x.fillText(label,cx,cy+R*.08)}
+// ---------- compact signal wheel: still ring; only the active check moves, and it settles at the verdict
+function drawWheel(now){const[x,W,H]=fit($("wheel"));x.clearRect(0,0,W,H);const cx=W/2,cy=H/2,R=Math.min(W,H)/2-26,s=step,el=s?(now-s.t0)/1000:0;
+ x.strokeStyle="#293341";x.lineWidth=1;x.beginPath();x.arc(cx,cy,R,0,7);x.stroke();x.beginPath();x.arc(cx,cy,R*.55,0,7);x.stroke();
+ const done=s&&(s.done||el>LEAD+CHECKS.length*STEP);
+ BOTS.forEach(b=>{const a=-Math.PI/2+b.i/8*Math.PI*2,px=cx+Math.cos(a)*R,py=cy+Math.sin(a)*R,on=s&&s.bot===b;
+  if(on){x.strokeStyle=b.c;x.globalAlpha=.6;x.beginPath();x.moveTo(px,py);x.lineTo(cx,cy);x.stroke();x.globalAlpha=1}
+  x.fillStyle=on?b.c:"#151B23";x.strokeStyle=b.c;x.lineWidth=1.5;x.beginPath();x.arc(px,py,on?8:6,0,7);x.fill();x.stroke();
+  x.fillStyle=on?"#E6EDF3":"#8B98A9";x.font=`${on?600:400} 10px system-ui,sans-serif`;x.textAlign=px<cx-4?"right":px>cx+4?"left":"center";x.textBaseline="middle";
+  x.fillText(b.n,px+(px<cx-4?-12:px>cx+4?12:0),py+(Math.abs(px-cx)<4?(py<cy?-14:14):0))});
+ CHECKS.forEach((c,i)=>{const a=-Math.PI/2+i/CHECKS.length*Math.PI*2,r=R*.55,px=cx+Math.cos(a)*r,py=cy+Math.sin(a)*r;
+  let col="#3A4656",rad=5;if(s){const t0=LEAD+i*STEP;if(done||el>t0+STEP)col=s.res[i].ok?"#3DDC97":"#FF6B6B";else if(el>=t0){col="#F2B84B";rad=5+1.5*Math.sin((el-t0)/STEP*Math.PI)}}
+  x.fillStyle=col;x.beginPath();x.arc(px,py,rad,0,7);x.fill()});
+ x.fillStyle="#E6EDF3";x.font="600 14px ui-monospace,monospace";x.textAlign="center";x.textBaseline="middle";x.fillText(s?s.coin:"",cx,cy-6);
+ x.fillStyle=done?"#8B98A9":"#F2B84B";x.font="10px system-ui,sans-serif";const ai=Math.min(CHECKS.length-1,Math.floor(Math.max(0,el-LEAD)/(STEP||1)));
+ x.fillText(!s?"":done?"decided":CHECKS[ai].toLowerCase(),cx,cy+10)}
 
-function drawRadar(now){const c=$("radar");if(!c.offsetParent)return;const[x,W,H]=fit(c);x.clearRect(0,0,W,H);const cx=W/2,cy=H/2,R=Math.min(W,H)/2-8;
- x.strokeStyle="#163a2e";x.lineWidth=1;for(let k=1;k<=4;k++){x.beginPath();x.arc(cx,cy,R*k/4,0,7);x.stroke()}
- x.beginPath();x.moveTo(cx-R,cy);x.lineTo(cx+R,cy);x.moveTo(cx,cy-R);x.lineTo(cx,cy+R);x.stroke();
- const sw=(now/1000*1.3)%(Math.PI*2);for(let k=0;k<30;k++){x.strokeStyle=`rgba(62,240,138,${.25*(1-k/30)})`;x.lineWidth=3;x.beginPath();x.moveTo(cx,cy);x.lineTo(cx+Math.cos(sw-k*.025)*R,cy+Math.sin(sw-k*.025)*R);x.stroke()}
- S.coins.forEach((c,i)=>{const t=S.tick[c],ch=t?t.change:0,r=R*(.25+i*.2),a=i*1.7;const px=cx+Math.cos(a)*r,py=cy+Math.sin(a)*r;
-  x.fillStyle=ch>=0?"#3ef08a":"#ff4d6d";x.beginPath();x.arc(px,py,c===S.coin?5:3.5,0,7);x.fill();x.fillStyle="#cfe";x.font="600 10px ui-monospace,monospace";x.fillText(c,px+7,py-6)});
- const cut=Date.now()-9e4;S.blips=S.blips.filter(b=>b.t>cut);for(const b of S.blips){const i=S.coins.indexOf(b.coin),r=R*(.25+i*.2)+((b.t/7)%14-7),a=b.ang;
-  const al=1-(Date.now()-b.t)/9e4;x.fillStyle=(b.ok?"rgba(62,240,138,":"rgba(255,77,109,")+al+")";x.beginPath();x.arc(cx+Math.cos(a)*r,cy+Math.sin(a)*r,2.2,0,7);x.fill()}
- x.fillStyle="#3ef08a";x.beginPath();x.arc(cx,cy,4,0,7);x.fill()}
-
-function drawChart(){const cv=$("chart"),cs=series(S.coin);if(!cs)return;const[x,W,H]=fit(cv);x.clearRect(0,0,W,H);
- const n=Math.min(cs.length,Math.max(40,Math.floor((W-70)/7))),d=cs.slice(-n),pad=70,ch=H*.78,vh=H*.16;
- const cl=cs.map(r=>r[4]),e9=ema(cl,9).slice(-n),e21=ema(cl,21).slice(-n);
- let hi=Math.max(...d.map(r=>r[2])),lo=Math.min(...d.map(r=>r[3]));const m=(hi-lo)*.08||1;hi+=m;lo-=m;
- const Y=v=>8+(hi-v)/(hi-lo)*(ch-8),bw=(W-pad)/n,X=i=>i*bw+bw/2,vmax=Math.max(...d.map(r=>r[5]))||1;
- x.font="10px ui-monospace,monospace";x.textAlign="left";x.textBaseline="middle";
- for(let k=0;k<=5;k++){const v=lo+(hi-lo)*k/5,y=Y(v);x.strokeStyle="#0f2420";x.beginPath();x.moveTo(0,y);x.lineTo(W-pad,y);x.stroke();x.fillStyle="#5d7a72";x.fillText(fmt(v),W-pad+6,y)}
- d.forEach((r,i)=>{const up=r[4]>=r[1],col=up?"#3ef08a":"#ff4d6d";x.strokeStyle=col;x.fillStyle=col;x.beginPath();x.moveTo(X(i),Y(r[2]));x.lineTo(X(i),Y(r[3]));x.stroke();
-  const y1=Y(Math.max(r[1],r[4])),y2=Y(Math.min(r[1],r[4]));x.fillRect(X(i)-bw*.35,y1,bw*.7,Math.max(1,y2-y1));
-  x.globalAlpha=.45;const vhh=r[5]/vmax*vh;x.fillRect(X(i)-bw*.35,H-vhh-14,bw*.7,vhh);x.globalAlpha=1});
- [[e9,"#ffd24d"],[e21,"#8a7dff"]].forEach(([e,c])=>{x.strokeStyle=c;x.lineWidth=1.4;x.beginPath();e.forEach((v,i)=>i?x.lineTo(X(i),Y(v)):x.moveTo(X(i),Y(v)));x.stroke()});x.lineWidth=1;
+// ---------- chart: lines stay at their exact price; colliding labels merge into one counted marker
+function drawChart(){const cv=$("chart"),cs=series(S.coin);if(!cs)return;const[x,W,H]=fit(cv);x.clearRect(0,0,W,H);S.markers=[];
+ const pad=W<500?68:72,n=Math.min(cs.length,Math.max(40,Math.floor((W-pad)/(W<500?5:7)))),d=cs.slice(-n),ch=H*.8,vh=H*.13;
+ const cl=cs.map(r=>r[4]),e9=ema(cl,9).slice(-n),e21=ema(cl,21).slice(-n),opens=BOTS.map(b=>b.pos[S.coin]).filter(Boolean);
+ let hi=Math.max(...d.map(r=>r[2]),...opens.map(p=>p.entry)),lo=Math.min(...d.map(r=>r[3]),...opens.map(p=>p.stop));const m=(hi-lo)*.06||1;hi+=m;lo-=m;
+ const Y=v=>6+(hi-v)/(hi-lo)*(ch-6),bw=(W-pad)/n,X=i=>i*bw+bw/2,vmax=Math.max(...d.map(r=>r[5]))||1;
+ x.font="11px ui-monospace,monospace";x.textBaseline="middle";x.textAlign="left";
+ for(let k=0;k<=4;k++){const v=lo+(hi-lo)*k/4,y=Y(v);x.strokeStyle="#1F2833";x.lineWidth=1;x.beginPath();x.moveTo(0,y);x.lineTo(W-pad,y);x.stroke();x.fillStyle="#5C6878";x.fillText(fmt(v),W-pad+6,y)}
+ d.forEach((r,i)=>{const col=r[4]>=r[1]?"#3DDC97":"#FF6B6B";x.strokeStyle=col;x.fillStyle=col;x.beginPath();x.moveTo(X(i),Y(r[2]));x.lineTo(X(i),Y(r[3]));x.stroke();
+  const y1=Y(Math.max(r[1],r[4])),y2=Y(Math.min(r[1],r[4]));x.fillRect(X(i)-bw*.33,y1,Math.max(1,bw*.66),Math.max(1,y2-y1));
+  x.globalAlpha=.35;const h=r[5]/vmax*vh;x.fillRect(X(i)-bw*.33,H-h-16,Math.max(1,bw*.66),h);x.globalAlpha=1});
+ [[e9,"#F2B84B"],[e21,"#8FA3FF"]].forEach(([e,c])=>{x.strokeStyle=c;x.lineWidth=1.2;x.beginPath();e.forEach((v,i)=>i?x.lineTo(X(i),Y(v)):x.moveTo(X(i),Y(v)));x.stroke()});x.lineWidth=1;
+ // exact-price lines
+ const lines=[];for(const p of opens){lines.push({y:Y(p.entry),price:p.entry,kind:"entry",bot:p.bot,c:p.c});lines.push({y:Y(p.stop),price:p.stop,kind:"stop",bot:p.bot,c:"#FF6B6B"})}
+ for(const l of lines){x.setLineDash(l.kind==="entry"?[4,4]:[2,4]);x.strokeStyle=l.kind==="entry"?l.c:"#FF6B6B99";x.beginPath();x.moveTo(0,l.y);x.lineTo(W-pad,l.y);x.stroke()}x.setLineDash([]);
+ // labels: group anything closer than 16px, one marker per group
+ lines.sort((a,b)=>a.y-b.y);const groups=[];for(const l of lines){const g=groups[groups.length-1];if(g&&l.y-g[g.length-1].y<16)g.push(l);else groups.push([l])}
+ x.font="600 11px system-ui,sans-serif";
+ for(const g of groups){const y=g.reduce((a,l)=>a+l.y,0)/g.length,one=g.length===1,l0=g[0];
+  const txt=one?(l0.kind==="entry"?`${l0.bot} entry`:`${l0.bot} stop`):`${g.length} lines`;const w=x.measureText(txt).width+12;
+  x.fillStyle="#0D1117";x.strokeStyle=one?(l0.kind==="entry"?l0.c:"#FF6B6B"):"#8B98A9";x.beginPath();x.roundRect(6,y-9,w,18,4);x.fill();x.stroke();
+  x.fillStyle=one?(l0.kind==="entry"?l0.c:"#FF6B6B"):"#E6EDF3";x.textAlign="left";x.fillText(txt,12,y+.5);
+  S.markers.push({x:6,y:y-9,w,h:18,items:g})}
+ // buy / exit tags on the candles (DEMO)
  const t0=d[0][0]*1000,sec=d.length>1?(d[1][0]-d[0][0])*1000:3e5,idx=t=>Math.min(n-1,Math.max(0,Math.round((t-t0)/sec)));
- const tag=(i,v,txt,c,below)=>{const px=X(i),py=Y(v);x.fillStyle=c;x.beginPath();x.moveTo(px,py+(below?6:-6));x.lineTo(px-5,py+(below?14:-14));x.lineTo(px+5,py+(below?14:-14));x.fill();
-  x.font="700 9px ui-monospace,monospace";const w=x.measureText(txt).width+8;x.fillRect(px-w/2,py+(below?14:-28),w,14);x.fillStyle="#04100b";x.textAlign="center";x.fillText(txt,px,py+(below?21:-21));x.textAlign="left"};
- for(const tr of S.trades.filter(t=>t.coin===S.coin)){if(tr.t>=t0)tag(idx(tr.t),tr.entry,"Buy","#3ef08a",true);if(tr.exitT>=t0)tag(idx(tr.exitT),tr.exit,sgn(tr.pnl),tr.pnl>=0?"#3ef08a":"#ff4d6d",false)}
- for(const b of BOTS){const p=b.pos[S.coin];if(!p)continue;x.setLineDash([5,5]);x.strokeStyle=b.c;x.beginPath();x.moveTo(0,Y(p.entry));x.lineTo(W-pad,Y(p.entry));x.stroke();
-  x.strokeStyle="#ff4d6d88";const st=p.entry*.994;x.beginPath();x.moveTo(0,Y(st));x.lineTo(W-pad,Y(st));x.stroke();x.setLineDash([]);
-  x.fillStyle=b.c;x.fillText(`${b.n} entry ${fmt(p.entry)}`,6,Y(p.entry)-8);x.fillStyle="#ff4d6d";x.fillText("stop",6,Math.min(Y(st)+8,ch-4));if(p.t>=t0)tag(idx(p.t),p.entry,"Buy","#3ef08a",true)}
- const last=d[d.length-1][4],ly=Y(last),up=last>=d[d.length-1][1];x.setLineDash([2,3]);x.strokeStyle="#ffffff44";x.beginPath();x.moveTo(0,ly);x.lineTo(W-pad,ly);x.stroke();x.setLineDash([]);
- x.fillStyle=up?"#1fbf6a":"#c43354";x.fillRect(W-pad+2,ly-9,pad-4,18);x.fillStyle="#fff";x.font="700 10px ui-monospace,monospace";x.fillText(fmt(last),W-pad+6,ly);
- x.fillStyle="#5d7a72";x.font="10px ui-monospace,monospace";x.textAlign="center";for(let i=0;i<n;i+=Math.ceil(n/6))x.fillText(hhmm(d[i][0]*1000),X(i),H-5);
- if(S.hover!=null&&S.hover<W-pad){const i=Math.max(0,Math.min(n-1,Math.floor(S.hover/bw))),r=d[i];x.strokeStyle="#ffffff33";x.beginPath();x.moveTo(X(i),0);x.lineTo(X(i),H-14);x.stroke();
-  x.textAlign="left";x.fillStyle="#cfe";x.fillText(`${hhmm(r[0]*1000)}  O ${fmt(r[1])}  H ${fmt(r[2])}  L ${fmt(r[3])}  C ${fmt(r[4])}`,8,14)}
- const t=S.tick[S.coin];$("pair").textContent=S.coin+"/USD";$("cmeta").innerHTML=`${S.tf} · last <b>${fmt(last)}</b>`+(t?` · <span class="${t.change>=0?"up":"dn"}">${t.change>=0?"+":""}${t.change.toFixed(2)}%</span> 24h`:"")+` · <span style="color:#ffd24d">EMA 9</span> <span style="color:#8a7dff">EMA 21</span>`}
+ const tri=(i,v,c,below)=>{const px=X(i),py=Y(v)+(below?7:-7);x.fillStyle=c;x.beginPath();x.moveTo(px,py);x.lineTo(px-4,py+(below?7:-7));x.lineTo(px+4,py+(below?7:-7));x.fill()};
+ for(const p of opens)if(p.t>=t0)tri(idx(p.t),p.entry,"#3DDC97",true);
+ for(const tr of S.trades.filter(t=>t.coin===S.coin)){if(tr.t>=t0)tri(idx(tr.t),tr.entry,"#3DDC97",true);if(tr.exitT>=t0)tri(idx(tr.exitT),tr.exit,"#FF6B6B",false)}
+ // last price
+ const last=d[d.length-1][4],ly=Y(last),up=last>=d[d.length-1][1];x.fillStyle=up?"#3DDC97":"#FF6B6B";x.fillRect(W-pad+1,ly-9,pad-2,18);
+ x.fillStyle="#0D1117";x.font="600 11px ui-monospace,monospace";x.textAlign="left";x.fillText(fmt(last),W-pad+5,ly+.5);
+ x.fillStyle="#5C6878";x.font="11px ui-monospace,monospace";x.textAlign="center";const every=Math.ceil(n/(W<500?4:7));for(let i=every;i<n;i+=every)x.fillText(hhmm(d[i][0]*1000),X(i),H-6);
+ if(S.hover&&S.hover.x<W-pad&&!S.hover.marker){const i=Math.max(0,Math.min(n-1,Math.floor(S.hover.x/bw))),r=d[i];x.strokeStyle="#ffffff26";x.beginPath();x.moveTo(X(i),0);x.lineTo(X(i),H-18);x.stroke();
+  x.textAlign="right";x.fillStyle="#8B98A9";x.fillText(`${hhmm(r[0]*1000)}  O ${fmt(r[1])}  H ${fmt(r[2])}  L ${fmt(r[3])}  C ${fmt(r[4])}`,W-pad-6,12)}
+ const t=S.tick[S.coin];$("pair").textContent=S.coin+"/USD";$("cpx").textContent=fmt(last);
+ const cg=$("cchg");if(t){cg.textContent=pct(t.change)+" 24h";cg.className="num "+(t.change>=0?"up":"dn")}}
+function showTip(px,py){const m=S.markers.find(m=>px>=m.x&&px<=m.x+m.w&&py>=m.y&&py<=m.y+m.h),tip=$("tip");if(!m){tip.style.display="none";return false}
+ tip.innerHTML=m.items.map(l=>`<div><span style="color:${l.kind==="entry"?l.c:"#FF6B6B"}">${l.bot}</span> ${l.kind} <b>${fmt(l.price)}</b></div>`).join("")+'<div class="dim" style="font-size:10px;margin-top:2px">DEMO</div>';
+ tip.style.display="block";tip.style.left=(m.x+m.w+6)+"px";tip.style.top=(m.y+8)+"px";return true}
+const cv=$("chart");
+cv.addEventListener("mousemove",e=>{const mk=showTip(e.offsetX,e.offsetY);S.hover={x:e.offsetX,marker:mk};drawChart()});
+cv.addEventListener("mouseleave",()=>{S.hover=null;$("tip").style.display="none";drawChart()});
+cv.addEventListener("click",e=>showTip(e.offsetX,e.offsetY));
 
-function spark(c,data,col){const[x,W,H]=fit(c);x.clearRect(0,0,W,H);if(!data||data.length<2)return;const hi=Math.max(...data),lo=Math.min(...data),r=hi-lo||1;
- const gr=x.createLinearGradient(0,0,0,H);gr.addColorStop(0,col+"55");gr.addColorStop(1,col+"00");x.beginPath();data.forEach((v,i)=>{const px=i/(data.length-1)*W,py=2+(hi-v)/r*(H-4);i?x.lineTo(px,py):x.moveTo(px,py)});
- x.strokeStyle=col;x.lineWidth=1.5;x.stroke();x.lineTo(W,H);x.lineTo(0,H);x.fillStyle=gr;x.fill()}
-function buildCoinbar(){$("coinbar").innerHTML=S.coins.map(c=>`<div class="cc" id="cc_${c}" onclick="pick('${c}')"><div class="nm">${c} <small>${S.names[c]}</small></div><canvas id="sp_${c}"></canvas>
- <div class="px" id="px_${c}">–</div><div class="ln"><span id="ch_${c}"></span><span id="vo_${c}"></span></div><div class="rng"><i id="rg_${c}"></i></div>
- <div class="ln"><span id="lo_${c}"></span><span id="sd_${c}"></span><span id="hi_${c}"></span></div><div class="bal2"><i id="bb_${c}"></i></div><div class="ln"><span id="bl_${c}"></span><span>bids vs asks ±0.5%</span></div></div>`).join("");
+// ---------- coin strip
+function buildStrip(){$("strip").innerHTML=S.coins.map(c=>`<div class="cc" id="cc_${c}" onclick="pick('${c}')"><span class="sym">${c}</span><span class="p" id="px_${c}">–</span><span class="c" id="ch_${c}"></span>
+ <div class="m"><span id="rg_${c}"></span><span id="vo_${c}"></span><span id="sd_${c}"></span><span id="bl_${c}"></span></div></div>`).join("");
  $("ctabs").innerHTML=S.coins.map(c=>`<button id="ct_${c}" onclick="pick('${c}')">${c}</button>`).join("");
  $("tfs").innerHTML=["1m","5m","15m","1h"].map(t=>`<button id="tf_${t}" onclick="pickTf('${t}')">${t}</button>`).join("")}
-function drawCoinbar(){for(const c of S.coins){const t=S.tick[c];if(!t)continue;const up=t.change>=0;$("cc_"+c).className="cc"+(c===S.coin?" on":"");
- $("px_"+c).textContent="$"+fmt(t.last);$("ch_"+c).innerHTML=`<b class="${up?"up":"dn"}">${up?"+":""}${t.change.toFixed(2)}%</b> 24h`;$("vo_"+c).textContent="vol $"+big(t.volume);
- const pos=t.high>t.low?(t.last-t.low)/(t.high-t.low)*100:50;$("rg_"+c).style.left=`calc(${pos}% - 1px)`;$("lo_"+c).textContent="L "+fmt(t.low);$("hi_"+c).textContent="H "+fmt(t.high);
- $("sd_"+c).textContent=t.spread!=null?"spread "+t.spread.toFixed(3)+"%":"";const bal=t.balance??50;$("bb_"+c).style.width=bal+"%";$("bl_"+c).textContent=`bids ${bal.toFixed(0)}%`;
- spark($("sp_"+c),t.spark,up?"#3ef08a":"#ff4d6d")}
+function drawStrip(){for(const c of S.coins){const t=S.tick[c];if(!t)continue;$("cc_"+c).className="cc"+(c===S.coin?" on":"");$("px_"+c).textContent=fmt(t.last);
+ const ch=$("ch_"+c);ch.textContent=pct(t.change);ch.className="c "+(t.change>=0?"up":"dn");
+ const rd=t.last>=1000?0:2;$("rg_"+c).textContent=`${fmt(t.low,rd)}–${fmt(t.high,rd)}`;$("vo_"+c).textContent="vol $"+big(t.volume);
+ $("sd_"+c).textContent=t.spread!=null?`spr ${t.spread.toFixed(2)}%`:"";$("bl_"+c).textContent=`bids ${(t.balance??50).toFixed(0)}%`}
  S.coins.forEach(c=>$("ct_"+c).className=c===S.coin?"on":"");["1m","5m","15m","1h"].forEach(t=>$("tf_"+t).className=t===S.tf?"on":"")}
-function pick(c){S.coin=c;drawCoinbar();loadMarket()}
-function pickTf(t){S.tf=t;drawCoinbar();loadMarket()}
-$("chart").addEventListener("mousemove",e=>{S.hover=e.offsetX;drawChart()});$("chart").addEventListener("mouseleave",()=>{S.hover=null;drawChart()});
+function pick(c){S.coin=c;drawStrip();loadMarket()}function pickTf(t){S.tf=t;drawStrip();loadMarket()}
 
-function loop(now){drawWheel(now);drawRadar(now);if(step&&!step.done&&(now-step.t0)/1000>.35+CHECKS.length*.28+.4)finishScan();requestAnimationFrame(loop)}
-async function boot(){buildCoinbar();try{const i=await j("/api/info");S.demo=i.demo}catch(e){}
+// ?stack=N : test view with N bots entered at (almost) the same price on the shown coin (made-up, DEMO)
+function stackTest(nb){const px=price(S.coin),now=Date.now()-6e5;for(let i=0;i<nb;i++)openPos(BOTS[i],S.coin,px*(1+i*.00004),now)}
+
+function loop(now){drawWheel(now);if(step&&!step.done&&(now-step.t0)/1000>LEAD+CHECKS.length*STEP+.3)finishScan();if(step&&!step.done)renderSide();if(!CALM)requestAnimationFrame(loop)}
+async function boot(){buildStrip();if(matchMedia("(max-width:900px)").matches)$("logbox").open=false;
  for(const c of S.coins)S.candles[c+"|1h"]=S.candles[c+"|1h"]||demoCandles(c,"1h");
- await Promise.all([loadMarket(),loadTickers()]);renderSide();requestAnimationFrame(loop);startScan();
+ await Promise.all([loadMarket(),loadTickers()]);if(P.get("stack"))stackTest(Math.min(8,+P.get("stack")||4));
+ renderSide();startScan();requestAnimationFrame(loop);
  setInterval(()=>{if(!step||step.done)startScan()},3200);setInterval(loadMarket,15000);setInterval(loadTickers,10000);
- setInterval(()=>{if(!S.live.mkt&&!S.live.tick){wiggle();drawChart();drawCoinbar()}renderSide()},2000);setInterval(()=>$("clock").textContent=new Date().toLocaleString(),1000)}
-window.addEventListener("resize",drawChart);boot();
+ setInterval(()=>{if(!S.live.mkt&&!S.live.tick){wiggle();drawChart();drawStrip()}status();renderSide()},2000)}
+window.addEventListener("resize",()=>{drawChart();drawWheel(performance.now())});boot();
 </script></body></html>
 """
 

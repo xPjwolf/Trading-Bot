@@ -57,9 +57,12 @@ def get(path, method="GET"):
     except urllib.error.HTTPError as e:
         return e.code, "", e.headers
 st, page, hd = get("/")
-check("/ = the desk page", st == 200 and "Trading <span>Desk</span>" in page and hd["Content-Type"].startswith("text/html"))
+check("/ = the desk page", st == 200 and "Trading Desk</div>" in page and hd["Content-Type"].startswith("text/html"))
 check("...says plainly that the bots' thinking is an animation, not real decisions",
-      "not the bots' real decisions" in page and "DEMO" in page)
+      "not the bots' real decisions" in page and page.count('class="demo"') >= 5)
+check("...overlapping entry/stop labels merge into one counted marker (lines stay at their exact price)",
+      "colliding labels merge" in page and "lines`" in page)
+check("...motion stops for people who ask for reduced motion", "prefers-reduced-motion" in page)
 check("...needs nothing from the internet to draw (no outside scripts)", "<script src" not in page and "cdn." not in page)
 st, body, _ = get("/api/info")
 check("/api/info lists the terminal's coins", st == 200 and [x["coin"] for x in json.loads(body)["coins"]] == desk.coins.ORDER)
