@@ -255,7 +255,7 @@ td{padding:6px 4px;border-bottom:1px solid #0f1f1b}td.n,th.n{text-align:right}
 #wheelP .side{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}#wheelP .side .bars{grid-column:1/-1}
 #wheel{min-height:360px;height:360px}.coinbar .in{grid-template-columns:repeat(2,1fr);padding:6px 8px;gap:6px}
 .cc{grid-template-columns:1fr 64px;padding:6px 8px}.cc canvas{width:64px;height:30px}.cc .px{font-size:14px}
-.bal .v{font-size:24px}h1{font-size:19px}.wrap{padding:10px 10px 190px}#radarP{display:none}.stat .v{font-size:18px}}
+.bal .v{font-size:24px}h1{font-size:19px}.wrap{padding:10px 10px 10px}.coinbar{position:static;border-top:0;background:none}#radarP{display:none}.stat .v{font-size:18px}}
 </style></head><body><div class="wrap">
 <header><div class="logo"></div><div><h1>Trading <span>Desk</span></h1>
 <div class="sub"><span id="clock"></span> · BTC ETH SOL ZEC · paper · <span id="mode" class="pill demo">DEMO</span></div></div>
@@ -441,7 +441,7 @@ function drawChart(){const cv=$("chart"),cs=series(S.coin);if(!cs)return;const[x
  for(const tr of S.trades.filter(t=>t.coin===S.coin)){if(tr.t>=t0)tag(idx(tr.t),tr.entry,"Buy","#3ef08a",true);if(tr.exitT>=t0)tag(idx(tr.exitT),tr.exit,sgn(tr.pnl),tr.pnl>=0?"#3ef08a":"#ff4d6d",false)}
  for(const b of BOTS){const p=b.pos[S.coin];if(!p)continue;x.setLineDash([5,5]);x.strokeStyle=b.c;x.beginPath();x.moveTo(0,Y(p.entry));x.lineTo(W-pad,Y(p.entry));x.stroke();
   x.strokeStyle="#ff4d6d88";const st=p.entry*.994;x.beginPath();x.moveTo(0,Y(st));x.lineTo(W-pad,Y(st));x.stroke();x.setLineDash([]);
-  x.fillStyle=b.c;x.fillText(`${b.n} entry ${fmt(p.entry)}`,6,Y(p.entry)-8);x.fillStyle="#ff4d6d";x.fillText("stop",6,Y(st)+8);if(p.t>=t0)tag(idx(p.t),p.entry,"Buy","#3ef08a",true)}
+  x.fillStyle=b.c;x.fillText(`${b.n} entry ${fmt(p.entry)}`,6,Y(p.entry)-8);x.fillStyle="#ff4d6d";x.fillText("stop",6,Math.min(Y(st)+8,ch-4));if(p.t>=t0)tag(idx(p.t),p.entry,"Buy","#3ef08a",true)}
  const last=d[d.length-1][4],ly=Y(last),up=last>=d[d.length-1][1];x.setLineDash([2,3]);x.strokeStyle="#ffffff44";x.beginPath();x.moveTo(0,ly);x.lineTo(W-pad,ly);x.stroke();x.setLineDash([]);
  x.fillStyle=up?"#1fbf6a":"#c43354";x.fillRect(W-pad+2,ly-9,pad-4,18);x.fillStyle="#fff";x.font="700 10px ui-monospace,monospace";x.fillText(fmt(last),W-pad+6,ly);
  x.fillStyle="#5d7a72";x.font="10px ui-monospace,monospace";x.textAlign="center";for(let i=0;i<n;i+=Math.ceil(n/6))x.fillText(hhmm(d[i][0]*1000),X(i),H-5);
