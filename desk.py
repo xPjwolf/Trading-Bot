@@ -350,7 +350,7 @@ function readings(coin){const cs=series(coin),t=S.tick[coin]||{};if(!cs||cs.leng
  const vol=cs.slice(-20).map(r=>r[5]),vAvg=vol.reduce((a,b)=>a+b,0)/vol.length,atr=cs.slice(-14).reduce((a,r)=>a+(r[2]-r[3]),0)/14/last*100;
  const pos=t.high>t.low?(t.last-t.low)/(t.high-t.low):.5;
  return[[above||R<35,above?"price above 21-EMA":R<35?`oversold, RSI ${R.toFixed(0)}`:"price below 21-EMA"],[R>30&&R<72,`RSI ${R.toFixed(0)}`],
-  [cs[cs.length-1][5]>vAvg*.8,`volume ${(cs[cs.length-1][5]/vAvg).toFixed(1)}× avg`],[(t.balance??50)>48,`bids ${(t.balance??50).toFixed(0)}% of book`],
+  [cs[cs.length-1][5]>vAvg*.8,`volume ${(cs[cs.length-1][5]/vAvg).toFixed(1)}× avg`],[t.balance!=null&&t.balance>48,t.balance!=null?`bids ${t.balance.toFixed(0)}% of book`:"order book unavailable"],
   [pos>.03&&pos<.97,`${(pos*100).toFixed(0)}% of 24h range`],[atr<1.2,`range ${atr.toFixed(2)}% a bar`]].map(([ok,why])=>({ok:ok&&Math.random()>.08,why}))}
 
 const STEP=.32,LEAD=.25;   // reduced motion keeps the same steps, shown as still states (no pulse, no frame loop)
@@ -460,7 +460,7 @@ function buildStrip(){$("strip").innerHTML=S.coins.map(c=>`<div class="cc" id="c
 function drawStrip(){for(const c of S.coins){const t=S.tick[c];if(!t)continue;$("cc_"+c).className="cc"+(c===S.coin?" on":"");$("px_"+c).textContent=fmt(t.last);
  const ch=$("ch_"+c);ch.textContent=pct(t.change);ch.className="c "+(t.change>=0?"up":"dn");
  const rd=t.last>=1000?0:2;$("rg_"+c).textContent=`${fmt(t.low,rd)}–${fmt(t.high,rd)}`;$("vo_"+c).textContent="vol $"+big(t.volume);
- const det=`spread ${t.spread!=null?t.spread.toFixed(3)+"%":"–"} · bids ${(t.balance??50).toFixed(0)}% / asks ${(100-(t.balance??50)).toFixed(0)}% (±0.5%)`;
+ const det=t.balance!=null?`spread ${t.spread!=null?t.spread.toFixed(3)+"%":"–"} · bids ${t.balance.toFixed(0)}% / asks ${(100-t.balance).toFixed(0)}% (±0.5%)`:"Order book unavailable";   // never a made-up 50/50
  const k=srcKind("t:"+c),src=k==="cb"?"Coinbase":k==="stale"?"Stale Coinbase":"Synthetic prices";
  $("sr_"+c).innerHTML=k==="cb"?"Coinbase":k==="stale"?'<span class="amb">Stale</span>':'<span class="amb">Synthetic</span>';
  $("cc_"+c).title=`${c} ${fmt(t.last)} · 24h ${fmt(t.low)}–${fmt(t.high)} · vol $${big(t.volume)} · ${det} · ${src}`;if(c===S.coin)$("cdet").textContent=`${det}${k==="cb"?"":" · "+src}`;

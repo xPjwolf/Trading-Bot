@@ -35,6 +35,18 @@ check("ticker: spread and order-book balance near the price (far orders ignored)
       abs(t["spread"] - 0.2 / 110 * 100) < 1e-9 and abs(t["balance"] - 109.9 / (109.9 + 330.3) * 100) < 1e-6, t)
 check("ticker: a 24h sparkline from hourly closes", t["spark"] == [11.0 + i for i in range(6)])
 
+def no_book(url):
+    if "/book" in url:
+        raise OSError("book down")
+    return fake_fetch(url)
+t2 = desk.Market(fetch=no_book).ticker("SOL")
+check("stats OK but the order book fails -> price and 24h numbers still show, no spread or bids/asks invented",
+      t2["last"] == 110 and "balance" not in t2 and "spread" not in t2, t2)
+t3 = desk.Market(fetch=lambda u: {"bids": [], "asks": []} if "/book" in u else fake_fetch(u)).ticker("ZEC")
+check("...same for an empty order book", "balance" not in t3 and "spread" not in t3, t3)
+t4 = desk.Market(fetch=lambda u: {"bids": [["100", "1"]], "asks": [["100.1", "1"]]} if "/book" in u else fake_fetch(u)).ticker("BTC")
+check("...a genuine 50/50 book is kept as 50/50", abs(t4["balance"] - 100 / 200.1 * 100) < 1e-6, t4)
+
 def boom(url):
     raise OSError("offline")
 st, d = desk.answer(desk.Market(fetch=boom), "/api/market", {"coin": "BTC", "tf": "5m"})
@@ -67,6 +79,7 @@ check("...line labels are real buttons with a spoken label, so keyboard focus or
       'createElement("button")' in page and "aria-label" in page and '"focus"' in page)
 check("...offline quotes are labelled 'Synthetic prices', apart from the Coinbase source and the stale warning",
       "Synthetic prices" in page and "Coinbase · " in page and "Stale Coinbase" in page)
+check("...a missing order book reads 'Order book unavailable', never a made-up 50/50", "Order book unavailable" in page and "balance??50" not in page)
 check("...the chart and every coin card carry their own source label (no shared timestamp hiding a stale or synthetic part)",
       'srcLabel("c:"' in page and 'id="sr_${c}"' in page and "Mixed sources" in page)
 check("...needs nothing from the internet to draw (no outside scripts)", "<script src" not in page and "cdn." not in page)
