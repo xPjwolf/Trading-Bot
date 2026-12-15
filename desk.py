@@ -1,6 +1,6 @@
 """desk.py - the Trading Desk: a modern, view-only screen with live charts for the coins the terminal follows.
 
-    python desk.py            # opens http://localhost:8780 with live public prices from Coinbase
+    python desk.py            # opens http://localhost:8810 with live public prices from Coinbase
     python desk.py --demo     # made-up prices only, no internet needed
     python desk.py --no-open  # don't open the browser
 
@@ -27,7 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import coins
 
-PORT = 8780                                        # outside the terminal's 8765+ range and the phone view's 8766
+PORT = 8810                                        # outside the terminal's ports 8765-8799 (phone view included)
 API = "https://api.exchange.coinbase.com"          # Coinbase's public market data (no key; the terminal uses it too)
 TIMEFRAMES = {"1m": 60, "5m": 300, "15m": 900, "1h": 3600}
 TTL = {"candles": 15, "stats": 10, "book": 5, "spark": 120}   # seconds a public answer is reused
