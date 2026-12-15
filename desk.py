@@ -242,6 +242,7 @@ details.logbox summary{list-style:none;cursor:pointer}details.logbox summary::-w
 .cc:last-child{border-right:0}.cc.on{background:#151B23;box-shadow:inset 0 2px 0 var(--txt)}
 .cc .sym{font-weight:650;grid-row:1/3;align-self:center}.cc .p{font:600 13px var(--mono);font-variant-numeric:tabular-nums}
 .cc .c{font:500 12px var(--mono);text-align:right;font-variant-numeric:tabular-nums}
+.srcl{font-size:11px;color:var(--dim)}.cc .sr{margin-left:auto}
 .cc .spk{grid-column:4;grid-row:1/3;width:60px;height:26px;align-self:center}.cc .m{grid-column:2/4;display:flex;gap:10px;font:11px var(--mono);color:var(--dim);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden}
 .note{font-size:11px;color:var(--mute);margin-top:10px}
 @media (max-width:900px){.wrap{padding:0 10px 70px}header{margin:0 -10px 10px;padding:0 10px}
@@ -259,7 +260,7 @@ details.logbox summary{list-style:none;cursor:pointer}details.logbox summary::-w
 
 <div class="main">
  <div class="panel chartP">
-  <div class="chartHead"><span class="pair" id="pair">BTC/USD</span><span class="px" id="cpx">–</span><span class="num" id="cchg"></span><span class="num dim" id="cdet"></span>
+  <div class="chartHead"><span class="pair" id="pair">BTC/USD</span><span class="px" id="cpx">–</span><span class="num" id="cchg"></span><span class="num dim" id="cdet"></span><span class="srcl" id="csrc"></span>
    <div class="tabs" id="ctabs"></div><div class="tabs r" id="tfs"></div></div>
   <div class="cwrap"><canvas id="chart"></canvas><div id="marks"></div><div id="tip" role="tooltip"></div></div>
   <div class="legend"><i style="background:#F2B84B"></i>EMA 9<i style="background:#8FA3FF"></i>EMA 21<i style="background:#E6EDF3;height:0;border-top:1px dashed #E6EDF3"></i>bot entry<i style="height:0;border-top:1px dashed #FF6B6B"></i>stop <span class="demo" style="margin-left:6px">DEMO</span> entries and stops</div>
@@ -294,7 +295,7 @@ const BOTS=[["VWAP","#6EA8FE"],["PROJECT","#F2B84B"],["SMART","#3DDC97"],["BE","
 const CHECKS=["Trend","RSI","Volume","Book","Range","ATR"];
 const DEMO_PX={BTC:90000,ETH:3200,SOL:140,ZEC:420};
 const P=new URLSearchParams(location.search);
-const S={coin:"BTC",tf:"5m",coins:["BTC","ETH","SOL","ZEC"],candles:{},tick:{},live:{mkt:false,tick:false},updated:null,
+const S={coin:"BTC",tf:"5m",coins:["BTC","ETH","SOL","ZEC"],candles:{},tick:{},src:{},
  scans:0,pass:0,block:0,checkStats:CHECKS.map(()=>[0,0]),log:[],trades:[],last:null,markers:[]};
 const fmt=(v,d)=>{if(v==null||isNaN(v))return"–";d=d??(v>=10?2:4);return v.toLocaleString("en-US",{minimumFractionDigits:d,maximumFractionDigits:d})};
 const usd=v=>(v<0?"-$":"$")+fmt(Math.abs(v),2);const sgn=v=>(v>=0?"+":"−")+fmt(Math.abs(v),2);const pct=v=>(v>=0?"+":"−")+Math.abs(v).toFixed(2)+"%";
@@ -311,20 +312,33 @@ function demoCandles(coin,tf){const sec={"1m":60,"5m":300,"15m":900,"1h":3600}[t
 function demoTick(coin){const cs=S.candles[coin+"|1h"]||demoCandles(coin,"1h");const day=cs.slice(-24),last=cs[cs.length-1][4],o=day[0][1];
  return{coin,last,open:o,change:(last/o-1)*100,high:Math.max(...day.map(r=>r[2])),low:Math.min(...day.map(r=>r[3])),
  volume:day.reduce((a,r)=>a+r[5]*r[4],0),spread:.01,balance:50+18*Math.sin(Date.now()/9e4+S.coins.indexOf(coin)*1.9),spark:day.map(r=>r[4])}}
-function wiggle(){const f={};for(const c of S.coins)f[c]=1+(Math.random()-.5)*.0012;
- for(const k in S.candles){const cs=S.candles[k],b=cs[cs.length-1],c=b[4]*f[k.split("|")[0]];b[4]=c;b[2]=Math.max(b[2],c);b[3]=Math.min(b[3],c)}
- for(const c of S.coins)S.tick[c]=demoTick(c)}
+function wiggle(){const f={};for(const c of S.coins)f[c]=1+(Math.random()-.5)*.0012;   // only synthetic surfaces move by themselves
+ for(const k in S.candles){if(srcKind("c:"+k)!=="syn")continue;const cs=S.candles[k],b=cs[cs.length-1],c=b[4]*f[k.split("|")[0]];b[4]=c;b[2]=Math.max(b[2],c);b[3]=Math.min(b[3],c)}
+ for(const c of S.coins)if(srcKind("t:"+c)==="syn")S.tick[c]=demoTick(c)}
 
 // ---------- data
 async function j(u){const r=await fetch(u,{cache:"no-store"});return r.json()}
+// Every surface keeps its own source: the chart's candles ("c:BTC|5m") and each coin card ("t:BTC").
+// cb = Coinbase answer, stale = a Coinbase answer older than STALE_MS that is still shown, syn = synthetic prices.
+const STALE_MS=60000;
+function setSrc(id,kind){S.src[id]=kind==="cb"?{kind,t:Date.now()}:{kind}}
+function srcKind(id){const x=S.src[id];if(!x)return"syn";return x.kind==="cb"&&Date.now()-x.t>STALE_MS?"stale":x.kind}
+function srcLabel(id,short){const k=srcKind(id),t=S.src[id]&&S.src[id].t;
+ return k==="cb"?(short?"Coinbase":`Coinbase · ${hms(t)}`):k==="stale"?`<span class="amb">Stale Coinbase · ${hms(t)}</span>`:`<span class="amb">Synthetic prices</span>`}
 async function loadMarket(){const k=S.coin+"|"+S.tf;try{const d=await j(`/api/market?coin=${S.coin}&tf=${S.tf}`);
- if(d.ok&&d.candles&&d.candles.length>20){S.candles[k]=d.candles;S.live.mkt=true;S.updated=Date.now()}else throw 0}
- catch(e){S.live.mkt=false;if(!S.candles[k])S.candles[k]=demoCandles(S.coin,S.tf)}status();drawChart()}
-async function loadTickers(){try{const d=await j("/api/tickers");if(d.ok){for(const c in d.tickers)S.tick[c]=d.tickers[c];S.live.tick=true;S.updated=Date.now()}else throw 0}
- catch(e){S.live.tick=false}for(const c of S.coins)if(!S.live.tick||!S.tick[c])S.tick[c]=demoTick(c);status();drawStrip()}
-function status(){const live=S.live.mkt||S.live.tick,stale=live&&Date.now()-S.updated>60000;
- $("sdot").className="sdot"+(live&&!stale?"":" amb");
- $("srcTxt").innerHTML=live?`<span class="src">Market data: </span>Coinbase · ${stale?'<span class="amb">stale, </span>':""}${hms(S.updated)}`:`<span class="src">Market data: </span><span class="amb">Synthetic prices</span>`}
+ if(d.ok&&d.candles&&d.candles.length>20){S.candles[k]=d.candles;setSrc("c:"+k,"cb")}else throw 0}
+ catch(e){if(!S.candles[k]){S.candles[k]=demoCandles(S.coin,S.tf);setSrc("c:"+k,"syn")}}   // an earlier Coinbase answer is kept and turns stale
+ status();drawChart()}
+async function loadTickers(){let got={};try{const d=await j("/api/tickers");if(d.ok)got=d.tickers||{}}catch(e){}
+ for(const c of S.coins){if(got[c]){S.tick[c]=got[c];setSrc("t:"+c,"cb")}                       // fresh Coinbase values
+  else if(!S.tick[c]||srcKind("t:"+c)==="syn"){S.tick[c]=demoTick(c);setSrc("t:"+c,"syn")}}       // missing: keep the old Coinbase card (turns stale) or show synthetic
+ status();drawStrip()}
+function chartKey(){const c=S.coin;return[c+"|"+S.tf,c+"|5m",c+"|1h"].find(k=>S.candles[k])}
+function status(){const ids=["c:"+chartKey(),...S.coins.map(c=>"t:"+c)],kinds=ids.map(srcKind);
+ const allCb=kinds.every(k=>k==="cb"),allSyn=kinds.every(k=>k==="syn");$("sdot").className="sdot"+(allCb?"":" amb");
+ const newest=Math.max(...ids.map(i=>S.src[i]&&S.src[i].t||0));
+ $("srcTxt").innerHTML=`<span class="src">Market data: </span>`+(allCb?`Coinbase · ${hms(newest)}`:allSyn?'<span class="amb">Synthetic prices</span>':kinds.every(k=>k==="stale")?`<span class="amb">Stale Coinbase · ${hms(newest)}</span>`:'<span class="amb">Mixed sources (see chart and each coin)</span>');
+ $("csrc").innerHTML=srcLabel("c:"+chartKey())}
 function price(coin){const cs=S.candles[coin+"|"+S.tf];if(coin===S.coin&&cs)return cs[cs.length-1][4];const t=S.tick[coin];return t?t.last:DEMO_PX[coin]}
 function series(coin){return S.candles[coin+"|"+S.tf]||S.candles[coin+"|5m"]||S.candles[coin+"|1h"]||null}
 
@@ -440,14 +454,16 @@ cv.addEventListener("mouseleave",()=>{S.hover=null;drawChart()});
 
 // ---------- coin strip
 function buildStrip(){$("strip").innerHTML=S.coins.map(c=>`<div class="cc" id="cc_${c}" onclick="pick('${c}')"><span class="sym">${c}</span><span class="p" id="px_${c}">–</span><span class="c" id="ch_${c}"></span><canvas class="spk" id="sp_${c}"></canvas>
- <div class="m"><span id="rg_${c}"></span><span id="vo_${c}"></span></div></div>`).join("");
+ <div class="m"><span id="rg_${c}"></span><span id="vo_${c}"></span><span class="sr" id="sr_${c}"></span></div></div>`).join("");
  $("ctabs").innerHTML=S.coins.map(c=>`<button id="ct_${c}" onclick="pick('${c}')">${c}</button>`).join("");
  $("tfs").innerHTML=["1m","5m","15m","1h"].map(t=>`<button id="tf_${t}" onclick="pickTf('${t}')">${t}</button>`).join("")}
 function drawStrip(){for(const c of S.coins){const t=S.tick[c];if(!t)continue;$("cc_"+c).className="cc"+(c===S.coin?" on":"");$("px_"+c).textContent=fmt(t.last);
  const ch=$("ch_"+c);ch.textContent=pct(t.change);ch.className="c "+(t.change>=0?"up":"dn");
  const rd=t.last>=1000?0:2;$("rg_"+c).textContent=`${fmt(t.low,rd)}–${fmt(t.high,rd)}`;$("vo_"+c).textContent="vol $"+big(t.volume);
  const det=`spread ${t.spread!=null?t.spread.toFixed(3)+"%":"–"} · bids ${(t.balance??50).toFixed(0)}% / asks ${(100-(t.balance??50)).toFixed(0)}% (±0.5%)`;
- $("cc_"+c).title=`${c} ${fmt(t.last)} · 24h ${fmt(t.low)}–${fmt(t.high)} · vol $${big(t.volume)} · ${det}`;if(c===S.coin)$("cdet").textContent=det;
+ const k=srcKind("t:"+c),src=k==="cb"?"Coinbase":k==="stale"?"Stale Coinbase":"Synthetic prices";
+ $("sr_"+c).innerHTML=k==="cb"?"Coinbase":k==="stale"?'<span class="amb">Stale</span>':'<span class="amb">Synthetic</span>';
+ $("cc_"+c).title=`${c} ${fmt(t.last)} · 24h ${fmt(t.low)}–${fmt(t.high)} · vol $${big(t.volume)} · ${det} · ${src}`;if(c===S.coin)$("cdet").textContent=`${det}${k==="cb"?"":" · "+src}`;
  spark($("sp_"+c),t.spark,t.change>=0?"#3DDC97":"#FF6B6B")}
  S.coins.forEach(c=>$("ct_"+c).className=c===S.coin?"on":"");["1m","5m","15m","1h"].forEach(t=>$("tf_"+t).className=t===S.tf?"on":"")}
 function spark(c,data,col){const[x,W,H]=fit(c);x.clearRect(0,0,W,H);if(!data||data.length<2)return;const hi=Math.max(...data),lo=Math.min(...data),r=hi-lo||1;
@@ -464,7 +480,7 @@ async function boot(){buildStrip();if(matchMedia("(max-width:900px)").matches)$(
  await Promise.all([loadMarket(),loadTickers()]);if(P.get("stack"))stackTest(Math.min(8,+P.get("stack")||4),P.get("edge"));
  renderSide();startScan();requestAnimationFrame(loop);
  setInterval(()=>{if(!step||step.done)startScan()},3200);setInterval(loadMarket,15000);setInterval(loadTickers,10000);
- setInterval(()=>{if(!S.live.mkt&&!S.live.tick){wiggle();drawChart();drawStrip()}status();renderSide()},2000)}
+ setInterval(()=>{wiggle();drawChart();drawStrip();status();renderSide()},2000)}
 window.addEventListener("resize",()=>{drawChart();drawWheel(performance.now())});boot();
 </script></body></html>
 """

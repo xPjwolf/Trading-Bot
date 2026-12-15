@@ -66,7 +66,9 @@ check("...motion stops for people who ask for reduced motion", "prefers-reduced-
 check("...line labels are real buttons with a spoken label, so keyboard focus or a tap shows each bot, line and price",
       'createElement("button")' in page and "aria-label" in page and '"focus"' in page)
 check("...offline quotes are labelled 'Synthetic prices', apart from the Coinbase source and the stale warning",
-      "Synthetic prices" in page and "Coinbase · " in page and "stale" in page)
+      "Synthetic prices" in page and "Coinbase · " in page and "Stale Coinbase" in page)
+check("...the chart and every coin card carry their own source label (no shared timestamp hiding a stale or synthetic part)",
+      'srcLabel("c:"' in page and 'id="sr_${c}"' in page and "Mixed sources" in page)
 check("...needs nothing from the internet to draw (no outside scripts)", "<script src" not in page and "cdn." not in page)
 st, body, _ = get("/api/info")
 check("/api/info lists the terminal's coins", st == 200 and [x["coin"] for x in json.loads(body)["coins"]] == desk.coins.ORDER)
