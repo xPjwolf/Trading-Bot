@@ -69,26 +69,37 @@ def get(path, method="GET"):
     except urllib.error.HTTPError as e:
         return e.code, "", e.headers
 st, page, hd = get("/")
-check("/ = the desk page", st == 200 and "Trading Desk</div>" in page and hd["Content-Type"].startswith("text/html"))
-check("...says plainly that the bots' thinking is an animation, not real decisions",
-      "not the bots' real decisions" in page and page.count('class="demo"') >= 5)
-check("...overlapping entry/stop labels merge into one counted marker (lines stay at their exact price)",
-      "colliding labels merge" in page and "lines`" in page)
-check("...motion stops for people who ask for reduced motion", "prefers-reduced-motion" in page)
-check("...line labels are real buttons with a spoken label, so keyboard focus or a tap shows each bot, line and price",
-      'createElement("button")' in page and "aria-label" in page and '"focus"' in page)
-check("...offline quotes are labelled 'Synthetic prices', apart from the Coinbase source and the stale warning",
-      "Synthetic prices" in page and "Coinbase · " in page and "Stale Coinbase" in page)
-check("...a missing order book reads 'Order book unavailable', never a made-up 50/50", "Order book unavailable" in page and "balance??50" not in page)
-check("...the chart and every coin card carry their own source label (no shared timestamp hiding a stale or synthetic part)",
-      'srcLabel("c:"' in page and 'id="sr_${c}"' in page and "Mixed sources" in page)
+check("/ = the desk page", st == 200 and "Trading Desk <small>Memecoin Desk</small>" in page and hd["Content-Type"].startswith("text/html"))
+roster = ["LEAD", "HOUND", "VAULT", "FLASH", "SHADOW", "ALARM", "CASHOUT", "ECHO", "CHIEF"]
+check("...the wheel uses the Memecoin Desk roster (LEAD + 8 bots), not the old terminal.py bots",
+      all(f'"{n}"' in page for n in roster) and not any(f'"{n}"' in page for n in ("VWAP", "PROJECT", "SMART", "TREND", "FLOOR", "LEARN", "AMD")))
+check("...the normal view waits for the desk instead of inventing activity, balance or charts",
+      "Waiting for Memecoin Desk data" in page and "No Memecoin Desk activity yet." in page and "No tracked memecoins yet" in page
+      and "if(S.demo){startRun()" in page)
+check("...no BTC/USD or major-coin chart defaults; BTC/SOL appear only as the Market Mode reading",
+      "BTC/USD" not in page and 'S.coin="BTC"' not in page and "/api/market" not in page and "/api/tickers?coins=BTC,SOL" in page)
+check("...tokens are identified by their Solana address (made up and labelled in DEMO), so tickers can't collide",
+      "S.candles[t.mint+" in page and "Solana token address (made up in DEMO)" in page)
+check("...the workflow shows the desk's steps, with only steps 1, 4 and 8 built (the rest marked planned)",
+      page.count("built:1}") == 3 and '"planned"' in page and "UNKNOWN never passes" in page)
+check("...exits are CASHOUT's: take-profit tiers +25/+60/+120% and a 20% trail armed at +25%",
+      "TIERS=[25,60,120],TRAIL_ARM=25,TRAIL=20,SIZE=0.1,MAX_OPEN=3" in page)
+check("...every simulated part is labelled DEMO, and the DEMO note says it is all made up",
+      page.count('class="demo"') >= 5 and "is made up to preview the layout" in page)
+check("...line labels are real buttons with a spoken label; colliding labels merge into one counted button",
+      'createElement("button")' in page and "aria-label" in page and '"focus"' in page and "lines`" in page)
+check("...motion follows reduced-motion (still states, no frame loop)", "prefers-reduced-motion" in page and "CALM?setTimeout" in page)
+check("...the desktop chart plot including volume is 400 px", ".cwrap{position:relative;height:400px" in page)
 check("...needs nothing from the internet to draw (no outside scripts)", "<script src" not in page and "cdn." not in page)
 st, body, _ = get("/api/info")
-check("/api/info lists the terminal's coins", st == 200 and [x["coin"] for x in json.loads(body)["coins"]] == desk.coins.ORDER)
+check("/api/info lists the coins the server can price", st == 200 and [x["coin"] for x in json.loads(body)["coins"]] == desk.coins.ORDER)
 st, body, _ = get("/api/market?coin=SOL&tf=1h")
 check("/api/market serves candles", st == 200 and json.loads(body)["ok"] and len(json.loads(body)["candles"]) == 6)
 st, body, _ = get("/api/tickers")
 check("/api/tickers serves every coin", st == 200 and set(json.loads(body)["tickers"]) == set(desk.coins.ORDER))
+st, body, _ = get("/api/tickers?coins=BTC,SOL")
+check("/api/tickers?coins=BTC,SOL serves only the Market Mode coins", st == 200 and set(json.loads(body)["tickers"]) == {"BTC", "SOL"})
+check("/api/tickers?coins=DOGE -> 400", get("/api/tickers?coins=DOGE")[0] == 400)
 check("POST / PUT / DELETE are refused (view only)", all(get("/api/tickers", m_)[0] == 405 for m_ in ("POST", "PUT", "DELETE")))
 check("unknown address -> 404", get("/api/nothing")[0] == 404)
 srv.shutdown(); srv.server_close()
