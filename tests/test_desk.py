@@ -242,7 +242,140 @@ check("A16: the reader opens the file read-only and never writes it",
       'open(self.path, "rb")' in open(desk.__file__, encoding="utf-8").read() and "SNAP_SCHEMA" in open(desk.__file__, encoding="utf-8").read())
 write_snap(snap_doc(seq=11))
 
-srv = desk.start(0, fetch=fake_fetch, dex_fetch=dex_fetch, snapshot=SF)
+# ---------------------------------------------------------------- the shared candle collector (desk_feed.py, mocked, no network)
+import desk_feed as F
+FT = [1_800_000_000.0]                     # a fixed clock, on a minute boundary
+P1, M1 = "SYNTHfeedP" + "1" * 34, "SYNTHfeedM" + "1" * 34
+fcalls = []
+def gt_rows(n=30, last_open=None, empty_at=(), bad=False):
+    last_open = int(FT[0]) // 60 * 60 if last_open is None else last_open
+    rows, prev = [], 1.1
+    for k in range(n):                     # newest first, like GeckoTerminal
+        t = last_open - 60 * k
+        if t in empty_at:
+            rows.append([t, prev, prev, prev, prev, 0])
+        else:
+            rows.append([t, 1.0, 1.2, 0.9, 1.1, 5])
+    if bad:
+        rows += [[last_open - 60 * n, 1, 0.5, 0.9, 1, 1], [last_open - 60 * n - 60, -1, 1, 1, 1, 1], ["x", 1, 1, 1, 1, 1],
+                 [last_open - 30, 1, 1, 1, 1, 1], [last_open + 600, 1, 1, 1, 1, 1], rows[0]]
+    return rows
+def feed_fetch(url, headers):
+    fcalls.append(url)
+    if "/ohlcv/" in url:
+        return {"data": {"attributes": {"ohlcv_list": gt_rows()}}}
+    if "/latest/dex/pairs/" in url:
+        return {"pairs": [{"pairAddress": P1, "priceUsd": "1.15", "priceNative": "0.0051", "quoteToken": {"address": F.WSOL},
+                           "baseToken": {"address": M1}, "liquidity": {"usd": 5000}}]}
+    raise AssertionError(url)
+fd = F.Feed(fetch=feed_fetch, clock=lambda: FT[0])
+check("feed: a bar with high below open/close, a negative price, junk, an off-grid time, a future time and a duplicate are refused",
+      [F.check_bar(r, 60, FT[0]) for r in gt_rows(1, bad=True)[1:]][:5] == [None] * 5)
+key = fd.want(M1, P1, "usd", 0)
+check("...the page never fetches: wanting a series only queues it", fcalls == [] and fd.view(M1, P1)["backfilled"] is False)
+fd.step()
+v = fd.view(M1, P1)
+check("...one loop step backfills it once (1000 bars asked, empty intervals included) and fetches the live price in one batched call",
+      sum("/ohlcv/" in u for u in fcalls) == 1 and "limit=1000" in fcalls[0] and "include_empty_intervals=true" in fcalls[0]
+      and sum("/latest/dex/pairs/" in u for u in fcalls) == 1 and v["backfilled"], fcalls)
+kinds = [b[6] for b in v["bars"]]
+check("...the newest bar is provisional (still open / just closed), older ones final trades; volume unit USD",
+      kinds[-1] == "provisional" and kinds[-4] == "trade" and v["v_unit"] == "USD", kinds[-4:])
+check("...a live price is a 'sampled' overlay for the open minute, never a bar",
+      v["sampled"] and v["sampled"]["c"] == 1.15 and v["sampled"]["kind"] == "sampled" and len(v["bars"]) == 30)
+n = len(fcalls)
+fd.step(); fd.view(M1, P1); fd.view(M1, P1)
+check("...many page reads (tabs) and steps before the next bar closes make no new candle request", sum("/ohlcv/" in u for u in fcalls[n:]) == 0)
+FT[0] += 65
+fd.view(M1, P1)                            # the page is still showing it (interest renewed)
+fd.step()
+check("...after the bar closes only a few recent bars are refreshed (limit=5)", "limit=5" in [u for u in fcalls if "/ohlcv/" in u][-1])
+# no-trade, gaps, roll-ups, comparison
+fz = F.Feed(fetch=feed_fetch, clock=lambda: FT[0])
+kz = (F.CHAIN, M1, P1, "usd", "1m")
+lo = int(FT[0]) // 300 * 300 - 300
+fz.merge(kz, gt_rows(20, last_open=lo + 240, empty_at=(lo + 60,)), FT[0] + 200)
+s1 = fz.series[kz]
+check("feed: an empty interval the provider fills (OHLC = previous close, v = 0) is 'no_trade', not a gap",
+      s1.bars[lo + 60]["kind"] == "no_trade" and s1.gaps() == [])
+del s1.bars[lo - 120]
+check("...a missing minute is reported as an unknown gap, never filled", s1.gaps() == [[lo - 120, lo - 120]])
+r5 = fz.rolled(s1, "5m")
+check("...5m bars are rolled locally only from complete windows of final 1m bars",
+      all(b["t"] % 300 == 0 for b in r5) and lo - 300 not in [b["t"] for b in r5] and r5[-1]["t"] == lo
+      and r5[-1]["v"] == 20 and r5[-1]["source"] == "local roll-up of 1m", [b["t"] for b in r5])
+cmp_ = fz.compare(r5, [dict(t=lo, c=1.1, v=20, final=True)])
+check("...and compared with the provider's own 5m bars (matched, close and volume differences)", cmp_ == dict(matched=1, close_diff_max=0.0, volume_diff_max=0.0), cmp_)
+check("...a SOL-quoted series never claims SOL volume until it is verified", fz.view(M1, P1, "sol")["v_unit"] == "quote (unverified)")
+rp = fz.replay(M1, P1, "usd", "1m", lo + 120)
+check("feed: replay returns only bars closed by then (no provisional or sampled ones, nothing later)",
+      rp and max(b["t"] for b in rp) + 60 <= lo + 120 and all(b["kind"] != "provisional" for b in rp))
+before = dict(s1.bars[lo])
+fz.merge(kz, [[lo, 1.0, 1.3, 0.9, 1.25, 9]], FT[0] + 10)
+check("...a final bar the provider revises is updated and counted", fz.stats["revised"] == 1 and s1.bars[lo]["c"] == 1.25 and before["c"] == 1.1)
+# priorities, budget, Retry-After, back-off, outages
+T3 = [5000.0]; pcalls = []
+def pfetch(url, headers):
+    pcalls.append(url); return {"data": {"attributes": {"ohlcv_list": []}}, "pairs": []}
+pf = F.Feed(fetch=pfetch, clock=lambda: T3[0], budget={"gt": 2})
+pools = ["SYNTHpri" + str(i) + "1" * 35 for i in range(2, 6)]
+pf.want(M1, pools[0], "usd", 3); pf.want(M1, pools[1], "usd", 2); pf.want(M1, pools[2], "usd", 1); pf.want(M1, pools[3], "usd", 0)
+pf.step()
+got = [u.split("/pools/")[1].split("/")[0] for u in pcalls if "/ohlcv/" in u]
+check("feed: priority order: the coin on screen, then open positions (budget 2 a minute -> only those two)", got == [pools[3], pools[2]], got)
+check("...an interest nobody renews lapses (the series stays, served from cache)", (T3.__setitem__(0, T3[0] + 50) or True) and len(pf.active()) == 3)
+T4 = [9000.0]; rcalls = []
+def r429(url, headers):
+    rcalls.append(url); raise F.RateLimited(retry_after=F.retry_after_s("120", T4[0]))
+rf = F.Feed(fetch=r429, clock=lambda: T4[0]); rf.want(M1, P1, "usd", 0); rf.step(); n = len(rcalls)
+T4[0] += 100; rf.want(M1, P1, "usd", 0); rf.step()
+check("feed: a 429 with Retry-After: 120 means no GeckoTerminal request for 120 s", len([u for u in rcalls[n:] if "/ohlcv/" in u]) == 0 and rf.stats["rate_limited"] >= 1)
+T4[0] += 25; rf.want(M1, P1, "usd", 0); rf.step()
+check("...and it tries again after that", len([u for u in rcalls if "/ohlcv/" in u]) == 2)
+check("...Retry-After as an HTTP date works too", abs(F.retry_after_s("Thu, 01 Jan 2026 00:01:00 GMT", 1767225600.0) - 60) < 1)
+T5 = [20000.0]; ocalls = []
+def down(url, headers):
+    ocalls.append(url); raise OSError("outage")
+of = F.Feed(fetch=down, clock=lambda: T5[0]); of.want(M1, P1, "usd", 0)
+for _ in range(4):
+    of.step(); T5[0] += 1
+n1 = len([u for u in ocalls if "/ohlcv/" in u])
+T5[0] += 6; of.step()
+check("feed: an outage backs off (5 s, then 10 s, ...) instead of hammering, and the page still gets an answer",
+      n1 == 1 and len([u for u in ocalls if "/ohlcv/" in u]) == 2 and of.view(M1, P1)["bars"] == [], n1)
+check("...stale is flagged once fresh data stops arriving",
+      (fz.series[kz].__setattr__("last_ok", FT[0] - 400) or True) and fz.view(M1, P1)["stale"] is True)
+# migrations, bounded store, on-disk cache, Grok idle, DEMO
+def mig(url, headers):
+    return [{"pairAddress": "SYNTHnewP" + "1" * 35, "dexId": "pumpswap", "baseToken": {"address": M1}, "liquidity": {"usd": 90000}},
+            {"pairAddress": P1, "dexId": "pumpfun", "baseToken": {"address": M1}, "liquidity": {"usd": 100}}]
+mf = F.Feed(fetch=mig, clock=lambda: FT[0])
+m = mf.check_pools(M1, P1)
+check("feed: a token whose most liquid pool moved (e.g. pump.fun curve -> AMM) is recorded as a migration; old history stays under the old pool",
+      m and m["to_pool"].startswith("SYNTHnewP") and mf.stats["migrations"] == 1 and mf.view(M1, P1)["migration"]["dex"] == "pumpswap")
+bf = F.Feed(fetch=feed_fetch, clock=lambda: FT[0])
+for i in range(F.MAX_SERIES + 5):
+    bf._series((F.CHAIN, M1, "SYNTHbnd" + str(i).zfill(3) + "1" * 33, "usd", "1m"))
+check("feed: the store is bounded (series)", len(bf.series) <= F.MAX_SERIES)
+cdir = _tf.mkdtemp(prefix="desk_feed_cache_")
+cf = F.Feed(fetch=feed_fetch, clock=lambda: FT[0], cache_dir=cdir); cf.merge(kz, gt_rows(10), FT[0])
+cf2 = F.Feed(fetch=feed_fetch, clock=lambda: FT[0], cache_dir=cdir)
+check("feed: with a cache folder, final bars survive a restart (only desk_bars.sqlite is written there)",
+      len(cf2.series[kz].bars) == len([b for b in cf.series[kz].bars.values() if b["final"]]) and _os.listdir(cdir) == ["desk_bars.sqlite"])
+check("feed: routine collection needs nothing from Grok or any model: it imports no AI client and reads no snapshot",
+      all(w not in open(F.__file__, encoding="utf-8").read() for w in ("openai", "anthropic", "snapshot", "openindex")))
+st, d = desk.answer(desk.Market(fetch=boom, demo=True), "/api/dex/candles", {"pool": P1, "tf": "1m"})
+check("feed: DEMO has no feed and makes no requests", d.get("demo") is True and desk.start.__code__.co_consts and "None if demo" in open(desk.__file__, encoding="utf-8").read())
+fm = desk.Market(fetch=boom, feed=fd, dex=desk.Dex(fetch=feed_fetch))
+st, d = desk.answer(fm, "/api/dex/candles", {"pool": P1, "mint": M1, "tf": "5m", "unit": "usd"})
+check("/api/dex/candles serves the shared store: bars with kinds, rolled 5m, gaps, units",
+      st == 200 and d["ok"] and d["state"] == "ready" and len(d["kinds"]) == len(d["candles"]) and d["v_unit"] == "USD" and "rolled" in d["source"], d.get("source"))
+check("...15m is allowed, other timeframes are not", desk.answer(fm, "/api/dex/candles", {"pool": P1, "tf": "15m"})[0] == 200
+      and desk.answer(fm, "/api/dex/candles", {"pool": P1, "tf": "1h"})[0] == 400)
+st, d = desk.answer(fm, "/api/feed/health", {})
+check("/api/feed/health reports calls, cache hits, 429s, failures and budgets", d["ok"] and {"calls_gt", "read_hits", "rate_limited", "failures"} <= set(d["stats"]))
+
+srv = desk.start(0, fetch=fake_fetch, dex_fetch=dex_fetch, snapshot=SF, feed_loop=False)
 port = srv.server_address[1]
 check("listens on this PC only (127.0.0.1)", srv.server_address[0] == "127.0.0.1" and port > 0)
 def get(path, method="GET"):
@@ -313,7 +446,8 @@ check("POST / PUT / DELETE are refused (view only)", all(get("/api/tickers", m_)
 st, body, _ = get("/api/dex/trending")
 check("/api/dex/trending serves the trending pools", st == 200 and len(json.loads(body)["pools"]) == 2)
 st, body, _ = get(f"/api/dex/candles?pool={PA}&tf=1m")
-check("/api/dex/candles serves candles", st == 200 and json.loads(body)["ok"] and json.loads(body)["candles"])
+check("/api/dex/candles answers from the shared store (loading until the feed's loop has fetched)",
+      st == 200 and json.loads(body)["ok"] and json.loads(body)["state"] in ("loading", "ready"))
 check("/api/dex/live with a bad address -> 400", get("/api/dex/live?pools=abc")[0] == 400)
 st, body, _ = get("/api/desk")
 check("/api/desk serves the desk's snapshot", st == 200 and json.loads(body)["snapshot"]["seq"] == 11)
