@@ -414,6 +414,8 @@ def normalise_snapshot(d, now):
                 op.append(dict(mint=p["mint"], entry_price_sol=_num(p["entry_price_sol"]), size_sol=_num(p.get("size_sol")),
                                opened_t=_num(p.get("opened_t")), next_tier_pct=_num(p.get("next_tier_pct")),
                                peak_price_sol=_num(p.get("peak_price_sol")), trail_armed=p.get("trail_armed") is True,
+                               trail_pct=_num(p.get("trail_pct")) if 0 < (_num(p.get("trail_pct")) or 0) < 100 else None,
+                               stop_price_sol=_num(p.get("stop_price_sol")) if (_num(p.get("stop_price_sol")) or 0) > 0 else None,
                                unrealized_pnl_sol=_num(p.get("unrealized_pnl_sol"))))
         for p in pos.get("closed_recent") if isinstance(pos.get("closed_recent"), list) else []:
             if isinstance(p, dict) and is_address(p.get("mint")) and (_num(p.get("entry_price_sol")) or 0) > 0:
@@ -579,7 +581,7 @@ PAGE = r"""<!DOCTYPE html>
 *{box-sizing:border-box}html,body{overflow-x:hidden;margin:0;background:var(--bg);color:var(--txt);font:13px/1.4 var(--sans)}
 .num,.mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
 .up{color:var(--up)}.dn{color:var(--dn)}.amb{color:var(--amb)}.dim{color:var(--dim)}.mute{color:var(--mute)}
-.wrap{max-width:1600px;margin:0 auto;padding:0 14px 64px}
+.wrap{max-width:1600px;margin:0 auto;padding:0 14px 64px}.wrap.det{padding-bottom:140px}
 header{display:flex;align-items:center;gap:14px;height:52px;border-bottom:1px solid var(--line);margin:0 -14px 12px;padding:0 14px}
 .brand{white-space:nowrap;display:flex;align-items:center;gap:8px;font-weight:650;font-size:15px;letter-spacing:-.2px}.brand small{font-weight:400;color:var(--dim);font-size:12px}
 .status{display:flex;align-items:center;gap:6px;color:var(--dim);font-size:12px;white-space:nowrap;min-width:0;overflow:hidden}
@@ -588,7 +590,11 @@ header{display:flex;align-items:center;gap:14px;height:52px;border-bottom:1px so
 .bal{margin-left:auto;text-align:right;line-height:1.15;white-space:nowrap}.bal .k{font-size:11px;color:var(--dim)}.bal .v{font:600 18px var(--mono);font-variant-numeric:tabular-nums}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px;min-width:0}
 .ph{display:flex;align-items:center;gap:8px;font-size:12px;font-weight:600;color:var(--dim);margin-bottom:8px}.ph .r{margin-left:auto;font-weight:400}
-.main{display:grid;grid-template-columns:minmax(0,1fr) 340px;grid-template-areas:"chart sig" "sub sig";align-items:start;gap:12px}
+.main{display:grid;grid-template-columns:220px minmax(0,1fr) 340px;grid-template-areas:"scout chart sig" "scout sub sig";align-items:start;gap:12px}
+.scout{grid-area:scout}.scout .row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 8px;padding:6px 4px;border-bottom:1px solid #1F2833;cursor:pointer;border-radius:4px}
+.scout .row:hover,.scout .row:focus-visible{background:#1F2833;outline:none}.scout .row.on{background:#1F2833}.scout .s{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.scout .s small{font:400 10px var(--mono);color:var(--mute);margin-left:4px}.scout .c{font:500 12px var(--mono);text-align:right}.scout .m{grid-column:1/3;font:11px var(--mono);color:var(--dim);display:flex;justify-content:space-between}
+.scout .when{color:var(--mute)}
 .chartP{grid-area:chart}.sig{grid-area:sig}.sub2{grid-area:sub}
 .chartHead{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
 .chartHead .pair{font-weight:650;font-size:16px}.chartHead .mint{font:11px var(--mono);color:var(--dim)}.chartHead .px{font:600 22px var(--mono);font-variant-numeric:tabular-nums}
@@ -622,12 +628,17 @@ header{display:flex;align-items:center;gap:14px;height:52px;border-bottom:1px so
 .log .e{display:grid;grid-template-columns:42px 62px 58px 1fr auto;gap:8px;padding:5px 0;border-bottom:1px solid #1F2833;font-size:12px}
 .log .e .t{color:var(--mute)}.tag{font:600 11px var(--mono)}.tag.ADMIT,.tag.ENTER,.tag.TP{color:var(--up)}.tag.REJECT,.tag.EXIT{color:var(--dn)}.tag.FOUND,.tag.WATCH{color:var(--dim)}
 table{width:100%;border-collapse:collapse;font-size:12px}th{font-weight:500;color:var(--dim);text-align:left;padding:4px;border-bottom:1px solid var(--line)}
-td{padding:5px 4px;border-bottom:1px solid #1F2833}td.n,th.n{text-align:right}
+td{padding:5px 4px;border-bottom:1px solid #1F2833}#ent td{white-space:nowrap}td.n,th.n{text-align:right}
 .empty{color:var(--mute);font-size:12px;padding:8px 0}
 details.logbox summary{list-style:none;cursor:pointer}details.logbox summary::-webkit-details-marker{display:none}
 @media (min-width:901px){details.logbox>summary{pointer-events:none}}
 .strip{position:fixed;left:0;right:0;bottom:0;background:#0D1117f2;border-top:1px solid var(--line);z-index:5}
-.strip .in{max-width:1600px;margin:0 auto;display:flex;overflow-x:auto;scrollbar-width:none}
+.strip .in{max-width:1600px;margin:0 auto;display:flex;overflow-x:auto;scrollbar-width:none;border-bottom:1px solid var(--line)}
+.stat{max-width:1600px;margin:0 auto;display:flex;align-items:stretch;overflow-x:auto;scrollbar-width:none}
+.stat .b{flex:1 0 auto;display:flex;align-items:center;gap:7px;padding:9px 14px;border-right:1px solid var(--line);white-space:nowrap;font-size:12px}
+.stat .b .k{color:var(--dim)}.stat .b .v{font:500 12px var(--mono);font-variant-numeric:tabular-nums}
+.dot{width:8px;height:8px;border-radius:50%;flex:none;background:var(--mute)}.dot.g{background:var(--up)}.dot.a{background:var(--amb)}.dot.r{background:var(--dn)}
+.stat button{flex:none;margin-left:auto;position:sticky;right:0;background:#0D1117;background:transparent;color:var(--dim);border:0;border-left:1px solid var(--line);font:500 12px var(--sans);padding:0 14px;cursor:pointer}
 .strip .none{padding:12px 14px;color:var(--mute);font-size:12px}
 .cc{flex:1 0 0;min-width:240px;display:grid;grid-template-columns:minmax(0,1fr) auto 60px;grid-template-rows:auto auto;column-gap:8px;padding:6px 14px;border-right:1px solid var(--line);cursor:pointer}
 .cc:last-child{border-right:0}.cc.on{background:#151B23;box-shadow:inset 0 2px 0 var(--txt)}
@@ -640,7 +651,7 @@ details.logbox summary{list-style:none;cursor:pointer}details.logbox summary::-w
 .find button{background:#1F2833;color:var(--txt);border:1px solid #3A4656;border-radius:6px;font:500 12px var(--sans);padding:4px 10px;cursor:pointer}.find .msg{font-size:12px;color:var(--dim)}
 .live{font:600 10px var(--sans);letter-spacing:.6px;color:var(--up)}.dsk{font:600 10px var(--sans);letter-spacing:.6px;color:#6EA8FE}
 @media (max-width:900px){.wrap{padding:0 10px 70px}header{margin:0 -10px 10px;padding:0 10px;gap:8px}
- .main,.sub2{grid-template-columns:1fr}.main{grid-template-areas:"chart" "sig" "sub"}.cwrap{height:300px}.chartHead .px{font-size:20px}.tabs.r{margin-left:0}
+ .main,.sub2{grid-template-columns:1fr}.main{grid-template-areas:"chart" "scout" "sig" "sub"}.stat .b{padding:8px 10px}.stat .b .k{display:none}.cwrap{height:300px}.chartHead .px{font-size:20px}.tabs.r{margin-left:0}
  .bal .v{font-size:15px}.status .src{display:none}.brand small{display:none}#wheel{height:170px}.cc{flex:0 0 78%;scroll-snap-align:start}.strip .in{scroll-snap-type:x mandatory}.log{max-height:none}}
 </style></head><body><div class="wrap">
 <header>
@@ -650,6 +661,7 @@ details.logbox summary{list-style:none;cursor:pointer}details.logbox summary::-w
 </header>
 
 <div class="main">
+ <div class="panel scout"><div class="ph">Scouted <span class="r" id="scoutSum">last 15 min</span></div><div id="scout"><div class="empty">Waiting for data…</div></div></div>
  <div class="panel chartP">
   <div class="chartHead"><span class="pair" id="pair">No token</span><span class="mint" id="mint"></span><span class="px" id="cpx"></span><span class="num" id="cchg"></span><span class="srcl dim" id="csrc"></span>
    <div class="tabs" id="ttabs"></div><div class="tabs r" id="tfs"></div></div>
@@ -668,12 +680,12 @@ details.logbox summary{list-style:none;cursor:pointer}details.logbox summary::-w
  <div class="sub2">
   <div class="panel"><details class="logbox" id="logbox" open><summary class="ph">Desk log <span class="demo" id="logDemo" hidden>DEMO</span><span class="r" id="logSum">newest first</span></summary><div class="log" id="log"></div></details></div>
   <div class="panel"><div class="ph">Paper entries <span class="demo" id="entDemo" hidden>DEMO</span><span class="r" id="entSum"></span></div>
-   <table><thead><tr><th>Time</th><th>Token</th><th class="n">Entry</th><th class="n">Move</th><th>Exit plan</th><th class="n">Result</th></tr></thead><tbody id="ent"></tbody></table></div>
+   <div style="overflow-x:auto"><table><thead><tr><th>Time</th><th>Token</th><th class="n">Entry</th><th class="n">Move</th><th>Exit plan</th><th class="n">Result</th></tr></thead><tbody id="ent"></tbody></table></div></div>
  </div>
 </div>
 <div class="note" id="note">View only. The Memecoin Desk (Grok's LEAD and its 8 bots) has not shared data with this page yet, so nothing below is simulated. Market Mode at the top is BTC and SOL from Coinbase's public prices.</div>
 </div>
-<div class="strip"><div class="in" id="strip"></div></div>
+<div class="strip"><div class="in" id="strip" hidden></div><div class="stat" id="stat"><div id="statB" role="status" aria-label="Desk status" style="display:flex;flex:1 0 auto"></div><button type="button" id="detBtn" aria-expanded="false" aria-controls="strip" onclick="toggleDet()">Details</button></div></div>
 <script>
 const $=id=>document.getElementById(id);
 const P=new URLSearchParams(location.search);
@@ -699,7 +711,8 @@ const hhmm=t=>new Date(t).toTimeString().slice(0,5),hms=t=>new Date(t).toTimeStr
 const shortMint=m=>m.slice(0,4)+"…"+m.slice(-4);
 const esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));   // names come from outside APIs
 function fit(c){const r=c.getBoundingClientRect(),d=window.devicePixelRatio||1;if(c.width!==Math.round(r.width*d)||c.height!==Math.round(r.height*d)){c.width=Math.round(r.width*d);c.height=Math.round(r.height*d)}const x=c.getContext("2d");x.setTransform(d,0,0,d,0,0);return[x,r.width,r.height]}
-async function j(u){const r=await fetch(u,{cache:"no-store"});return r.json()}
+const NET=[];function netMark(ok){const now=Date.now();NET.push([now,ok]);while(NET.length&&now-NET[0][0]>60000)NET.shift();S.netOk=NET.filter(x=>x[1]).length;S.netFail=NET.length-S.netOk}
+async function j(u){let d;try{const r=await fetch(u,{cache:"no-store"});d=await r.json()}catch(e){netMark(false);throw e}netMark(d.ok!==false||d.demo===true||d.state==="missing"||d.state==="off");return d}
 
 // ---------- Market Mode (BTC/SOL regime reading from Coinbase's public prices; a flag, not an agent)
 const STALE_MS=60000;
@@ -795,7 +808,7 @@ function drawChart(){const cv=$("chart"),t=S.tokens.find(x=>x.mint===S.sel),cs=t
  x.font="11px ui-monospace,monospace";const pw=Math.max(...cs.flatMap(r=>[x.measureText(fp(r[2])).width,x.measureText(fp(r[3])).width]));
  const pad=Math.ceil(pw)+14,n=Math.min(cs.length,Math.max(40,Math.floor((W-pad)/(W<500?5:7)))),d=cs.slice(-n),ch=H*.8,vh=H*.13;
  const cl=cs.map(r=>r[4]),e9=ema(cl,9).slice(-n),e21=ema(cl,21).slice(-n),o=S.open.find(p=>p.mint===t.mint);
- const lv=o?[o.entry,...TIERS.slice(o.tier).map(p=>o.entry*(1+p/100)).slice(0,1),...(o.armed?[o.peak*(1-TRAIL/100)]:[])]:[];
+ const trl=o=>o.trail??TRAIL,lv=o?[o.entry,...TIERS.slice(o.tier).map(p=>o.entry*(1+p/100)).slice(0,1),...(o.armed?[o.peak*(1-trl(o)/100)]:[]),...(o.stop?[o.stop]:[])]:[];
  let hi=Math.max(...d.map(r=>r[2]),...lv),lo=Math.min(...d.map(r=>r[3]),...lv);const m=(hi-lo)*.06||hi*.01;hi+=m;lo-=m;
  const Y=v=>6+(hi-v)/(hi-lo)*(ch-6),bw=(W-pad)/n,X=i=>i*bw+bw/2,vmax=Math.max(...d.map(r=>r[5]))||1;
  x.textBaseline="middle";x.textAlign="left";
@@ -806,7 +819,8 @@ function drawChart(){const cv=$("chart"),t=S.tokens.find(x=>x.mint===S.sel),cs=t
  [[e9,"#F2B84B"],[e21,"#8FA3FF"]].forEach(([e,c])=>{x.strokeStyle=c;x.lineWidth=1.2;x.beginPath();e.forEach((v,i)=>i?x.lineTo(X(i),Y(v)):x.moveTo(X(i),Y(v)));x.stroke()});x.lineWidth=1;
  const lines=[];if(o){lines.push({y:Y(o.entry),price:o.entry,kind:"paper entry",who:"FLASH",c:"#E6EDF3",dash:[4,4]});
   TIERS.forEach((p,i)=>{if(i>=o.tier){const v=o.entry*(1+p/100);if(v<=hi&&v>=lo)lines.push({y:Y(v),price:v,kind:`take-profit +${p}%`,who:"CASHOUT",c:"#3DDC97",dash:[1,3]})}});
-  if(o.armed){const v=o.peak*(1-TRAIL/100);lines.push({y:Y(v),price:v,kind:"trailing exit",who:"CASHOUT",c:"#F2B84B",dash:[4,4]})}}
+  if(o.armed){const v=o.peak*(1-trl(o)/100);lines.push({y:Y(v),price:v,kind:`trailing exit ${trl(o)}%`,who:"CASHOUT",c:"#F2B84B",dash:[4,4]})}
+  if(o.stop){lines.push({y:Y(o.stop),price:o.stop,kind:Math.abs(o.stop/o.entry-1)<0.002?"break-even stop":"stop",who:"CASHOUT",c:"#FF6B6B",dash:[2,2]})}}
  for(const l of lines){x.setLineDash(l.dash);x.strokeStyle=l.c;x.beginPath();x.moveTo(0,l.y);x.lineTo(W-pad,l.y);x.stroke()}x.setLineDash([]);
  lines.sort((a,b)=>a.y-b.y);const groups=[];for(const l of lines){const g=groups[groups.length-1];if(g&&l.y-g[g.length-1].y<16)g.push(l);else groups.push([l])}
  placeMarks(groups.map(g=>({y:g.reduce((a,l)=>a+l.y,0)/g.length,items:g})));
@@ -855,11 +869,11 @@ function drawStrip(){for(const t of S.tokens){const cs=S.candles[t.mint+"|1m"],c
  const c=$("ch_"+t.mint);c.textContent=pct(ch)+" 1h";c.className="c "+(ch>=0?"up":"dn");const px=$("px_"+t.mint),old=!S.demo&&t.priceAt&&Date.now()-t.priceAt>FIELD_OLD_MS;px.textContent=(S.demo||unitOf(t)==="SOL"?"":"$")+fp(t.price);px.className=old?"mute":"";px.title=(unitOf(t)==="SOL"&&!S.demo?"price in SOL":"")+(old?" · as of "+hhmm(t.priceAt):"");$("mc_"+t.mint).textContent="mcap "+(t.mcap==null?"–":usdK(t.mcap));$("lq_"+t.mint).textContent=S.demo||t.desk?"liq "+(t.liq==null?"–":fmt(t.liq,1))+" SOL":"liq "+(t.liqUsd==null?"–":usdK(t.liqUsd));
  spark($("sp_"+t.mint),(cs||[]).slice(-60).map(r=>r[4]),ch>=0?"#3DDC97":"#FF6B6B")}
  S.tokens.forEach(t=>$("tt_"+t.mint).className=t.mint===S.sel?"on":"");["1m","5m"].forEach(f=>$("tf_"+f)&&($("tf_"+f).className=f===S.tf?"on":""))}
-function pick(m){S.sel=m;drawStrip();drawChart();if(!S.demo)loadCandles()}function pickTf(f){S.tf=f;drawStrip();drawChart();if(!S.demo)loadCandles()}
+function pick(m){S.sel=m;drawStrip();drawChart();drawScout();if(!S.demo)loadCandles()}function pickTf(f){S.tf=f;drawStrip();drawChart();if(!S.demo)loadCandles()}
 
 // ---------- live market (normal view only): GeckoTerminal candle history + DexScreener live price, via this server
 const LIVE_MS=5000,LIVE_STALE=30000,B58=/^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
-function liveTok(p,pinned){return{sym:p.symbol,name:p.name,mint:p.mint,pool:p.pool,price:p.price_usd,mcap:p.mcap_usd??p.fdv_usd,liqUsd:p.liq_usd,chg1h:p.chg_h1,pinned:!!pinned}}
+function liveTok(p,pinned){return{sym:p.symbol,name:p.name,mint:p.mint,pool:p.pool,price:p.price_usd,mcap:p.mcap_usd??p.fdv_usd,liqUsd:p.liq_usd,chg1h:p.chg_h1,chg24:p.chg_h24,pinned:!!pinned}}
 async function loadTrending(){let d;try{d=await j("/api/dex/trending")}catch(e){d={ok:false,error:"offline"}}
  if(!d.ok){S.liveErr=d.error==="busy"?"Free data limit reached, retrying shortly…":"Trending pools unavailable right now, retrying…";if(!S.tokens.length){buildStrip();drawChart()}return}
  S.liveErr="";const keep=S.tokens.filter(t=>t.pinned||t.desk),seen=new Set(keep.map(t=>t.mint)),add=[];
@@ -878,7 +892,7 @@ async function loadLive(){const ps=S.tokens.map(t=>t.pool).filter(Boolean);if(!p
  try{d=await j("/api/dex/live?pools="+ps.join(","))}catch(e){d={ok:false}}
  if(!d.ok){S.liveStale=true;drawChart();return}const at=d.as_of*1000;if(at<S.liveAt)return;   // an older answer arriving late is ignored
  S.liveAt=at;S.liveStale=!!d.stale;
- for(const t of S.tokens){const x=d.live[t.pool];if(!x)continue;const v=unitOf(t)==="SOL"?x.price_sol:x.price_usd;if(v==null)continue;t.price=v;t.priceAt=at;t.mcap=x.mcap_usd??x.fdv_usd??t.mcap;t.liqUsd=x.liq_usd??t.liqUsd;t.chg1h=x.chg_h1??t.chg1h;applyLive(t)}
+ for(const t of S.tokens){const x=d.live[t.pool];if(!x)continue;const v=unitOf(t)==="SOL"?x.price_sol:x.price_usd;if(v==null)continue;t.price=v;t.priceAt=at;t.mcap=x.mcap_usd??x.fdv_usd??t.mcap;t.liqUsd=x.liq_usd??t.liqUsd;t.chg1h=x.chg_h1??t.chg1h;t.chg24=x.chg_h24??t.chg24;applyLive(t)}
  drawStrip();drawChart()}
 // The live price moves the newest candle, or opens the next one when its time bucket starts. Older prices never rewrite history.
 function applyLive(t){if(t.price==null||!S.liveAt)return;const ts=Math.floor(S.liveAt/1000);
@@ -905,7 +919,7 @@ function applyDesk(s){const now=Date.now(),old=Object.fromEntries(S.tokens.map(t
   desk.push(t)}
  S.deskTokens=desk;const sym=m=>(desk.find(t=>t.mint===m)||{}).sym||shortMint(m),pos=s.positions;
  S.open=pos?pos.open.map(o=>({mint:o.mint,sym:sym(o.mint),entry:o.entry_price_sol,size:o.size_sol,t:(o.opened_t||0)*1000,
-   tier:o.next_tier_pct==null?TIERS.length:Math.max(0,TIERS.indexOf(o.next_tier_pct)),peak:o.peak_price_sol??o.entry_price_sol,armed:o.trail_armed,unreal:o.unrealized_pnl_sol})):[];
+   tier:o.next_tier_pct==null?TIERS.length:Math.max(0,TIERS.indexOf(o.next_tier_pct)),peak:o.peak_price_sol??o.entry_price_sol,armed:o.trail_armed,trail:o.trail_pct??TRAIL,stop:o.stop_price_sol,unreal:o.unrealized_pnl_sol})):[];
  S.closed=pos?pos.closed_recent.map(o=>({mint:o.mint,sym:sym(o.mint),entry:o.entry_price_sol,exit:o.exit_price_sol,size:o.size_sol,t:(o.opened_t||0)*1000,exitT:(o.closed_t||0)*1000,pnl:o.pnl_sol,why:o.reason})):[];
  arrange()}
 // Desk tokens first, then pasted ones, then trending pools; the strip is rebuilt only when the list of tokens changes.
@@ -934,17 +948,49 @@ function renderDesk(){const r=S.deskRes,s=r.snapshot,pos=s.positions,ev=s.events
  if(!pos){$("ent").innerHTML='<tr><td colspan=6 class="empty">Paper entries not provided by the desk.</td></tr>';$("entSum").textContent="";}
  else{const rows=[...S.open,...S.closed].slice(0,8);
   $("ent").innerHTML=rows.map(o=>{const t=S.tokens.find(x=>x.mint===o.mint),px=o.exit??(t&&t.price),mv=px!=null?(px/o.entry-1)*100:null,res=o.pnl??o.unreal;
-   const plan=o.exit!=null?esc(o.why):o.armed?`trail armed · tier ${o.tier}/3`:`next TP +${TIERS[o.tier]??"–"}%`;
+   const be=o.stop&&Math.abs(o.stop/o.entry-1)<0.002,plan=o.exit!=null?esc(o.why):(o.armed?`trail ${o.trail??TRAIL}%`:`next TP +${TIERS[o.tier]??"–"}%`)+(o.stop?(be?" · break-even stop":` · stop ${fp(o.stop)}`):"");
    return`<tr><td class="num">${o.t?hhmm(o.t):"–"}</td><td><b>${esc(o.sym)}</b> <span class="mute mono" style="font-size:10px">${shortMint(o.mint)}</span></td><td class="n num">${fp(o.entry)}</td><td class="n num ${mv==null?"":mv>=0?"up":"dn"}">${mv==null?"–":pct(mv)}</td><td class="dim">${plan}</td><td class="n num ${res==null?"":res>=0?"up":"dn"}">${o.exit!=null?"":"open "}${res==null?"–":sol(res)}</td></tr>`}).join("")||'<tr><td colspan=6 class="empty">No paper entries yet.</td></tr>';
   $("entSum").textContent=`${S.open.length} open · ${S.closed.length} closed · SOL`}
  $("note").innerHTML=`Memecoin Desk data from the desk's own file (run ${esc(s.source.run_id||"?")}, update ${s.seq}, written ${hms(s.generated*1000)})${r.why?" · <span class=\"amb\">"+esc(r.why)+"</span>":""}${s.missing.length?" · not provided: "+s.missing.join(", "):""}. Desk prices are in SOL; trending pools (LIVE) are in USD from GeckoTerminal and DexScreener. Paper money only. Data: <a href="https://www.geckoterminal.com" target="_blank" rel="noopener">GeckoTerminal</a>, <a href="https://dexscreener.com" target="_blank" rel="noopener">DexScreener</a>.`}
+// ---------- bottom status bar (six plain boxes; the coin details sit behind the toggle) and the scouted list
+S.netOk=0;S.netFail=0;
+function box(k,c,v,tip){return`<div class="b" title="${esc(tip||"")}"><span class="dot ${c}"></span><span class="k">${k}</span><span class="v">${esc(v)}</span></div>`}
+function statusBoxes(){const now=Date.now(),r=S.deskRes,dk=!S.demo&&r&&r.ok?r.snapshot:null,ev=dk&&dk.events||[],recent=ev.filter(e=>now/1000-e.t<=900),hour=ev.filter(e=>now/1000-e.t<=3600);
+ if(S.demo){const real=S.closed.reduce((a,o)=>a+o.pnl,0),unreal=S.open.reduce((a,o)=>{const t=S.tokens.find(x=>x.mint===o.mint);return a+o.size*(t.price/o.entry-1)},0),tot=real+unreal;
+  return[box("Run","a","DEMO","Made-up run to preview the layout"),box("Safety","a",`${S.admit} passed · ${S.reject} rejected`,"DEMO"),box("Feed","",`offline in DEMO`),box("Network","","offline in DEMO"),
+   box("Alarms","g","none","DEMO"),box("P&L",tot>=0?"g":"r",sol(tot),"DEMO paper P&L")]}
+ const run=!dk?box("Run",r&&r.state==="unsupported"?"r":"",r&&r.state==="unsupported"?"format not supported":"no desk data",r&&r.detail||"Waiting for the Memecoin Desk's file")
+  :dk.halt&&dk.halt.halted?box("Run","r","HALTED",dk.halt.reason):box("Run",r.stale?"a":"g",(r.stale?"stale · ":"live · ")+(r.age_s<90?r.age_s+"s":Math.round(r.age_s/60)+" min"),"run "+(dk.source.run_id||"?")+(r.why?" · "+r.why:""));
+ const vs=dk&&dk.agents?dk.agents.VAULT:null,adm=recent.filter(e=>e.kind==="admit").length,rej=recent.filter(e=>e.kind==="reject").length;
+ const safety=!dk?box("Safety","","–","No desk data"):vs&&vs.status==="halted"?box("Safety","r","VAULT halted",vs.detail):box("Safety",vs&&vs.status!=="unknown"?"g":"a",`${adm} passed · ${rej} rejected (15 min)`,"VAULT safety checks in the last 15 minutes");
+ const fresh=S.liveAt&&now-S.liveAt<=LIVE_STALE&&!S.liveStale,feed=!S.liveAt?box("Feed",S.liveErr?"r":"a",S.liveErr?"no prices":"connecting…",S.liveErr):box("Feed",fresh?"g":"a",(fresh?"prices ":"stale · ")+hms(S.liveAt),"DexScreener live prices, GeckoTerminal candles");
+ const net=S.netFail&&!S.netOk?box("Network","r","can't reach the desk server"):box("Network",S.netFail?"a":"g",S.netFail?"some sources failing":"connected",`${S.netOk} ok · ${S.netFail} failed in the last minute`);
+ const al=hour.filter(e=>e.kind==="alarm"||e.kind==="halt"),alarms=!dk?box("Alarms","","–","No desk data"):dk.halt&&dk.halt.halted?box("Alarms","r","halted",dk.halt.reason):box("Alarms",al.length?"a":"g",al.length?`${al.length} in the last hour`:"none",al.length?al[al.length-1].text:"");
+ const pos=dk&&dk.positions,tot=pos?(pos.realized_pnl_sol||0)+pos.open.reduce((a,o)=>a+(o.unrealized_pnl_sol||0),0):null;
+ const pnl=tot==null?box("P&L","","–",dk?"not provided by the desk":"No desk data"):box("P&L",tot>=0?"g":"r",sol(tot),`${pos.open.length} open · ${pos.closed_recent.length} recently closed`);
+ return[run,safety,feed,net,alarms,pnl]}
+function setHTML(el,h){if(el._h!==h){el._h=h;el.innerHTML=h}}      // rebuild only on change, so keyboard focus stays put
+function drawStat(){setHTML($("statB"),statusBoxes().join(""))}
+function toggleDet(){const st=$("strip"),b=$("detBtn");st.hidden=!st.hidden;document.querySelector(".wrap").classList.toggle("det",!st.hidden);b.textContent=st.hidden?"Details":"Hide details";b.setAttribute("aria-expanded",String(!st.hidden));if(!st.hidden)drawStrip()}
+// Scouted: coins the desk observed in the last 15 minutes (newest first); before the desk shares data, the trending pools, labelled as such.
+function scouted(){const now=Date.now()/1000,r=S.deskRes,dk=!S.demo&&r&&r.ok?r.snapshot:null;
+ if(S.demo)return{desk:false,list:S.tokens.map(t=>({mint:t.mint}))};
+ if(dk&&dk.events){const seen=new Set(),out=[];for(const e of dk.events.slice().reverse())if(e.mint&&e.kind==="observe"&&now-e.t<=900&&!seen.has(e.mint)){seen.add(e.mint);out.push({mint:e.mint,t:e.t})}return{desk:true,list:out}}
+ return{desk:false,list:S.tokens.filter(t=>!t.desk).map(t=>({mint:t.mint}))}}
+function drawScout(){const sc=scouted(),box=$("scout");$("scoutSum").textContent=S.demo?"DEMO":sc.desk?"last 15 min":"trending (no desk data)";
+ if(!sc.list.length){setHTML(box,`<div class="empty">${S.demo?"Made-up tokens are in the strip below.":sc.desk?"Nothing scouted in the last 15 minutes.":esc(S.liveErr||"Waiting for data…")}</div>`);return}
+ setHTML(box,sc.list.slice(0,12).map(x=>{const t=S.tokens.find(y=>y.mint===x.mint)||{},c=t.chg24;
+  return`<div class="row${x.mint===S.sel?" on":""}" tabindex="0" role="button" onclick="scoutPick('${x.mint}')" onkeydown="if(event.key==='Enter')scoutPick('${x.mint}')" title="${x.mint}">
+   <span class="s">${esc(t.sym||shortMint(x.mint))}<small>${shortMint(x.mint)}</small></span><span class="c ${c==null?"mute":c>=0?"up":"dn"}">${c==null?"–":pct(c)} 24h</span>
+   <span class="m"><span>mcap ${t.mcap==null?"–":usdK(t.mcap)}</span><span class="when">${x.t?hhmm(x.t*1000):""}</span></span></div>`}).join(""))}
+async function scoutPick(m){if(S.tokens.find(t=>t.mint===m)){pick(m);drawScout();return}$("findIn").value=m;await findAddr({preventDefault(){}});drawScout()}
 function startLive(){$("find").hidden=false;$("find").addEventListener("submit",findAddr);loadDesk();setInterval(loadDesk,5000);loadTrending();
  setInterval(loadTrending,300000);setInterval(loadLive,LIVE_MS);setInterval(loadCandles,60000);setInterval(drawChart,5000)}
 function loop(){drawWheel();if(run&&!run.done&&stepIndex()>=STEPS.length)finishRun();if(run&&!run.done)render();CALM?setTimeout(()=>requestAnimationFrame(loop),STEP_S*500):requestAnimationFrame(loop)}
 async function boot(){let info={};try{info=await j("/api/info")}catch(e){}S.demo=!!info.demo||P.get("demo")==="1";
  if(matchMedia("(max-width:900px)").matches)$("logbox").open=false;
  if(S.demo){S.tokens=demoTokens();for(const t of S.tokens)for(const f of ["1m","5m"])S.candles[t.mint+"|"+f]=demoCandles(t,f);S.sel=S.tokens[1].mint}
- buildStrip();drawStrip();drawChart();render();requestAnimationFrame(loop);
+ buildStrip();drawStrip();drawChart();render();drawStat();drawScout();setInterval(()=>{drawStat();drawScout()},2000);requestAnimationFrame(loop);
  // DEMO stays offline however it was opened (--demo or ?demo=1): no Market Mode requests at all.
  if(S.demo)modeOffline();else{loadMode();setInterval(loadMode,10000);setInterval(drawMode,5000);startLive()}
  if(S.demo){startRun();setInterval(()=>{if(!run||run.done)startRun()},STEPS.length*STEP_S*1000+1400);

@@ -174,7 +174,8 @@ def snap_doc(seq=1, age=0, **over):
                     {"id": "c", "t": now - 60, "agent": "FLASH", "mint": MA, "kind": "teleport", "text": "?"}],
          "positions": {"as_of": now, "cash_sol": 9.9, "realized_pnl_sol": 0.0,
                        "open": [{"mint": MA, "entry_price_sol": 0.000033, "size_sol": 0.1, "next_tier_pct": 25, "trail_armed": True,
-                                 "unrealized_pnl_sol": 0.0248}], "closed_recent": []},
+                                 "trail_pct": 20, "stop_price_sol": 0.000033, "unrealized_pnl_sol": 0.0248},
+                                {"mint": MB, "entry_price_sol": 0.000001, "trail_pct": 150, "stop_price_sol": -1}], "closed_recent": []},
          "halt": {"halted": False, "reason": None}}
     d.update(over)
     return d
@@ -200,6 +201,9 @@ check("A12: candles sorted oldest first, a repeated time keeps the last row, a f
 check("A8: a token with no candles keeps its other fields (no made-up chart)", s["tokens"][1]["candles"] == {})
 check("...events sorted by time then id; unknown kinds kept as 'other'", [e["id"] for e in s["events"]] == ["c", "a", "b"] and s["events"][0]["kind"] == "other")
 check("...positions in SOL with the exit plan fields", s["positions"]["open"][0]["entry_price_sol"] == 0.000033 and s["positions"]["open"][0]["trail_armed"] is True)
+check("...each position's own trail % and stop price come through; impossible ones are dropped (the screen then uses 20%)",
+      s["positions"]["open"][0]["trail_pct"] == 20 and s["positions"]["open"][0]["stop_price_sol"] == 0.000033
+      and s["positions"]["open"][1]["trail_pct"] is None and s["positions"]["open"][1]["stop_price_sol"] is None)
 write_snap(None, raw="{half a file")
 r = sn.read()
 check("A6: an unreadable file after a good one -> last good kept, marked stale with the reason",
@@ -289,6 +293,13 @@ check("...a late, older live answer never overwrites a newer one", "if(at<S.live
 check("...desk data: polled only outside DEMO; desk tokens first (DESK), prices in SOL; missing parts say 'not provided'",
       "loadDesk();setInterval(loadDesk,5000)" in page and '<span class="dsk">DESK</span>' in page and 'unitOf=t=>t&&t.desk?"SOL":"USD"' in page
       and "not provided by the desk" in page and "No candles for this token" in page and "can't read the desk's data" in page and "HALTED" in page)
+check("...status bar: six boxes (Run, Safety, Feed, Network, Alarms, P&L) with dots; coin details behind a Details toggle",
+      all(f'box("{k}"' in page for k in ("Run", "Safety", "Feed", "Network", "Alarms", "P&L")) and 'id="detBtn"' in page
+      and '<div class="in" id="strip" hidden>' in page and 'aria-expanded' in page)
+check("...scouted sidebar: coins the desk observed in the last 15 min; without desk data it says it is showing trending pools",
+      'id="scout"' in page and 'e.kind==="observe"&&now-e.t<=900' in page and "trending (no desk data)" in page)
+check("...the trail line uses each position's own trail % (20% when the desk doesn't say); a break-even stop is drawn",
+      "o.trail??TRAIL" in page and "trailing exit ${trl(o)}%" in page and "break-even stop" in page)
 st, body, _ = get("/api/info")
 check("/api/info lists the coins the server can price", st == 200 and [x["coin"] for x in json.loads(body)["coins"]] == desk.coins.ORDER)
 st, body, _ = get("/api/market?coin=SOL&tf=1h")
