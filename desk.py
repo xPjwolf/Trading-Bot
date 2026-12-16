@@ -43,6 +43,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import coins
+import desk_feed
 
 PORT = 8810                                        # outside the terminal's ports 8765-8799 (phone view included)
 API = "https://api.exchange.coinbase.com"          # Coinbase's public market data (no key; the terminal uses it too)
@@ -60,11 +61,12 @@ class Market:
     """Fetches Coinbase's public candles, 24h stats and order book, reusing each answer for a few seconds so the
     page can refresh often without pestering the exchange. fetch(url) -> parsed JSON; tests replace it."""
 
-    def __init__(self, fetch=None, demo=False, dex=None, snap=None):
+    def __init__(self, fetch=None, demo=False, dex=None, snap=None, feed=None):
         self.fetch = fetch or self._fetch
         self.demo = demo
         self._cache, self._lock = {}, threading.Lock()
         self.dex = dex or Dex()
+        self.feed = feed
         self.snap = snap or Snapshot()
 
     @staticmethod
@@ -136,8 +138,11 @@ def is_address(s):
     return isinstance(s, str) and bool(B58.match(s))
 
 
-class Busy(Exception):
+class Busy(desk_feed.RateLimited):
     """A free API's per-minute budget is used up (or it said 429) and nothing is cached yet."""
+
+    def __init__(self, msg="", retry_after=None):
+        super().__init__(retry_after)
 
 
 def _num(v):
@@ -168,7 +173,7 @@ class Dex:
                 return json.loads(r.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
             if e.code == 429:
-                raise Busy("429") from e
+                raise Busy("429", desk_feed.retry_after_s(e.headers.get("Retry-After"), time.time())) from e
             raise
 
     def _get(self, api, ttl_key, url):
@@ -275,18 +280,33 @@ class Dex:
         return dict(best, as_of=int(at), source="DexScreener")
 
 
-def answer_dex(dex, demo, path, query):
+def answer_dex(dex, demo, path, query, feed=None):
     """(status, dict) for the /api/dex/... addresses. DEMO never calls out."""
     if demo:
         return 200, dict(ok=False, demo=True)
     try:
         if path == "/api/dex/trending":
-            return 200, dict(ok=True, **dex.trending())
+            tr = dex.trending()
+            if feed is not None:
+                for p in tr["pools"][:5]:
+                    feed.want(p["mint"], p["pool"], "usd", 2)
+            return 200, dict(ok=True, **tr)
         if path == "/api/dex/candles":
             pool, tf, unit = query.get("pool", ""), query.get("tf", "1m"), query.get("unit", "usd")
-            if not is_address(pool) or tf not in DEX_TF or unit not in ("usd", "sol"):
-                return 400, dict(ok=False, error="bad pool address, timeframe or unit")
-            return 200, dict(ok=True, **dex.candles(pool, tf, unit))
+            mint = query.get("mint", pool)
+            if not is_address(pool) or not is_address(mint) or tf not in desk_feed.INTERVALS or unit not in ("usd", "sol"):
+                return 400, dict(ok=False, error="bad pool address, token address, timeframe or unit")
+            if feed is None:
+                if tf not in DEX_TF:
+                    return 400, dict(ok=False, error="bad timeframe")
+                return 200, dict(ok=True, **dex.candles(pool, tf, unit))
+            v = feed.view(mint, pool, unit, tf, priority=0)       # reads the shared store; the feed's loop fetches
+            return 200, dict(ok=True, pool=pool, tf=tf, candles=[b[:6] for b in v["bars"]], kinds=[b[6] for b in v["bars"]],
+                             sampled=v["sampled"], gaps=v["gaps"], state="ready" if v["backfilled"] else "loading",
+                             as_of=int(v["last_fetch"]), stale=v["stale"], lag_s=v["lag_s"], source=v["source"],
+                             unit=unit.upper(), v_unit=v["v_unit"], migration=v["migration"])
+        if path == "/api/feed/health" and feed is not None:
+            return 200, dict(ok=True, **feed.health())
         if path == "/api/dex/live":
             pools = [p for p in query.get("pools", "").split(",") if p]
             if not pools or len(pools) > MAX_POOLS or not all(is_address(p) for p in pools):
@@ -493,9 +513,18 @@ def answer(market, path, query):
     if path == "/api/desk":
         if market.demo:
             return 200, dict(ok=False, demo=True)
-        return 200, market.snap.read()
-    if path.startswith("/api/dex/"):
-        return answer_dex(market.dex, market.demo, path, query)
+        r = market.snap.read()
+        if r.get("ok") and market.feed is not None:            # keep the desk's positions and tokens fresh in the feed
+            snap = r["snapshot"]
+            pools = {t["mint"]: t["pool"] for t in snap.get("tokens") or [] if t.get("pool")}
+            for p in (snap.get("positions") or {}).get("open", []):
+                if pools.get(p["mint"]):
+                    market.feed.want(p["mint"], pools[p["mint"]], "sol", 1)
+            for m, pool in list(pools.items())[:8]:
+                market.feed.want(m, pool, "sol", 2)
+        return 200, r
+    if path.startswith("/api/dex/") or path == "/api/feed/health":
+        return answer_dex(market.dex, market.demo, path, query, market.feed)
     if path == "/api/tickers":
         if market.demo:
             return 200, dict(ok=False, demo=True)
@@ -541,9 +570,12 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-def start(port=PORT, demo=False, fetch=None, dex_fetch=None, snapshot=None):
+def start(port=PORT, demo=False, fetch=None, dex_fetch=None, snapshot=None, cache_dir=None, feed_loop=True):
     """Start the desk server on 127.0.0.1 in a background thread and return it (port 0 = any free port)."""
-    handler = type("DeskHandler", (Handler,), {"market": Market(fetch=fetch, demo=demo, dex=Dex(fetch=dex_fetch),
+    feed = None if demo else desk_feed.Feed(fetch=dex_fetch, cache_dir=cache_dir)   # DEMO stays offline: no feed at all
+    if feed is not None and feed_loop:
+        feed.start()
+    handler = type("DeskHandler", (Handler,), {"market": Market(fetch=fetch, demo=demo, dex=Dex(fetch=dex_fetch), feed=feed,
                                                                 snap=Snapshot(snapshot))})
     srv = ThreadingHTTPServer(("127.0.0.1", port), handler)
     threading.Thread(target=srv.serve_forever, daemon=True, name="desk").start()
@@ -556,8 +588,9 @@ def main(argv=None):
     ap.add_argument("--demo", action="store_true", help="made-up prices only, no internet")
     ap.add_argument("--no-open", action="store_true", help="don't open the browser")
     ap.add_argument("--snapshot", metavar="PATH", help="the Memecoin Desk's desk_snapshot.json (read only)")
+    ap.add_argument("--cache-dir", metavar="DIR", help="keep candle history in DIR/desk_bars.sqlite (desk bars only)")
     a = ap.parse_args(argv)
-    srv = start(a.port, demo=a.demo, snapshot=a.snapshot)
+    srv = start(a.port, demo=a.demo, snapshot=a.snapshot, cache_dir=a.cache_dir)
     url = f"http://localhost:{srv.server_address[1]}"
     print(f"Trading Desk running at {url}  (view only{', made-up prices' if a.demo else ''}). Ctrl+C to stop.")
     if not a.no_open:
@@ -702,7 +735,7 @@ const BOT=Object.fromEntries(BOTS.map(b=>[b.n,b]));
 const STEPS=[{n:"Discover",a:"HOUND",built:1},{n:"AI-name block",a:"LEAD"},{n:"$20K cap floor",a:"LEAD"},{n:"Safety check",a:"VAULT",built:1},
  {n:"Social check (> $1.5M)",a:"ECHO"},{n:"$20K–$100K band",a:"LEAD"},{n:"Watch, then confirm",a:"LEAD"},{n:"Paper entry 0.1 SOL",a:"FLASH",built:1}];
 const TIERS=[25,60,120],TRAIL_ARM=25,TRAIL=20,SIZE=0.1,MAX_OPEN=3;
-const S={deskRes:null,deskTokens:[],stripKey:"",liveAt:0,liveStale:false,liveErr:"",chartErr:{},candAt:{},demo:false,tokens:[],sel:null,tf:"1m",candles:{},mm:{},mmSrc:{},log:[],open:[],closed:[],admit:0,reject:0,markers:[],hover:null};
+const S={kinds:{},deskRes:null,deskTokens:[],stripKey:"",liveAt:0,liveStale:false,liveErr:"",chartErr:{},candAt:{},demo:false,tokens:[],sel:null,tf:"1m",candles:{},mm:{},mmSrc:{},log:[],open:[],closed:[],admit:0,reject:0,markers:[],hover:null};
 const fmt=(v,d)=>{if(v==null||isNaN(v))return"–";return v.toLocaleString("en-US",{minimumFractionDigits:d,maximumFractionDigits:d})};
 const fp=v=>{if(v==null||isNaN(v))return"–";if(v>=1)return fmt(v,2);const z=Math.max(0,-Math.floor(Math.log10(v))-1);return v.toFixed(Math.min(z+4,12))};   // tiny memecoin prices
 const usdK=v=>v>=1e6?"$"+(v/1e6).toFixed(2)+"M":v>=1e3?"$"+(v/1e3).toFixed(1)+"K":"$"+fmt(v,0);
@@ -813,7 +846,10 @@ function drawChart(){const cv=$("chart"),t=S.tokens.find(x=>x.mint===S.sel),cs=t
  const Y=v=>6+(hi-v)/(hi-lo)*(ch-6),bw=(W-pad)/n,X=i=>i*bw+bw/2,vmax=Math.max(...d.map(r=>r[5]))||1;
  x.textBaseline="middle";x.textAlign="left";
  for(let k=0;k<=4;k++){const v=lo+(hi-lo)*k/4,y=Y(v);x.strokeStyle="#1F2833";x.lineWidth=1;x.beginPath();x.moveTo(0,y);x.lineTo(W-pad,y);x.stroke();x.fillStyle="#5C6878";x.fillText(fp(v),W-pad+6,y)}
- d.forEach((r,i)=>{const col=r[4]>=r[1]?"#3DDC97":"#FF6B6B";x.strokeStyle=col;x.fillStyle=col;x.beginPath();x.moveTo(X(i),Y(r[2]));x.lineTo(X(i),Y(r[3]));x.stroke();
+ const kd=(S.kinds[t.mint+"|"+S.tf]||[]).slice(-n),tsec=(d.length>1?d[d.length-1][0]-d[d.length-2][0]:60)||60,gsec={"1m":60,"5m":300,"15m":900}[S.tf]||tsec;
+ d.forEach((r,i)=>{if(i&&r[0]-d[i-1][0]>gsec){x.save();x.strokeStyle="#F2B84B55";x.setLineDash([2,3]);x.beginPath();x.moveTo(X(i)-bw/2,6);x.lineTo(X(i)-bw/2,ch);x.stroke();x.restore()}   // unknown gap
+  const soft=kd[i]==="sampled"||kd[i]==="provisional";x.globalAlpha=soft?.45:1;
+  const col=kd[i]==="no_trade"?"#5C6878":r[4]>=r[1]?"#3DDC97":"#FF6B6B";x.strokeStyle=col;x.fillStyle=col;x.beginPath();x.moveTo(X(i),Y(r[2]));x.lineTo(X(i),Y(r[3]));x.stroke();
   const y1=Y(Math.max(r[1],r[4])),y2=Y(Math.min(r[1],r[4]));x.fillRect(X(i)-bw*.33,y1,Math.max(1,bw*.66),Math.max(1,y2-y1));
   x.globalAlpha=.35;const h=r[5]/vmax*vh;x.fillRect(X(i)-bw*.33,H-h-16,Math.max(1,bw*.66),h);x.globalAlpha=1});
  [[e9,"#F2B84B"],[e21,"#8FA3FF"]].forEach(([e,c])=>{x.strokeStyle=c;x.lineWidth=1.2;x.beginPath();e.forEach((v,i)=>i?x.lineTo(X(i),Y(v)):x.moveTo(X(i),Y(v)));x.stroke()});x.lineWidth=1;
@@ -836,7 +872,7 @@ function drawChart(){const cv=$("chart"),t=S.tokens.find(x=>x.mint===S.sel),cs=t
  const chg=change1h(t);const cg=$("cchg");cg.textContent=pct(chg)+" 1h";cg.className="num "+(chg>=0?"up":"dn");
  if(S.demo){$("csrc").innerHTML='<span class="demo">DEMO</span> synthetic prices';return}
  const ca=S.candAt[t.mint+"|"+S.tf]||{},lst=!S.liveAt||Date.now()-S.liveAt>LIVE_STALE||S.liveStale,old=t.priceAt&&Date.now()-t.priceAt>FIELD_OLD_MS;
- const tag=t.desk?'<span class="dsk">DESK</span> ':'<span class="live">LIVE</span> ',cand=ca.src==="desk"?`desk ${S.tf} candles`:`GeckoTerminal ${S.tf} candles${ca.stale?' <span class="amb">(cached)</span>':""}`;
+ const tag=t.desk?'<span class="dsk">DESK</span> ':'<span class="live">LIVE</span> ',cand=ca.src==="desk"?`desk ${S.tf} candles`:`GeckoTerminal ${S.tf==="1m"?"1m":S.tf+" (rolled from 1m)"} candles${ca.stale?' <span class="amb">(stale)</span>':""}${ca.gaps?` · <span class="amb">${ca.gaps} gap${ca.gaps>1?"s":""}</span>`:""}${ca.vUnit?" · vol "+esc(ca.vUnit):""}`;
  const price=t.pool?" · DexScreener price "+(S.liveAt?`<span class="${lst?"amb":""}">${hms(S.liveAt)}${lst?" stale":""}</span>`:'<span class="amb">waiting</span>'):"";
  $("csrc").innerHTML=tag+cand+price+(old?` · <span class="mute">price as of ${hhmm(t.priceAt)}</span>`:"")+" · "+unitOf(t)}
 function placeMarks(gs){const box=$("marks"),keep=new Set();S.markers=gs;
@@ -860,7 +896,7 @@ function buildStrip(){if(!S.tokens.length){$("strip").innerHTML=`<div class="non
  $("strip").innerHTML=S.tokens.map(t=>`<div class="cc" id="cc_${t.mint}" tabindex="0" onclick="pick('${t.mint}')" onkeydown="if(event.key==='Enter')pick('${t.mint}')" title="${esc(t.name)} · ${t.mint}${S.demo?" (made up)":" · pool "+t.pool}"><span class="sym">${esc(t.sym)}<small>${shortMint(t.mint)}</small>${S.demo?"":t.desk?' <span class="dsk">DESK</span>':' <span class="live">LIVE</span>'}</span><span class="c" id="ch_${t.mint}"></span><canvas class="spk" id="sp_${t.mint}"></canvas>
  <div class="m"><span id="px_${t.mint}"></span><span id="mc_${t.mint}"></span><span id="lq_${t.mint}"></span>${S.demo?'<span class="amb">DEMO</span>':""}</div></div>`).join("");
  $("ttabs").innerHTML=S.tokens.map(t=>`<button id="tt_${t.mint}" onclick="pick('${t.mint}')" title="${t.mint}">${esc(t.sym)}${S.tokens.filter(x=>x.sym===t.sym).length>1?" · "+t.mint.slice(0,4):""}</button>`).join("");
- $("tfs").innerHTML=["1m","5m"].map(f=>`<button id="tf_${f}" onclick="pickTf('${f}')">${f}</button>`).join("")}
+ $("tfs").innerHTML=(S.demo?["1m","5m"]:["1m","5m","15m"]).map(f=>`<button id="tf_${f}" onclick="pickTf('${f}')">${f}</button>`).join("")}
 // 1h move: one rule for the chart and the strip, whatever timeframe is shown. Reference = the close of the
 // last candle that started at least 3600 s before the newest candle (1m series first, 5m if no 1m).
 function closeAt(cs,ts){let r=cs[0];for(const c of cs){if(c[0]<=ts)r=c;else break}return r[4]}
@@ -868,7 +904,7 @@ function change1h(t){const cs=S.candles[t.mint+"|1m"]||S.candles[t.mint+"|5m"];i
 function drawStrip(){for(const t of S.tokens){const cs=S.candles[t.mint+"|1m"],ch=change1h(t);$("cc_"+t.mint).className="cc"+(t.mint===S.sel?" on":"");
  const c=$("ch_"+t.mint);c.textContent=pct(ch)+" 1h";c.className="c "+(ch>=0?"up":"dn");const px=$("px_"+t.mint),old=!S.demo&&t.priceAt&&Date.now()-t.priceAt>FIELD_OLD_MS;px.textContent=(S.demo||unitOf(t)==="SOL"?"":"$")+fp(t.price);px.className=old?"mute":"";px.title=(unitOf(t)==="SOL"&&!S.demo?"price in SOL":"")+(old?" · as of "+hhmm(t.priceAt):"");$("mc_"+t.mint).textContent="mcap "+(t.mcap==null?"–":usdK(t.mcap));$("lq_"+t.mint).textContent=S.demo||t.desk?"liq "+(t.liq==null?"–":fmt(t.liq,1))+" SOL":"liq "+(t.liqUsd==null?"–":usdK(t.liqUsd));
  spark($("sp_"+t.mint),(cs||[]).slice(-60).map(r=>r[4]),ch>=0?"#3DDC97":"#FF6B6B")}
- S.tokens.forEach(t=>$("tt_"+t.mint).className=t.mint===S.sel?"on":"");["1m","5m"].forEach(f=>$("tf_"+f)&&($("tf_"+f).className=f===S.tf?"on":""))}
+ S.tokens.forEach(t=>$("tt_"+t.mint).className=t.mint===S.sel?"on":"");["1m","5m","15m"].forEach(f=>$("tf_"+f)&&($("tf_"+f).className=f===S.tf?"on":""))}
 function pick(m){S.sel=m;drawStrip();drawChart();drawScout();if(!S.demo)loadCandles()}function pickTf(f){S.tf=f;drawStrip();drawChart();if(!S.demo)loadCandles()}
 
 // ---------- live market (normal view only): GeckoTerminal candle history + DexScreener live price, via this server
@@ -883,10 +919,12 @@ async function loadTrending(){let d;try{d=await j("/api/dex/trending")}catch(e){
 async function loadCandles(){const t=S.tokens.find(x=>x.mint===S.sel);if(!t)return;const tf=S.tf,k=t.mint+"|"+tf;let d;
  if((S.candAt[k]||{}).src==="desk")return;                  // the desk's own candles win
  if(!t.pool){if(!S.candles[k])S.chartErr[k]="No candles for this token";drawChart();return}
- try{d=await j(`/api/dex/candles?pool=${t.pool}&tf=${tf}&unit=${unitOf(t)==="SOL"?"sol":"usd"}`)}catch(e){d={ok:false,error:"offline"}}
+ try{d=await j(`/api/dex/candles?pool=${t.pool}&mint=${t.mint}&tf=${tf}&unit=${unitOf(t)==="SOL"?"sol":"usd"}`)}catch(e){d={ok:false,error:"offline"}}
  if((S.candAt[k]||{}).src==="desk")return;
- if(d.ok&&d.candles.length){S.candles[k]=d.candles.map(r=>r.slice());S.candAt[k]={at:d.as_of*1000,stale:d.stale};delete S.chartErr[k];applyLive(t)}
- else if(!S.candles[k])S.chartErr[k]=d.ok?"No candle history for this pool yet":d.error==="busy"?"Free data limit reached, retrying shortly…":"Chart history unavailable right now, retrying…";
+ if(d.ok&&d.candles.length){const cs=d.candles.map(r=>r.slice()),kd=(d.kinds||cs.map(()=>"trade")).slice(),sm=d.sampled;
+  if(sm&&sm.t>cs[cs.length-1][0]){cs.push([sm.t,sm.o,sm.h,sm.l,sm.c,0]);kd.push("sampled")}    // live samples: an overlay, never a real bar
+  S.candles[k]=cs;S.kinds[k]=kd;S.candAt[k]={at:d.as_of*1000,stale:d.stale,vUnit:d.v_unit,gaps:(d.gaps||[]).length,lag:d.lag_s,src:"feed"};delete S.chartErr[k];applyLive(t)}
+ else if(!S.candles[k])S.chartErr[k]=d.ok?(d.state==="loading"?"Loading candle history…":"No candle history for this pool yet"):d.error==="busy"?"Free data limit reached, retrying shortly…":"Chart history unavailable right now, retrying…";
  drawChart();drawStrip()}
 async function loadLive(){const ps=S.tokens.map(t=>t.pool).filter(Boolean);if(!ps.length)return;let d;
  try{d=await j("/api/dex/live?pools="+ps.join(","))}catch(e){d={ok:false}}
@@ -895,9 +933,11 @@ async function loadLive(){const ps=S.tokens.map(t=>t.pool).filter(Boolean);if(!p
  for(const t of S.tokens){const x=d.live[t.pool];if(!x)continue;const v=unitOf(t)==="SOL"?x.price_sol:x.price_usd;if(v==null)continue;t.price=v;t.priceAt=at;t.mcap=x.mcap_usd??x.fdv_usd??t.mcap;t.liqUsd=x.liq_usd??t.liqUsd;t.chg1h=x.chg_h1??t.chg1h;t.chg24=x.chg_h24??t.chg24;applyLive(t)}
  drawStrip();drawChart()}
 // The live price moves the newest candle, or opens the next one when its time bucket starts. Older prices never rewrite history.
+// A live price only moves the "sampled" overlay bar for the open interval; it never creates or rewrites a real bar.
 function applyLive(t){if(t.price==null||!S.liveAt)return;const ts=Math.floor(S.liveAt/1000);
- for(const f of ["1m","5m"]){const cs=S.candles[t.mint+"|"+f];if(!cs||!cs.length)continue;const sec=f==="1m"?60:300,b=Math.floor(ts/sec)*sec,l=cs[cs.length-1],p=t.price;
-  if(b>l[0]){cs.push([b,l[4],Math.max(l[4],p),Math.min(l[4],p),p,0]);if(cs.length>400)cs.shift()}else if(b===l[0]){l[2]=Math.max(l[2],p);l[3]=Math.min(l[3],p);l[4]=p}}}
+ for(const f of ["1m","5m","15m"]){const k=t.mint+"|"+f,cs=S.candles[k],kd=S.kinds[k];if(!cs||!cs.length||!kd)continue;const sec={"1m":60,"5m":300,"15m":900}[f],b=Math.floor(ts/sec)*sec,l=cs[cs.length-1],p=t.price;
+  if(kd[kd.length-1]==="sampled"&&b===l[0]){l[2]=Math.max(l[2],p);l[3]=Math.min(l[3],p);l[4]=p}
+  else if(b>l[0]&&kd[kd.length-1]!=="sampled"){cs.push([b,p,p,p,p,0]);kd.push("sampled")}}}
 async function findAddr(e){e.preventDefault();const a=$("findIn").value.trim(),m=$("findMsg");
  if(!B58.test(a)){m.textContent="That isn't a Solana address.";return}m.textContent="Looking up…";let d;
  try{d=await j("/api/dex/find?address="+encodeURIComponent(a))}catch(x){d={ok:false}}
@@ -985,7 +1025,7 @@ function drawScout(){const sc=scouted(),box=$("scout");$("scoutSum").textContent
    <span class="m"><span>mcap ${t.mcap==null?"–":usdK(t.mcap)}</span><span class="when">${x.t?hhmm(x.t*1000):""}</span></span></div>`}).join(""))}
 async function scoutPick(m){if(S.tokens.find(t=>t.mint===m)){pick(m);drawScout();return}$("findIn").value=m;await findAddr({preventDefault(){}});drawScout()}
 function startLive(){$("find").hidden=false;$("find").addEventListener("submit",findAddr);loadDesk();setInterval(loadDesk,5000);loadTrending();
- setInterval(loadTrending,300000);setInterval(loadLive,LIVE_MS);setInterval(loadCandles,60000);setInterval(drawChart,5000)}
+ setInterval(loadTrending,300000);setInterval(loadLive,LIVE_MS);setInterval(loadCandles,10000);setInterval(drawChart,5000)}
 function loop(){drawWheel();if(run&&!run.done&&stepIndex()>=STEPS.length)finishRun();if(run&&!run.done)render();CALM?setTimeout(()=>requestAnimationFrame(loop),STEP_S*500):requestAnimationFrame(loop)}
 async function boot(){let info={};try{info=await j("/api/info")}catch(e){}S.demo=!!info.demo||P.get("demo")==="1";
  if(matchMedia("(max-width:900px)").matches)$("logbox").open=false;
