@@ -287,6 +287,7 @@ n = len(fcalls)
 fd.step(); fd.view(M1, P1); fd.view(M1, P1)
 check("...many page reads (tabs) and steps before the next bar closes make no new candle request", sum("/ohlcv/" in u for u in fcalls[n:]) == 0)
 FT[0] += 65
+fd.view(M1, P1)                            # the page is still showing it (interest renewed)
 fd.step()
 check("...after the bar closes only a few recent bars are refreshed (limit=5)", "limit=5" in [u for u in fcalls if "/ohlcv/" in u][-1])
 # no-trade, gaps, roll-ups, comparison
@@ -327,9 +328,9 @@ T4 = [9000.0]; rcalls = []
 def r429(url, headers):
     rcalls.append(url); raise F.RateLimited(retry_after=F.retry_after_s("120", T4[0]))
 rf = F.Feed(fetch=r429, clock=lambda: T4[0]); rf.want(M1, P1, "usd", 0); rf.step(); n = len(rcalls)
-T4[0] += 100; rf.step()
+T4[0] += 100; rf.want(M1, P1, "usd", 0); rf.step()
 check("feed: a 429 with Retry-After: 120 means no GeckoTerminal request for 120 s", len([u for u in rcalls[n:] if "/ohlcv/" in u]) == 0 and rf.stats["rate_limited"] >= 1)
-T4[0] += 25; rf.step()
+T4[0] += 25; rf.want(M1, P1, "usd", 0); rf.step()
 check("...and it tries again after that", len([u for u in rcalls if "/ohlcv/" in u]) == 2)
 check("...Retry-After as an HTTP date works too", abs(F.retry_after_s("Thu, 01 Jan 2026 00:01:00 GMT", 1767225600.0) - 60) < 1)
 T5 = [20000.0]; ocalls = []
