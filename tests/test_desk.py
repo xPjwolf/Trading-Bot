@@ -258,7 +258,7 @@ def gt_rows(n=30, last_open=None, empty_at=(), bad=False):
             rows.append([t, 1.0, 1.2, 0.9, 1.1, 5])
     if bad:
         rows += [[last_open - 60 * n, 1, 0.5, 0.9, 1, 1], [last_open - 60 * n - 60, -1, 1, 1, 1, 1], ["x", 1, 1, 1, 1, 1],
-                 [last_open - 30, 1, 1, 1, 1, 1], [last_open + 600, 1, 1, 1, 1, 1], rows[1]]
+                 [last_open - 30, 1, 1, 1, 1, 1], [last_open + 600, 1, 1, 1, 1, 1], rows[0]]
     return rows
 def feed_fetch(url, headers):
     fcalls.append(url)
