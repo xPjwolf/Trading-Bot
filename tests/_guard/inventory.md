@@ -38,6 +38,7 @@ Classes:
 | tests/test_decisions.py | G |  |
 | tests/test_delta_timing.py | G |  |
 | tests/test_desk.py | G |  |
+| tests/test_desk_swaps.py | G |  |
 | tests/test_efficiency.py | G |  |
 | tests/test_fetch.py | G |  |
 | tests/test_flip.py | G |  |
