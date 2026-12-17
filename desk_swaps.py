@@ -8,8 +8,9 @@ every swap (amounts and pool reserves) within about a second, at no per-trade RP
 What it does (pure functions and small classes, so they can be tested offline):
 - parse_logs(): walks a transaction's log lines with a call stack and keeps only "Program data:" events emitted while
   the PumpSwap program itself is executing (any program can print "Program data:", so text alone proves nothing).
-  Each event gets a key: (slot, signature, outer instruction, inner call, event ordinal, pool). Truncated logs are
-  flagged, never guessed at.
+  Each event gets a key: (signature, outer instruction, inner call, event ordinal within that frame, pool), agreed
+  with Grok (#408). Slot and commitment are attributes, not part of the key, so a transaction re-included in another
+  slot after a fork is the same event, not a second one. Truncated logs are flagged, never guessed at.
 - decode_event(): BuyEvent / SellEvent (swaps) and DepositEvent / WithdrawEvent (liquidity, never counted as swaps),
   from the stable prefix of the public pump_amm IDL. Unknown or short events are counted as undecoded.
 - Swap: price in SOL per token from the pool-side amounts (fees excluded), volume in SOL (lamports / 1e9), the pool
@@ -54,9 +55,11 @@ EVENTS = {_disc(n): n for n in ("BuyEvent", "SellEvent", "DepositEvent", "Withdr
 def parse_logs(logs, program=PUMPSWAP):
     """[(outer_ix, inner_call, ordinal, event bytes)] for events emitted inside `program`, plus flags.
 
-    outer_ix counts top-level instructions (invoke [1]); inner_call counts invokes inside that instruction, so the
-    same program called twice in one transaction gives two distinct keys."""
+    outer_ix counts top-level instructions (invoke [1]); inner_call counts invokes inside that instruction (0 = the
+    top-level call itself), so the same program called twice in one transaction gives two distinct keys. ordinal
+    counts events within their own (outer_ix, inner_call) frame (agreed with Grok, #408), not within the whole tx."""
     stack, found, flags = [], [], dict(truncated=False, foreign_data=0, bad_base64=0)
+    per_frame = collections.Counter()
     outer, inner = -1, 0
     for line in logs or []:
         if line.startswith("Log truncated"):
@@ -82,7 +85,9 @@ def parse_logs(logs, program=PUMPSWAP):
             except Exception:                                    # noqa: BLE001
                 flags["bad_base64"] += 1
                 continue
-            found.append((stack[-1][1], stack[-1][2], len(found), raw))
+            frame = (stack[-1][1], stack[-1][2])
+            found.append((frame[0], frame[1], per_frame[frame], raw))
+            per_frame[frame] += 1
     return found, flags
 
 
@@ -204,9 +209,12 @@ class SwapBook:
             if ev["pool"] != self.pool:
                 self.counts["other_pool_events"] += 1
                 continue
-            key = (slot, signature, outer, inner, ordinal, ev["pool"])
+            key = (signature, outer, inner, ordinal, ev["pool"])
             if key in self.swaps:
                 self.counts["duplicates"] += 1
+                if self.swaps[key]["slot"] != slot:
+                    self.counts["reincluded_other_slot"] += 1
+                    self.swaps[key]["slot"] = slot      # latest slot wins; still one event
                 continue
             self.seq += 1
             ev.update(key=key, slot=slot, signature=signature, received=received, seq=self.seq,
@@ -226,7 +234,7 @@ class SwapBook:
 
     def drop_signature(self, signature):
         """A signature that was rolled back (fork) or later found failed: remove its swaps. Returns how many."""
-        keys = [k for k in self.swaps if k[1] == signature]
+        keys = [k for k in self.swaps if k[0] == signature]
         for k in keys:
             del self.swaps[k]
         self.counts["dropped_swaps"] += len(keys)
@@ -277,7 +285,7 @@ class SwapBook:
 
 def order(ev):
     """Execution order proxy: slot, then arrival order of the notification, then position inside the transaction."""
-    return ev["slot"], ev["seq"], ev["key"][2], ev["key"][3], ev["key"][4]
+    return ev["slot"], ev["seq"], ev["key"][1], ev["key"][2], ev["key"][3]
 
 
 def final_in_slot(swaps):

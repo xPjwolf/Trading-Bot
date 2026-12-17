@@ -275,7 +275,7 @@ async def main():
         ind_ok = {s for s in ind if sigs[s][1]}
         ours = {sig for sl, sig in seen_sigs if lo <= sl <= hi}
         ours_ok = {sig for sl, sig in ok_sigs_seen if lo <= sl <= hi}
-        swap_sigs = {k[1] for k in book.swaps if lo <= k[0] <= hi}
+        swap_sigs = {e["signature"] for e in book.swaps.values() if lo <= e["slot"] <= hi}
         out["signatures_vs_independent"] = dict(
             pages_incomplete=failed_page, slots_compared=hi - lo + 1, independent=len(ind), independent_ok=len(ind_ok), ours=len(ours),
             independent_not_ours=len(ind - ours), ours_not_independent=len(ours - ind),
@@ -283,7 +283,7 @@ async def main():
             swap_sigs_not_independent=len(swap_sigs - ind))
 
     # capped transaction samples: vault balance change vs. decoded swaps
-    sample = sorted({k[1] for k in book.swaps})[:: max(1, len(book.swaps) // max(1, a.tx_samples))][:a.tx_samples]
+    sample = sorted({k[0] for k in book.swaps})[:: max(1, len(book.swaps) // max(1, a.tx_samples))][:a.tx_samples]
     tx_ok = tx_bad = tx_base_ok = tx_quote_ok = 0
     for sig in sample:
         resp = await rpc("getTransaction", [sig, {"encoding": "json", "commitment": "confirmed",

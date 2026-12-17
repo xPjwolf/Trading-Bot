@@ -60,6 +60,20 @@ check("liquidity add/remove events are liquidity, never swaps", dep and dep["kin
 found, flags = ds.parse_logs(logs_for(ev1, foreign=swap_bytes("buy", T, 9, 9, 9, 9)))
 check("'Program data' printed by another program is rejected (only PumpSwap's own frame counts)",
       len(found) == 1 and flags["foreign_data"] == 1, flags)
+cpi = ["Program Router1111111111111111111111111111111111 invoke [1]",
+       "Program data: " + base64.b64encode(b"router-event-bytes").decode(),
+       f"Program {ds.PUMPSWAP} invoke [2]",
+       "Program data: " + base64.b64encode(ev1).decode(),
+       f"Program {ds.PUMPSWAP} success",
+       f"Program {ds.PUMPSWAP} invoke [2]",
+       "Program data: " + base64.b64encode(ev1).decode(),
+       "Program data: " + base64.b64encode(ev1).decode(),
+       f"Program {ds.PUMPSWAP} success",
+       "Program Router1111111111111111111111111111111111 success"]
+found, flags = ds.parse_logs(cpi)
+check("event ordinal counts within its own (outer, inner) frame, not the whole transaction",
+      [(o, i, n) for o, i, n, _ in found] == [(0, 1, 0), (0, 2, 0), (0, 2, 1)] and flags["foreign_data"] == 1,
+      [(o, i, n) for o, i, n, _ in found])
 found, flags = ds.parse_logs(logs_for(ev1, truncated=True))
 check("truncated logs are flagged", flags["truncated"])
 check("outer instruction index counts top-level invokes", found[0][0] == 1)
@@ -67,10 +81,14 @@ check("outer instruction index counts top-level invokes", found[0][0] == 1)
 book = ds.SwapBook(POOL58, 6, clock=lambda: T + 1)
 book.feed_up(T - 100)
 new = book.add_tx(10, "sigA", None, logs_for(ev1))
-check("one swap is stored with its key (slot, signature, outer, inner, ordinal, pool)",
-      len(new) == 1 and new[0]["key"] == (10, "sigA", 1, 0, 0, POOL58))
+check("one swap is stored with its key (signature, outer, inner, ordinal-in-frame, pool); slot is an attribute",
+      len(new) == 1 and new[0]["key"] == ("sigA", 1, 0, 0, POOL58) and new[0]["slot"] == 10)
 check("redelivery of the same transaction is a no-op (counted duplicate)",
       book.add_tx(10, "sigA", None, logs_for(ev1)) == [] and book.counts["duplicates"] == 1 and len(book.swaps) == 1)
+check("the same transaction re-included in another slot (fork) is the same event, not a second one",
+      book.add_tx(15, "sigA", None, logs_for(ev1)) == [] and len(book.swaps) == 1
+      and book.counts["reincluded_other_slot"] == 1 and book.swaps[("sigA", 1, 0, 0, POOL58)]["slot"] == 15)
+book.swaps[("sigA", 1, 0, 0, POOL58)]["slot"] = 10
 check("a failed transaction adds no swap", book.add_tx(11, "sigF", {"InstructionError": [0, "x"]}, logs_for(ev1)) == []
       and book.counts["failed_tx"] == 1)
 check("another pool's event is ignored", book.add_tx(12, "sigO", None, logs_for(swap_bytes("buy", T, 1, 1, 1, 1, pool=OTHER))) == []
@@ -103,8 +121,8 @@ except ValueError:
     bad = True
 check("unsupported intervals are refused", bad)
 
-a = ds.decode_event(swap_bytes("buy", T, 10, 100, 1000, 5000)); a.update(slot=1, seq=1, key=(1, "x", 0, 0, 0, POOL58))
-b = dict(ds.decode_event(swap_bytes("sell", T, 5, 50, *ds.predicted_vaults(a))), slot=1, seq=2, key=(1, "y", 0, 0, 0, POOL58))
+a = ds.decode_event(swap_bytes("buy", T, 10, 100, 1000, 5000)); a.update(slot=1, seq=1, key=("x", 0, 0, 0, POOL58))
+b = dict(ds.decode_event(swap_bytes("sell", T, 5, 50, *ds.predicted_vaults(a))), slot=1, seq=2, key=("y", 0, 0, 0, POOL58))
 check("the slot's final swap follows the reserve chain, not arrival order",
       ds.final_in_slot([b, a]) is b and ds.final_in_slot([a]) is a)
 
