@@ -73,8 +73,8 @@ probs = ISO.inventory_problems()
 check("inventory: every Python file under tests/ and dev/test_* is classified, nothing stale, classes match the code",
       not probs, probs[:5])
 inv = ISO.load_inventory()
-check("inventory: 66 entries (42 test files, run_all, 16 UI files, 5 support files, 2 deferred to PR C)",
-      len(inv) == 66 and sum(1 for k in inv if k.startswith("tests/test_")) == 42, len(inv))
+check("inventory: 67 entries (43 test files, run_all, 16 UI files, 5 support files, 2 deferred to PR C)",
+      len(inv) == 67 and sum(1 for k in inv if k.startswith("tests/test_")) == 43, len(inv))
 check("every test file run_all discovers is class G or I", all(inv.get(os.path.relpath(f, REPO).replace(os.sep, "/"))
                                                                in ("G", "I") for f in ISO.discover_tests()))
 check("every tests/ui/*.py (except the block itself) starts with the UI block",
